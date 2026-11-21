@@ -237,6 +237,26 @@ def incoherent_rms_adc(wire_lengths_m, enc=None, digitized=True):
     return np.sqrt(v + (1.0 / 12.0 if digitized else 0.0))
 
 
+def group_median_subtract(img, group=64, protect=None):
+    """Wire-Cell-style coherent-noise removal on a raw (wires, ticks) waveform, no wavelet step: per
+    readout group of ``group`` consecutive wires, the per-tick median over the group's wires is
+    subtracted from each of them. ``protect`` (ADC): samples with |x| above it are left out of the
+    median (signal protection; None: plain median). Tensor in, float tensor out."""
+    torch = _torch()
+    X = img if isinstance(img, torch.Tensor) else torch.as_tensor(np.asarray(img))
+    X = X.float()
+    out = X.clone()
+    for g0 in range(0, X.shape[0], group):
+        blk = X[g0:g0 + group]
+        if protect is None:
+            med = blk.median(0).values
+        else:
+            m = torch.where(blk.abs() <= protect, blk, torch.full_like(blk, float("nan")))
+            med = torch.nan_to_num(m.nanmedian(0).values, nan=0.0)
+        out[g0:g0 + group] = blk - med[None, :]
+    return out
+
+
 def point_charge_info(Kw, Pi, Pc=None, optimal=True, n_group=64):
     """Fisher information (1 / e-^2) on the charge q of a point deposit at a KNOWN location: its
     response ``Kw`` (wires, ticks; ADC per electron) in stationary noise with per-sample power

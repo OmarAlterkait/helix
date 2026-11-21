@@ -138,3 +138,15 @@ def test_point_charge_info_matches_a_toy():
     X = q * K[None] + rng.normal(0, sig, (4000, 3, N))
     qhat = (X * K[None]).sum((1, 2)) / (K ** 2).sum()                # white: the matched filter is K itself
     assert qhat.std() == pytest.approx(1 / np.sqrt(I), rel=0.05)
+
+
+def test_group_median_subtract_removes_a_common_mode():
+    rng = np.random.default_rng(2)
+    nw, nt = 128, 300
+    common = rng.normal(0, 2.5, (2, nt))
+    X = rng.normal(0, 1.0, (nw, nt)) + np.repeat(common, 64, axis=0)
+    X[10, 100:110] += 50.0                                           # a signal on one wire
+    Y = C.group_median_subtract(torch.as_tensor(X), 64, protect=10.0).numpy()
+    resid = Y - (X - np.repeat(common, 64, axis=0))
+    assert np.abs(resid).std() < 0.3                                 # the common mode is gone (median noise ~ 1/sqrt(64))
+    assert Y[10, 100:110].mean() == pytest.approx(50.0, abs=1.0)    # the signal survives
