@@ -21,7 +21,8 @@ A cell's classical score is its summed deconvolved charge (:func:`cell_sums`), s
 
 Noise. :func:`incoherent_rms_adc` is the noise model's per-wire RMS (:mod:`helix.tpc.noise`:
 ``sqrt(white^2 + (series_y + series_z L)^2)`` plus the ADC's rounding, ``1/12`` ADC^2), and
-:func:`enc_electrons` divides it by the response's peak ADC per electron.
+:func:`enc_electrons` divides it by the response's peak ADC per electron; :func:`point_charge_info`
+is the matched filter's information on a point charge at a known location (``sigma_q = I^-1/2``).
 
 torch on any device; numpy in, numpy or torch out as documented.
 """
@@ -234,6 +235,30 @@ def incoherent_rms_adc(wire_lengths_m, enc=None, digitized=True):
     L = np.asarray(wire_lengths_m, np.float64)
     v = x * x + (y + z * L) ** 2
     return np.sqrt(v + (1.0 / 12.0 if digitized else 0.0))
+
+
+def point_charge_info(Kw, Pi, Pc=None, optimal=True, n_group=64):
+    """Fisher information (1 / e-^2) on the charge q of a point deposit at a KNOWN location: its
+    response ``Kw`` (wires, ticks; ADC per electron) in stationary noise with per-sample power
+    spectra on the full DFT grid of length N = len(Pi) (``E|N_k|^2 = N P_k``):
+
+      I = sum_k [sum_w |K_w(k)|^2 - c_k |sum_w K_w(k)|^2] / (N Pi_k),
+
+    ``Pi`` the per-wire independent (incoherent) part; ``Pc`` an optional part common to the
+    ``n_group`` wires of a readout group holding the deposit, as an optimal estimator treats it
+    (``c_k = Pc_k / (Pi_k + n_group Pc_k)``, Sherman-Morrison) or, ``optimal=False``, as if it were
+    independent per wire (``Pi + Pc`` on the diagonal). The matched filter attains
+    ``sigma_q = 1 / sqrt(I)``."""
+    Pi = np.asarray(Pi, np.float64)
+    N = len(Pi)
+    F = np.fft.fft(np.asarray(Kw, np.float64), n=N, axis=1)
+    S2 = (np.abs(F) ** 2).sum(0)
+    if Pc is None:
+        return float((S2 / (N * Pi)).sum())
+    Pc = np.asarray(Pc, np.float64)
+    if not optimal:
+        return float((S2 / (N * (Pi + Pc))).sum())
+    return float(((S2 - Pc / (Pi + n_group * Pc) * np.abs(F.sum(0)) ** 2) / (N * Pi)).sum())
 
 
 def enc_electrons(rms_adc, R):

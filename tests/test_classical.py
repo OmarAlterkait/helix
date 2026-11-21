@@ -111,3 +111,30 @@ def test_smooth_spectrum_preserves_a_constant():
     P = torch.full((12, 30), 2.5, dtype=torch.float64)
     np.testing.assert_allclose(C.smooth_spectrum(P, 5, 9).numpy(), 2.5)
     assert C.smooth_spectrum(P, 5, 9).shape == P.shape
+
+
+def test_point_charge_info_white_and_coherent():
+    R, _, _ = _kernel()
+    Kw = R.T                                                         # (3 wires, 61 ticks)
+    N, sig = 1024, 1.7
+    Pi = np.full(N, sig ** 2)
+    # white noise: the matched filter's variance is sigma^2 / sum K^2
+    assert C.point_charge_info(Kw, Pi) == pytest.approx((Kw ** 2).sum() / sig ** 2, rel=1e-9)
+    Pc = np.full(N, 2.5 ** 2)
+    opt, unc = C.point_charge_info(Kw, Pi, Pc), C.point_charge_info(Kw, Pi, Pc, optimal=False)
+    assert unc < opt < C.point_charge_info(Kw, Pi)                   # a known common mode costs little
+    # a common mode is invisible to a response summing to zero over the group's wires
+    Kz = np.stack([Kw[1], -Kw[1]])
+    assert C.point_charge_info(Kz, Pi, Pc) == pytest.approx(C.point_charge_info(Kz, Pi), rel=1e-9)
+
+
+def test_point_charge_info_matches_a_toy():
+    rng = np.random.default_rng(1)
+    R, _, _ = _kernel()
+    Kw = R.T
+    N, sig, q = 512, 1.0, 400.0
+    I = C.point_charge_info(Kw, np.full(N, sig ** 2))
+    K = np.zeros((3, N)); K[:, 100:100 + Kw.shape[1]] = Kw
+    X = q * K[None] + rng.normal(0, sig, (4000, 3, N))
+    qhat = (X * K[None]).sum((1, 2)) / (K ** 2).sum()                # white: the matched filter is K itself
+    assert qhat.std() == pytest.approx(1 / np.sqrt(I), rel=0.05)
