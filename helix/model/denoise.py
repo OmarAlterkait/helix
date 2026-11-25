@@ -243,11 +243,22 @@ class DenoiseModel(nn.Module):
             if self.freeze_encoder or not n.startswith(ENCODER_PREFIXES):
                 p.requires_grad_(False)
 
-    def outputs(self, B, idx, aux, nbr):
+    def outputs(self, B, idx, aux, nbr, group=None):
         """The head's whole output per queried cell (:meth:`CellDecoder.forward`)."""
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_encoder):
             feats = self.fm.encode(B)
-        return self.head(feats, idx, aux, nbr, B)
+        return self.head(feats, idx, aux, nbr, B, group=group)
+
+    def join(self, B):
+        """``(idx, aux, nbr, group)`` of the cells ``q_key`` (:class:`helix.data.denoise.
+        DenoiseBlocks`), joined to the tokens on the model's device, one ``nbr`` row per
+        neighbourhood -- what :func:`helix.eval.denoise.load_denoiser`'s predict does."""
+        from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors
+        keys, ck, cfg = B["q_key"], B["cell_key"], self.tokenizer
+        bl, grid = B["q_bl"].tolist(), tuple(B["q_grid"].tolist())
+        idx, aux = cell_inputs(keys, ck, bl, cfg, grid)
+        rep, group = cell_groups(keys, bl, cfg, grid)
+        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid), group
 
     def predict(self, B, idx, aux, nbr):
         """``(charge, presence_logit)`` per queried cell, float32, whatever the head."""
@@ -256,7 +267,7 @@ class DenoiseModel(nn.Module):
     def forward(self, batch):
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
-        out = self.outputs(B, B["q_idx"], B["q_aux"], B["q_nbr"])
+        out = self.outputs(B, *(self.join(B) if "q_key" in B else (B["q_idx"], B["q_aux"], B["q_nbr"])))
         y_hat, logit = out[0], out[1]
         y, present = B["q_y"].float(), B["q_present"].float()
         bce = nn.functional.binary_cross_entropy_with_logits(logit, present)

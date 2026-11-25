@@ -172,6 +172,80 @@ class DenoiseRows:
         return np.concatenate(out) if out else np.zeros(0, np.int64)
 
 
+class DenoiseBlocks:
+    """The denoiser's labels on cells drawn from the INPUT alone: every covered cell of
+    ``n_blocks`` random blocks (``block`` = wires, ticks) of the event's token footprints.
+
+    The truth never decides which cells are asked, so each row is a draw from p(truth | input) and
+    the presence head is calibrated on natural cells by construction. (:class:`DenoiseRows` draws
+    charged cells, cells near charge and charge-free windows; a presence head trained on it says
+    "charge" at that mix's rate, ~2.1 in log-odds above the natural one at 1 x 4: the haze.)
+    Blocks are uniform over those any token's footprint touches, so cells are too; each block's
+    cells share their token neighbourhoods, which the head's grouped path exploits.
+
+    Adds ``q_key`` (n,) int64 the cells (sorted), ``q_y``, ``q_present`` as DenoiseRows, and what the
+    model needs to join them to tokens on its device: ``q_grid`` (2,), ``q_bl`` (the band lengths)."""
+
+    scope = "sample"
+
+    def __init__(self, part="coeff", *, n_blocks=2000, block=(16, 128), support_min_q=25.0, seed=None):
+        self.part, self.n_blocks, self.block = part, int(n_blocks), (int(block[0]), int(block[1]))
+        self.support_min_q, self.seed = float(support_min_q), seed
+
+    def __call__(self, data):
+        from helix.model.tokenize import _name_hash
+        tok = data[self.part]
+        meta = tok.get("_meta") or {}
+        if "cfg" not in meta or "cell_key" not in tok:
+            raise KeyError(f"DenoiseBlocks: part {self.part!r} is not tokenized -- it runs after CoeffTokenize")
+        if "cells" not in data:
+            raise KeyError("DenoiseBlocks: no 'cells' in the sample -- the dataset needs modalities=('coeff', 'cells')")
+        cells, grid = data["cells"], grid_of(data["cells"])
+        rng = np.random.default_rng(None if self.seed is None else [int(self.seed), _name_hash(str(data.get("name", "")))])
+        bl = np.asarray(meta["band_lengths"], np.int64)
+        keys = self.cells(np.asarray(tok["cell_key"], np.int64), bl, meta["cfg"], grid, rng)
+        q, tkeys = np.zeros(len(keys)), np.asarray(cells["key"], np.int64)
+        if len(tkeys) and len(keys):
+            pos = np.clip(np.searchsorted(tkeys, keys), 0, len(tkeys) - 1)
+            hit = tkeys[pos] == keys
+            q[hit] = np.asarray(cells["q"], np.float64)[pos[hit]]
+        y = np.log1p(q / Q0).astype(np.float32)
+        tok.update(q_key=keys, q_y=y, q_present=(y > np.log1p(self.support_min_q / Q0)).astype(np.float32),
+                   q_grid=np.array(grid, np.int64), q_bl=bl)
+        return data
+
+    def cells(self, cell_key, bl, cfg, grid, rng):
+        """The covered cells (sorted keys) of the drawn blocks: exactly the event's natural covered
+        cells (:func:`helix.eval.denoise.footprint_cells`) that lie in them."""
+        from helix.eval.denoise import footprint_cells
+        from helix.model.tokenize import tick_of_tau, unpack_cell_key
+        nw, nt = grid.cells(*self.block)
+        g, b, wb, tb = unpack_cell_key(cell_key)
+        lo = tick_of_tau(tb * cfg.pt - 0.5, g, b, cfg)
+        # footprint_cells' own span (it starts one cell early and ends up to two cells late), so a
+        # block reached only by a span's margin is still one its tokens can be found by
+        f0 = np.floor(lo / grid.ft).astype(np.int64) - 1
+        n = np.ceil(cfg.pt * (1 << np.asarray(cfg.lev))[b] / grid.ft).astype(np.int64) + 3
+        OFF = 4096 // nt + 1                                              # tick cells may be < 0
+        b0, b1 = f0 // nt + OFF, (f0 + n - 1) // nt + OFF
+        bw = (wb * cfg.pw // grid.fw) // nw
+        bw1 = ((wb * cfg.pw + cfg.pw - 1) // grid.fw) // nw
+        if (bw != bw1).any():
+            raise ValueError(f"DenoiseBlocks: a {self.block[0]}-wire block is not a whole number of {cfg.pw}-wire tokens")
+        pack = lambda G, W, T: (G << 40) | (W << 20) | T                 # noqa: E731
+        k = int((b1 - b0).max()) + 1 if len(b0) else 0
+        T = b0[:, None] + np.arange(k)
+        tok_blocks = np.where(T <= b1[:, None], pack(g[:, None], bw[:, None], T), -1)
+        cand = np.unique(tok_blocks)
+        cand = cand[cand >= 0]
+        if not len(cand):
+            return np.zeros(0, np.int64)
+        pick = np.sort(rng.choice(cand, min(self.n_blocks, len(cand)), replace=False))
+        keys = footprint_cells(cell_key, bl, cfg, grid, tokens=cell_key[np.isin(tok_blocks, pick).any(1)])
+        G, W, C = unkey(keys)
+        return keys[np.isin(pack(G, W // nw, C // nt + OFF), pick)]
+
+
 def near_windows(keys, q, rng, grid, n=60, margin=None, pad=None):
     """Charge-free windows NEAR activity, as pixel origins ``[(g, w0, t0)]``.
 

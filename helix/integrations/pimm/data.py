@@ -14,7 +14,7 @@ from pimm.datasets.builder import DATASETS
 from pimm.datasets.transform import Compose
 from pimm.datasets.transform.common import TRANSFORMS
 
-from helix.data.denoise import DenoiseRows
+from helix.data.denoise import DenoiseBlocks, DenoiseRows
 from helix.model.tokenize import CoeffTokenize
 
 
@@ -23,6 +23,7 @@ from helix.model.tokenize import CoeffTokenize
 # can live in helix with no pimm import. Only the NAMES have to reach pimm's registry.
 TRANSFORMS.register_module(module=CoeffTokenize, name="CoeffTokenize")
 TRANSFORMS.register_module(module=DenoiseRows, name="DenoiseRows")
+TRANSFORMS.register_module(module=DenoiseBlocks, name="DenoiseBlocks")
 
 
 @TRANSFORMS.register_module()
