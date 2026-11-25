@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 from helix.model.blocks import (Block, CrossBlock, ResponseFiLM, _blocks, _ckpt, _cu_chunks,
                                 _cu_even, _inverse, _permute, rope_angles, rope_tables)
-from helix.model.loss import cat_head_sparse
+from helix.model.loss import cat_head_sparse, empty_nats
 
 
 # Training-policy options: how to mask, how a step executes. They carry no
@@ -24,6 +24,10 @@ from helix.model.loss import cat_head_sparse
 # with probability plane_frac, whole-location masking with loc_frac, mask_mode
 # otherwise. They are NOT mask_mode="plane" / "loc", which mask that way every
 # step. loc_ticks is a location's length in time (make_mask).
+#
+# mask_ratio is a number, or (lo, hi): drawn uniformly per step. A fixed ratio trains one
+# conditional, p(masked | a quarter of the event); a range trains the conditionals from few to
+# many observed patches.
 #
 # act_ckpt recomputes each block's activations in the backward pass instead of
 # storing them: ~1.3x the step for a fraction of the activation memory, which is
@@ -329,7 +333,7 @@ class FMModel(nn.Module):
                 out[i + 1] = _permute(xp, inv)
         return _permute(xp, inv), out
 
-    def _decode(self, qm, xv, qpos, kpos):
+    def _decode(self, qm, xv, qpos, kpos, n_tok):
         """The grouped-cross decoder. ``qpos`` / ``kpos`` are (t_phys, ang_t, ang_w)
         of the queries / keys.
 
@@ -342,13 +346,17 @@ class FMModel(nn.Module):
         hidden-Y queries outside their keys' time range. Query groups are
         therefore uneven and may be empty; the varlen ``cu`` boundaries carry both.
 
+        ``n_tok``: how many of the queries are masked tokens. It sets the number of groups; queries
+        beside them (empty patches) join the groups their times fall in, so that how many there are
+        changes no other query's keys.
+
         ``rope_split`` does not reach the decoder: it keeps the wire rotation,
         since it needs the wire address to know which wire it reconstructs
         (dropping it froze reconstruction, var_expl ~2%)."""
         (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
         Tq, Tk, dev = qm.shape[0], xv.shape[0], xv.device
         qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
-        nb = max(1, min((max(Tq, Tk) + self.gd - 1) // self.gd, Tk))
+        nb = max(1, min((max(n_tok, Tk) + self.gd - 1) // self.gd, Tk))
         cuk = _cu_even(Tk, nb, dev)
         # cuq[j] = the queries earlier than key group j's first key
         cuq = torch.cat([cuk.new_zeros(1),
@@ -375,10 +383,14 @@ class FMModel(nn.Module):
         at, aw = self._angles(B)
         return self._encode(B, None, at, aw, layers)[1]
 
-    def forward_feat(self, B, tok_mask, masked_only=False):
+    def forward_feat(self, B, tok_mask, masked_only=False, empty=None):
         """(N, d) decoded features: visible rows are the encoder's output, masked
         rows the decoder's. ``masked_only`` -> (decoded rows, their indices), for
-        an objective that reads nothing else."""
+        an objective that reads nothing else.
+
+        ``empty`` (m,) bool over the batch's empty patches (``e_*``: :func:`helix.model.tokenize.
+        empty_patches`): those are queried beside the masked tokens, by the same query -- position
+        and response, nothing that says they are empty -- and their features are returned third."""
         at, aw = self._angles(B)
         # ONE host sync (the visible count) instead of one per boolean-mask index
         # below: a stable argsort of the mask lists visible rows then masked rows,
@@ -391,12 +403,21 @@ class FMModel(nn.Module):
         xv, _ = self._encode(B, vis_idx, atv, awv)
 
         # the mask queries carry the (known) position and response conditioning
-        band, plane = B["band_id"][mask_idx], B["plane_id"][mask_idx]
-        g, b = self.film(band, plane, B["wirefeat"][mask_idx])
-        qm = g * self.mask_tok.expand(mask_idx.numel(), self.d) + b
+        Q = {k: B[k][mask_idx] for k in ("band_id", "plane_id", "wirefeat", "t_phys", "wire_pos")}
+        if empty is not None:
+            e = empty.nonzero().squeeze(1)
+            Q = {k: torch.cat([v, B[n][e].to(v.dtype)]) for (k, v), n in
+                 zip(Q.items(), ("e_band", "e_plane", "e_wirefeat", "e_t", "e_wire"))}
+        qat, qaw = self._angles(Q)
+        band, plane = Q["band_id"], Q["plane_id"]
+        g, b = self.film(band, plane, Q["wirefeat"])
+        qm = g * self.mask_tok.expand(band.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
-        qm = self._decode(qm, xv, (B["t_phys"][mask_idx], at[mask_idx], rows(aw, mask_idx)),
-                          (B["t_phys"][vis_idx], atv, awv))
+        qm = self._decode(qm, xv, (Q["t_phys"], qat, qaw), (B["t_phys"][vis_idx], atv, awv),
+                          mask_idx.numel())
+        if empty is not None:
+            f, n_m = self.dec_norm(qm), mask_idx.numel()
+            return f[:n_m], mask_idx, f[n_m:]
         if masked_only:
             return self.dec_norm(qm), mask_idx
         x = torch.zeros(B["inp"].shape[0], self.d, dtype=xv.dtype, device=xv.device)
@@ -473,8 +494,15 @@ class FMModel(nn.Module):
                 m = "plane"
             elif r < self.plane_frac + self.loc_frac:
                 m = "loc"
+        ratio = self.mask_ratio if ratio is None else ratio
+        if not isinstance(ratio, (int, float)):
+            lo, hi = ratio
+            dev = B["plane_id"].device
+            u = torch.rand((), generator=gen, device=dev) if (gen is not None and gen.device.type == dev.type) \
+                else torch.rand((), device=dev)
+            ratio = lo + (hi - lo) * u
         return make_mask(B, m,
-                         self.mask_ratio if ratio is None else ratio,
+                         ratio,
                          self.n_planes if n_planes is None else n_planes, gen=gen,
                          loc_ticks=self.loc_ticks)
 
@@ -494,14 +522,28 @@ class FMModel(nn.Module):
                 f"helix.model.tokenize.to_fm() emits all of them")
 
     def forward(self, batch, tok_mask=None):
-        """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``.
+        """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``: the masked patches'
+        negative log-likelihood in nats, per occupied masked slot (``occ + val + empty``, its parts).
 
-        Draws the mask (unless one is supplied), decodes the masked rows and
-        applies the categorical objective to them."""
+        Draws the mask (unless one is supplied; ``(tokens, empty)`` with empty patches in the
+        batch), decodes the masked rows and applies the objective to them."""
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
         self.require_batch_keys(B)
-        return self._forward_one(B, self.make_mask(B) if tok_mask is None else tok_mask)
+        return self._forward_one(B, self._step_mask(B) if tok_mask is None else tok_mask)
+
+    def _step_mask(self, B):
+        """:meth:`make_mask` of the tokens -- and, with empty patches in the batch, of the tokens and
+        the empty ones TOGETHER, ``(tokens, empty)``: one draw decides what is hidden, whether or
+        not there is anything there, so being queried says nothing about occupancy."""
+        if "e_band" not in B:
+            return self.make_mask(B)
+        n = B["n_cells"]
+        A = {k: torch.cat([B[k], B[e].to(B[k].dtype)]) for k, e in
+             (("plane_id", "e_plane"), ("t_phys", "e_t"), ("wire_pos", "e_wire"))}
+        A["n_cells"] = A["plane_id"].shape[0]
+        mask = self.make_mask(A)
+        return mask[:n], mask[n:]
 
     def _forward_one(self, B, m):
         if not getattr(self, "_bins_checked", False):
@@ -513,10 +555,20 @@ class FMModel(nn.Module):
                  "cannot invent.")
         # Only masked rows enter the objective, so only they are decoded, and the
         # value head is evaluated only on the slots it weights.
-        feat, rows = self.forward_feat(B, m, masked_only=True)
-        bce, vloss = cat_head_sparse(self, feat, B, rows)
-        return {"loss": bce + vloss, "bce": bce.detach(), "val": vloss.detach(),
-                "masked_frac": m.float().mean().detach()}
+        if "e_band" not in B:
+            feat, rows = self.forward_feat(B, m, masked_only=True)
+            occ, val, n = cat_head_sparse(self, feat, B, rows)
+            empty = occ * 0
+        else:
+            # A masked patch is occupied or empty: the sampled empty ones hidden by this step's
+            # mask, weighted back up to all of them, complete the sum over the masked patches.
+            m, em = m
+            feat, rows, ef = self.forward_feat(B, m, masked_only=True, empty=em)
+            occ, val, n = cat_head_sparse(self, feat, B, rows)
+            empty = empty_nats(self, ef, B["e_valid"][em], B["e_weight"][0])
+        n = n.clamp(min=1)
+        return {"loss": (occ + val + empty) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
+                "empty": (empty / n).detach(), "masked_frac": m.float().mean().detach()}
 
 
 for _k, _v in _TRAIN_OPTS.items():       # class defaults; build_fm overrides per instance

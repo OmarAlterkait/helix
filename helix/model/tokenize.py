@@ -365,6 +365,47 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     )
 
 
+def empty_patches(tok, n, rng, *, gids, n_wires, band_lengths, cfg, wire_valid=None):
+    """``n`` (or all, if fewer) of the event's EMPTY patches -- the ones of the detector's patch grid
+    no kept coefficient lies in, with a valid slot -- drawn uniformly, as decoder queries::
+
+        e_band, e_plane (m,) int64; e_t, e_wire (m,) float32; e_valid (m, n_slot) bool
+        e_weight (1,) float32     number of empty patches / number drawn
+
+    ``tok``: :func:`assemble`'s output. Every patch of the grid is either a token or empty, and a
+    drawn sample weighted by ``e_weight`` sums, in expectation, to the sum over all the empty ones.
+    The fields are the ones ``assemble`` gives a token (its ``cell_t``, ``cell_wire``, ``valid``)."""
+    cfg = _require_cfg(cfg)
+    pw, pt = cfg.pw, cfg.pt
+    gids, bl = np.asarray(gids, np.int64), np.asarray(band_lengths, np.int64)
+    nw = np.asarray(n_wires, np.int64)
+    grids = []
+    for r, g in enumerate(gids.tolist()):
+        for b in range(cfg.n_bands):
+            W, T = np.meshgrid(np.arange(-(-int(nw[r]) // pw)), np.arange(-(-int(bl[b]) // pt)), indexing="ij")
+            grids.append(np.stack([np.full(W.size, g), np.full(W.size, b), W.ravel(), T.ravel()], 1))
+    G = np.concatenate(grids)
+    key = cell_key(G[:, 0], G[:, 1], G[:, 2] * pw, G[:, 3] * pt, cfg)
+    G = G[~np.isin(key, tok["cell_key"])]
+
+    def slots(P):
+        wok = (P[:, 2, None] * pw + np.arange(pw)) < nw[gid_rows(P[:, 0], gids)][:, None]
+        if wire_valid is not None:
+            wv = np.asarray(wire_valid, bool)
+            wok &= wv[gid_rows(P[:, 0], gids)[:, None], np.minimum(P[:, 2, None] * pw + np.arange(pw), wv.shape[1] - 1)]
+        tok_ = (P[:, 3, None] * pt + np.arange(pt)) < bl[P[:, 1]][:, None]
+        return (wok[:, :, None] & tok_[:, None, :]).reshape(len(P), cfg.n_slot)
+    if wire_valid is not None:                          # a patch of excluded wires only has nothing to predict
+        G = G[slots(G).any(1)]
+    m = min(int(n), len(G))
+    P = G[np.sort(rng.choice(len(G), m, replace=False))] if m else G[:0]
+    dec = (1 << np.asarray(cfg.lev, np.int64)).astype(np.float32)
+    t = ((P[:, 3].astype(np.float32) * pt + pt / 2.0 + np.asarray(cfg.delta, np.float32)[P[:, 1]]) * dec[P[:, 1]]
+         - np.asarray(cfg.toff, np.float32)[P[:, 0] % 3]).astype(np.float32)
+    return dict(e_band=P[:, 1].copy(), e_plane=P[:, 0].copy(), e_t=t, e_wire=(P[:, 2] * pw).astype(np.float32),
+                e_valid=slots(P), e_weight=np.array([len(G) / max(m, 1)], np.float32))
+
+
 # ---- the inverse: tokens -> coefficient rows -------------------------------
 
 def _rows_from_grid(occ_mask, values, cell_band, cell_gid, cell_wb, cell_tb, *, gids, norm_sigma, cfg):
@@ -541,12 +582,13 @@ class CoeffTokenize:
     scope = "sample"
 
     def __init__(self, part="coeff", cfg=None, dead_frac=0.0, seed=None, gids=None,
-                 n_wires=None, band_lengths=None, norm_sigma=None):
+                 n_wires=None, band_lengths=None, norm_sigma=None, n_empty=0):
         cfg = _require_cfg(cfg)
         self.part = part
         self.cfg = patch_config(cfg)
         self.dead_frac = float(dead_frac)
         self.seed = seed
+        self.n_empty = int(n_empty)             # empty patches to query beside the tokens (empty_patches)
         self._override = dict(gids=gids, n_wires=n_wires,
                               band_lengths=band_lengths, norm_sigma=norm_sigma)
 
@@ -576,6 +618,12 @@ class CoeffTokenize:
             gids=m["gids"], n_wires=m["n_wires"], band_lengths=m["band_lengths"],
             norm_sigma=m["norm_sigma"], cfg=self.cfg,
             dead_frac=self.dead_frac, rng=rng, wire_valid=m.get("wire_valid"))
+        if self.n_empty > 0:
+            e = empty_patches(tok, self.n_empty, np.random.default_rng() if rng is None else rng, gids=m["gids"],
+                              n_wires=m["n_wires"], band_lengths=m["band_lengths"], cfg=self.cfg,
+                              wire_valid=m.get("wire_valid"))
+            e["e_wirefeat"] = (e["e_wire"] / np.float32(NW_MAX))[:, None].astype(np.float32)
+            tok.update(e)
         n_cells = tok.pop("n_cells")
         # Emit the names the model gathers, not assemble()'s cell_* vocabulary.
         # It must run HERE, before the terminal Collect — Collect selects by

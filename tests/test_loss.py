@@ -7,7 +7,6 @@ import torch.nn.functional as F                                    # noqa: E402
 import numpy as np
 
 from helix.model.loss import bucketize_bins, losses_cat            # noqa: E402
-from helix.model.loss import bucketize_bins, losses_cat  # noqa: E402
 from helix.model.tokenize import bin_centroids_ratio
 
 
@@ -34,7 +33,7 @@ def _batch(n_cells=6, n_slot=4, seed=0):
 EDGES = torch.linspace(-3, 3, K_C + 1).repeat(2, 1)
 
 
-def test_bce_is_masked_only_and_is_the_bce_formula():
+def test_occupancy_nats_are_masked_only_and_are_the_summed_bce():
     """Occupancy BCE is supervised on MASKED cells only: visible occupancy is
     observed, so supervising it would leak the answer."""
     B = _batch()
@@ -43,29 +42,29 @@ def test_bce_is_masked_only_and_is_the_bce_formula():
     logits = torch.randn(6, 4, K_C, generator=g)
     m = torch.zeros(6, dtype=torch.bool); m[::2] = True
 
-    bce, _ = losses_cat(occ_logit, logits, B, m, EDGES)
+    bce, _, _ = losses_cat(occ_logit, logits, B, m, EDGES)
     sel = m[:, None] & B["valid"]
-    want = F.binary_cross_entropy_with_logits(occ_logit[sel], B["occ"][sel])
+    want = F.binary_cross_entropy_with_logits(occ_logit[sel], B["occ"][sel], reduction="sum")
     assert torch.allclose(bce, want), "BCE is not the masked-only BCE it claims"
 
     # and it must actually IGNORE the visible half: perturbing visible logits
     # cannot move it.
     pert = occ_logit.clone(); pert[~m] += 5.0
-    bce2, _ = losses_cat(pert, logits, B, m, EDGES)
+    bce2, _, _ = losses_cat(pert, logits, B, m, EDGES)
     assert torch.allclose(bce, bce2), "visible occupancy leaked into the BCE"
 
 
-def test_value_term_is_the_cross_entropy_of_the_true_bin_on_masked_active_slots():
+def test_value_nats_are_the_summed_cross_entropy_of_the_true_bin_on_masked_active_slots():
     B = _batch()
     g = torch.Generator().manual_seed(2)
     logits = torch.randn(6, 4, K_C, generator=g)
     m = torch.zeros(6, dtype=torch.bool); m[:3] = True
 
-    _, val = losses_cat(torch.zeros(6, 4), logits, B, m, EDGES)
+    _, val, n = losses_cat(torch.zeros(6, 4), logits, B, m, EDGES)
     act = m[:, None] & B["valid"] & B["occ"].bool()
     binid = bucketize_bins(B["tgt"], B["band_id"], EDGES, K_C)
-    want = F.cross_entropy(logits[act], binid[act])
-    assert torch.allclose(val, want)
+    want = F.cross_entropy(logits[act], binid[act], reduction="sum")
+    assert torch.allclose(val, want) and int(n) == int(act.sum())
 
 
 # ---- per-band binning (bucketize_bins, losses_cat) ---------------------------------------
@@ -142,7 +141,7 @@ def test_matches_the_original_ON_the_edges():
         "tie-break differs: a value exactly on an edge lands in a different bin"
 
 
-def test_losses_cat_value_is_unchanged():
+def test_losses_cat_value_bins_as_the_reference():
     """End to end: the loss itself, not just the index."""
     g = torch.Generator().manual_seed(3)
     n_cells, n_slot = 200, 32
@@ -156,7 +155,7 @@ def test_losses_cat_value_is_unchanged():
     mask = torch.zeros(n_cells, dtype=torch.bool); mask[::2] = True
     e = _edges()
 
-    bce, val = losses_cat(occ_logit, logits, B, mask, e)
+    _, val, _ = losses_cat(occ_logit, logits, B, mask, e)
 
     # recompute with the reference index
     import torch.nn.functional as F
@@ -164,7 +163,7 @@ def test_losses_cat_value_is_unchanged():
     ce_e = F.cross_entropy(logits.reshape(-1, K), binid.reshape(-1),
                            reduction="none").view_as(tgt)
     act = occ.bool() & B["valid"] & mask[:, None]
-    want = (ce_e * act).sum() / act.sum().clamp(min=1)
+    want = (ce_e * act).sum()
     assert torch.equal(val, want), f"loss changed: {float(val)} vs {float(want)}"
 
 
