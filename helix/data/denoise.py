@@ -184,12 +184,18 @@ class DenoiseBlocks:
     cells share their token neighbourhoods, which the head's grouped path exploits.
 
     Adds ``q_key`` (n,) int64 the cells (sorted), ``q_y``, ``q_present`` as DenoiseRows, and what the
-    model needs to join them to tokens on its device: ``q_grid`` (2,), ``q_bl`` (the band lengths)."""
+    model needs to join them to tokens on its device: ``q_grid`` (2,), ``q_bl`` (the band lengths).
+
+    ``n_charged`` > 0 adds that many of the event's charged cells, drawn uniformly, for the CHARGE
+    term alone (``q_block`` False: the model keeps them out of the presence term). Which charged
+    cells are asked does not depend on their charge, so charge given presence stays unbiased; a
+    block's charged cells are a few tracks, these are the whole event's."""
 
     scope = "sample"
 
-    def __init__(self, part="coeff", *, n_blocks=2000, block=(16, 128), support_min_q=25.0, seed=None):
+    def __init__(self, part="coeff", *, n_blocks=2000, block=(16, 128), n_charged=0, support_min_q=25.0, seed=None):
         self.part, self.n_blocks, self.block = part, int(n_blocks), (int(block[0]), int(block[1]))
+        self.n_charged = int(n_charged)
         self.support_min_q, self.seed = float(support_min_q), seed
 
     def __call__(self, data):
@@ -203,15 +209,28 @@ class DenoiseBlocks:
         cells, grid = data["cells"], grid_of(data["cells"])
         rng = np.random.default_rng(None if self.seed is None else [int(self.seed), _name_hash(str(data.get("name", "")))])
         bl = np.asarray(meta["band_lengths"], np.int64)
-        keys = self.cells(np.asarray(tok["cell_key"], np.int64), bl, meta["cfg"], grid, rng)
-        q, tkeys = np.zeros(len(keys)), np.asarray(cells["key"], np.int64)
+        ck = np.asarray(tok["cell_key"], np.int64)
+        keys = self.cells(ck, bl, meta["cfg"], grid, rng)
+        tkeys = np.asarray(cells["key"], np.int64)
+        block = np.ones(len(keys), bool)
+        if self.n_charged > 0:
+            from helix.model.cells_join import covering_tokens
+            sig = tkeys[np.asarray(cells["q"]) > self.support_min_q]
+            sig = rng.choice(sig, min(self.n_charged, len(sig)), replace=False)
+            sig = np.setdiff1d(sig, keys)
+            sig = sig[(covering_tokens(sig, ck, bl, meta["cfg"], grid) >= 0).any(1)]
+            block = np.concatenate([block, np.zeros(len(sig), bool)])
+            keys = np.concatenate([keys, sig])
+            o = np.argsort(keys)
+            keys, block = keys[o], block[o]
+        q = np.zeros(len(keys))
         if len(tkeys) and len(keys):
             pos = np.clip(np.searchsorted(tkeys, keys), 0, len(tkeys) - 1)
             hit = tkeys[pos] == keys
             q[hit] = np.asarray(cells["q"], np.float64)[pos[hit]]
         y = np.log1p(q / Q0).astype(np.float32)
         tok.update(q_key=keys, q_y=y, q_present=(y > np.log1p(self.support_min_q / Q0)).astype(np.float32),
-                   q_grid=np.array(grid, np.int64), q_bl=bl)
+                   q_block=block, q_grid=np.array(grid, np.int64), q_bl=bl)
         return data
 
     def cells(self, cell_key, bl, cfg, grid, rng):

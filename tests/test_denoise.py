@@ -243,6 +243,36 @@ def test_blocks_do_not_see_the_truth(sample):
     assert not t["q_present"].any()
 
 
+def test_extra_charged_cells_are_for_the_charge_term_alone(sample):
+    """They are charged cells outside the blocks, drawn whatever their charge; the presence rows are
+    the same blocks; and they do not move the presence term."""
+    from helix.model.denoise import cat_nll_per_charged
+    a = _blocks(sample, seed=0, n_blocks=5)["coeff"]
+    b = _blocks(sample, seed=0, n_blocks=5, n_charged=200)["coeff"]
+    np.testing.assert_array_equal(b["q_key"][b["q_block"]], a["q_key"])
+    assert (~b["q_block"]).sum() > 0 and b["q_present"][~b["q_block"]].all() and (np.diff(b["q_key"]) > 0).all()
+    edges = cat_edges(25.0, 7.5, 16)
+    y, pres, blk = (torch.from_numpy(b[k]).float() for k in ("q_y", "q_present", "q_block"))
+    lg = torch.randn(len(y), 17, generator=torch.Generator().manual_seed(0))
+    occ, _ = cat_nll_per_charged(lg, y, pres, blk, edges, 0.3)
+    lg2 = torch.where(blk.bool()[:, None], lg, lg + 3 * torch.randn_like(lg))
+    occ2, _ = cat_nll_per_charged(lg2, y, pres, blk, edges, 0.3)
+    torch.testing.assert_close(occ, occ2)
+
+
+def test_per_charged_on_blocks_alone_is_the_joint_cross_entropy():
+    """The chain rule: with every row a block row, the two terms sum to cat_loss over every row,
+    counted per charged row instead of per row."""
+    from helix.model.denoise import cat_nll_per_charged
+    g = torch.Generator().manual_seed(0)
+    edges = cat_edges(25.0, 7.5, 16)
+    present = (torch.rand(400, generator=g) < 0.1).float()
+    y = present * (0.5 + 6 * torch.rand(400, generator=g))
+    lg = torch.randn(400, 17, generator=g)
+    occ, val = cat_nll_per_charged(lg, y, present, torch.ones(400), edges, 0.3)
+    torch.testing.assert_close(occ + val, cat_loss(lg, y, present, edges, 0.3) * 400 / present.sum())
+
+
 def test_blocks_train_through_the_grouped_head(fm_run, sample_1x4):
     """The join on the model's device gives per-cell inputs' own outputs; gradients reach encoder and head."""
     d, _ = fm_run
