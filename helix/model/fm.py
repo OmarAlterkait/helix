@@ -39,7 +39,11 @@ from helix.model.loss import cat_head_sparse
 # implementation choice, not an architecture one. Needs qk_norm and head dim 64.
 _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
                    plane_frac=0.0, loc_frac=0.0, loc_ticks=128.0,
-                   compile_blocks=False, act_ckpt=False, fused_qk=False)
+                   compile_blocks=False, act_ckpt=False, fused_qk=False,
+                   pmi_weight=0.0, pmi_every=4, pmi_teacher=None, pmi_units=64)
+# pmi_*: the PMI term (helix.model.pmi), active when the model has a pmi_head (pmi_dim > 0) and
+# pmi_weight > 0: every pmi_every-th training forward adds pmi_weight x the PMI loss, its targets from
+# the frozen FM run pmi_teacher (loaded on first use, never saved or trained).
 
 
 # ---- MAE token masking ----------------------------------------------------------------------
@@ -126,7 +130,7 @@ class FMModel(nn.Module):
     def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
                  heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
                  mup=False, d_base=128, wire_rope=True, qk_norm=False,
-                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0):
+                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0, pmi_dim=0):
         super().__init__()
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
@@ -193,6 +197,14 @@ class FMModel(nn.Module):
                 self.embed.weight.zero_()
                 self.embed.weight[:, :old.in_features].copy_(old.weight)
                 self.embed.bias.copy_(old.bias)
+        # The PMI head (helix.model.pmi) is built LAST, so every other parameter draws the same
+        # random numbers as without it; absent (None) at pmi_dim 0, so old checkpoints load unchanged.
+        self.pmi_dim = int(pmi_dim)
+        if self.pmi_dim > 0:
+            from helix.model.pmi import PMIHead
+            self.pmi_head = PMIHead(d, k=self.pmi_dim)
+        else:
+            self.pmi_head = None
 
     # ---- muP machinery (Tensor Programs V, arXiv:2203.03466; mup pkg; EleutherAI guide) ----
     # Category map for THIS model. INPUT = fixed-fan_in maps into width-d space
@@ -402,6 +414,30 @@ class FMModel(nn.Module):
         x = torch.zeros(B["inp"].shape[0], self.d, dtype=xv.dtype, device=xv.device)
         return self.dec_norm(x.index_copy(0, vis_idx, xv).index_copy(0, mask_idx, qm))
 
+    def rows_loglik(self, B, vis, rows):
+        """Per row in ``rows`` (hidden): its log-likelihood under the objective's two terms -- the
+        occupancy of every valid slot and the value bin of every occupied one -- given the tokens
+        ``vis`` (bool mask) as context. Only ``rows`` are decoded. nats, float32."""
+        import torch.nn.functional as F
+        from helix.model.loss import bucketize_bins
+        at, aw = self._angles(B)
+        vis_idx = torch.nonzero(vis)[:, 0]
+        sel = lambda a, i: None if a is None else a[i]
+        xv, _ = self._encode(B, vis_idx, at[vis_idx], sel(aw, vis_idx))
+        band, plane = B["band_id"][rows], B["plane_id"][rows]
+        g, b = self.film(band, plane, B["wirefeat"][rows])
+        qm = g * self.mask_tok.expand(rows.numel(), self.d) + b
+        qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
+        f = self.dec_norm(self._decode(qm, xv, (B["t_phys"][rows], at[rows], sel(aw, rows)),
+                                       (B["t_phys"][vis_idx], at[vis_idx], sel(aw, vis_idx)))).float()
+        valid, occ, tgt = B["valid"][rows].bool(), B["occ"][rows].float(), B["tgt"][rows]
+        lo = self.occ_head(f).float() * self.readout_mult
+        lv = (self.val_head(f).float() * self.readout_mult).view(-1, self.n_slot, self.n_bins)
+        ll_occ = -(F.binary_cross_entropy_with_logits(lo, occ, reduction="none") * valid).sum(1)
+        binid = bucketize_bins(tgt, band, self.bin_edges, self.n_bins)
+        ce = F.cross_entropy(lv.reshape(-1, self.n_bins), binid.reshape(-1), reduction="none").view_as(tgt)
+        return ll_occ - (ce * (occ.bool() & valid)).sum(1)
+
     def raw_heads(self, B, tok_mask):
         """Head outputs over the whole grid: (occupancy logits (n_cells, n_slot),
         value logits (n_cells, n_slot, n_bins)). (Not ``heads``: ``self.heads``
@@ -515,8 +551,31 @@ class FMModel(nn.Module):
         # value head is evaluated only on the slots it weights.
         feat, rows = self.forward_feat(B, m, masked_only=True)
         bce, vloss = cat_head_sparse(self, feat, B, rows)
-        return {"loss": bce + vloss, "bce": bce.detach(), "val": vloss.detach(),
-                "masked_frac": m.float().mean().detach()}
+        out = {"loss": bce + vloss, "bce": bce.detach(), "val": vloss.detach(),
+               "masked_frac": m.float().mean().detach()}
+        if self.pmi_head is not None and self.training:
+            out["loss"] = out["loss"] + self._pmi_term(B, out)
+        return out
+
+    def _pmi_term(self, B, out):
+        """pmi_weight x the PMI loss on every pmi_every-th training forward; otherwise a zero that
+        touches the head's parameters, so DDP sees a gradient for each of them on every step."""
+        n = getattr(self, "_pmi_calls", 0)
+        self._pmi_calls = n + 1
+        if self.pmi_weight <= 0 or n % int(self.pmi_every):
+            return sum(p.sum() for p in self.pmi_head.parameters()) * 0
+        from helix.model.pmi import pmi_loss
+        teacher = self.__dict__.get("_pmi_teacher_model")
+        if teacher is None:
+            if not self.pmi_teacher:
+                raise ValueError("pmi_weight > 0 needs pmi_teacher, an FM run to take targets from")
+            from helix.model.checkpoint import load_run
+            teacher = load_run(self.pmi_teacher, device=B["plane_id"].device).model
+            self.__dict__["_pmi_teacher_model"] = teacher           # not a submodule: never saved
+        gen = torch.Generator().manual_seed(int(torch.randint(0, 2 ** 62, ())))
+        loss, diag = pmi_loss(self, B, teacher, gen, n_units=int(self.pmi_units))
+        out.update(diag)
+        return self.pmi_weight * loss
 
 
 for _k, _v in _TRAIN_OPTS.items():       # class defaults; build_fm overrides per instance

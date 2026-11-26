@@ -74,7 +74,12 @@ class CoeffFM:
         model = build_coeff_fm(bins=bins, **cfg)
         if init:
             from helix.model.checkpoint import load_run
-            model.load_state_dict(load_run(init, device="cpu").model.state_dict(), strict=True)
+            # strict, except that a PMI head (helix.model.pmi) the warm start lacks starts fresh
+            missing, unexpected = model.load_state_dict(load_run(init, device="cpu").model.state_dict(),
+                                                        strict=False)
+            bad = [k for k in missing if not k.startswith("pmi_head.")] + list(unexpected)
+            if bad:
+                raise RuntimeError(f"init {init}: keys do not match: {bad[:8]}")
         return model
 
 
