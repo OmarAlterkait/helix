@@ -315,8 +315,8 @@ def test_random_masking_keeps_near_equal_groups(monkeypatch):
 
 def _dense(m, B, mask):
     occ, val = m.raw_heads(B, mask)
-    bce, v = losses_cat(occ, val, B, mask, m.bin_edges)
-    return bce + v, bce, v
+    o, v, n = losses_cat(occ, val, B, mask, m.bin_edges)
+    return (o + v) / n, o / n, v / n
 
 
 def test_loss_matches_the_dense_objective_within_summation_order():
@@ -326,7 +326,7 @@ def test_loss_matches_the_dense_objective_within_summation_order():
     mask = _mask(B["n_cells"])
     with torch.no_grad():
         got = m(B, tok_mask=mask)
-        ref = dict(zip(("loss", "bce", "val"), _dense(m, B, mask)))
+        ref = dict(zip(("loss", "occ", "val"), _dense(m, B, mask)))
     for k in ref:
         r, g = float(ref[k]), float(got[k])
         assert abs(g - r) <= 1e-5 * max(abs(r), 1.0), f"{k}: {r} vs {g}"

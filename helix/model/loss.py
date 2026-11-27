@@ -60,37 +60,49 @@ def bucketize_bins(tgt, band_id, edges, K):
 
 
 def losses_cat(occ, logits, B, tok_mask, edges):
-    """Categorical (discretized-bin) value loss: CE of the true tgt-bin per masked&active slot + occ BCE.
-    logits (n_cells, n_slot, K); edges (n_band, K+1) per-band bin boundaries in tgt(asinh) space.
-    Bounded, scale-free — no 1/sigma^2 down-weighting, no log-normal-mean pathology (charge = sum p*centroid)."""
+    """The masked slots' negative log-likelihood, over the dense grid: ``(occ_nats, val_nats, n)``.
+
+    A slot's outcome is "empty" or (occupied, bin k), so its likelihood is ``1 - p`` or ``p * q_k``
+    and the event's NLL is a SUM over its masked valid slots: ``occ_nats`` the occupancy term, over
+    all of them, ``val_nats`` the bin term, over the occupied ones -- both in nats, so they add.
+    ``n`` is the number of occupied masked slots, the unit the objective divides the sum by.
+    (Dividing each term by its own count -- all slots, occupied slots -- before adding is the
+    likelihood of nothing: it weights occupancy by the occupancy rate, ~0.1.)
+
+    logits (n_cells, n_slot, K); edges (n_band, K+1) per-band bin boundaries in tgt (asinh) space."""
     valid, occ_t, tgt = B["valid"], B["occ"], B["tgt"]         # dense (n_cells, n_slot)
     mrow = tok_mask[:, None]
-    m_occ = mrow & valid
     bce_e = F.binary_cross_entropy_with_logits(occ, occ_t, reduction="none")
-    bce = (bce_e * m_occ).sum() / m_occ.sum().clamp(min=1)
     K = logits.shape[-1]
     binid = bucketize_bins(tgt, B["band_id"], edges, K)        # (n_cells, n_slot)
     ce_e = F.cross_entropy(logits.reshape(-1, K), binid.reshape(-1), reduction="none").view_as(tgt)
     act = occ_t.bool() & valid & mrow
-    val = (ce_e * act).sum() / act.sum().clamp(min=1)
-    return bce, val
+    return (bce_e * (mrow & valid)).sum(), (ce_e * act).sum(), act.sum()
+
+
+def empty_nats(model, feat, valid, weight):
+    """The occupancy nats of empty patches (``feat`` (m, d) their decoded queries, ``valid`` (m,
+    n_slot)): every slot's truth is "empty", so a slot costs ``-log(1 - p) = softplus(logit)``.
+    ``weight``: the inverse of the rate they were sampled at."""
+    occ = model.occ_head(feat) * model.readout_mult
+    return (F.softplus(occ) * valid).sum() * weight
 
 
 def cat_head_sparse(model, feat, B, rows):
-    """-> (occupancy BCE, value CE) over the masked rows ``rows`` of the batch,
-    whose decoded features are ``feat``; the sums ``losses_cat`` forms."""
+    """``losses_cat``'s ``(occ_nats, val_nats, n)`` over the masked rows ``rows`` of the batch,
+    whose decoded features are ``feat``."""
     NS, K = model.n_slot, model.n_bins
     valid, occ_t, tgt = B["valid"][rows], B["occ"][rows], B["tgt"][rows]
 
     occ = model.occ_head(feat) * model.readout_mult
     bce_e = F.binary_cross_entropy_with_logits(occ, occ_t, reduction="none")
-    bce = (bce_e * valid).sum() / valid.sum().clamp(min=1)
+    bce = (bce_e * valid).sum()
 
     act = occ_t.bool() & valid
-    denom = act.sum().clamp(min=1)
+    n = act.sum()
     ci, si = act.nonzero(as_tuple=True)
     if ci.numel() == 0:
-        return bce, feat.sum() * 0
+        return bce, feat.sum() * 0, n
 
     binid = bucketize_bins(tgt[ci, si][:, None], B["band_id"][rows][ci],
                            model.bin_edges, K).squeeze(1)
@@ -112,4 +124,4 @@ def cat_head_sparse(model, feat, B, rows):
                        W.transpose(1, 2).to(f.dtype)) * model.readout_mult
     ce = F.cross_entropy(lg.reshape(-1, K).float(), bin_s[flat].reshape(-1),
                          reduction="none")
-    return bce, (ce.view(NS, mx) * keep).sum() / denom
+    return bce, (ce.view(NS, mx) * keep).sum(), n
