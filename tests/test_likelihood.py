@@ -294,15 +294,3 @@ def test_the_gradient_of_a_sampled_step_reaches_occupancy_only_through_the_empty
     _, _, ef = m.forward_feat(B, mt, masked_only=True, empty=me)
     empty_nats(m, ef, B["e_valid"][me], B["e_weight"][0]).backward()
     assert m.occ_head.weight.grad.abs().sum() > 0 and m.val_head.weight.grad is None
-
-
-def test_mask_ratio_range_is_drawn_per_step():
-    B = _event(0)
-    m = _fm(mask_ratio=(0.5, 0.99))
-    torch.manual_seed(0)
-    r = np.array([float(m.make_mask(B).float().mean()) for _ in range(400)])
-    assert r.min() < 0.56 and r.max() > 0.95 and abs(r.mean() - 0.745) < 0.02
-    g = lambda: torch.Generator().manual_seed(7)                    # noqa: E731
-    assert torch.equal(m.make_mask(B, gen=g()), m.make_mask(B, gen=g()))
-    out = m(B, tok_mask=torch.arange(B["n_cells"]) > 0)             # one visible token: the 99% end
-    assert torch.isfinite(out["loss"])

@@ -25,10 +25,6 @@ from helix.model.loss import cat_head_sparse, empty_nats
 # otherwise. They are NOT mask_mode="plane" / "loc", which mask that way every
 # step. loc_ticks is a location's length in time (make_mask).
 #
-# mask_ratio is a number, or (lo, hi): drawn uniformly per step. A fixed ratio trains one
-# conditional, p(masked | a quarter of the event); a range trains the conditionals from few to
-# many observed patches.
-#
 # act_ckpt recomputes each block's activations in the backward pass instead of
 # storing them: ~1.3x the step for a fraction of the activation memory, which is
 # what lets d > 1024 fit a 40 GB card.
@@ -494,15 +490,8 @@ class FMModel(nn.Module):
                 m = "plane"
             elif r < self.plane_frac + self.loc_frac:
                 m = "loc"
-        ratio = self.mask_ratio if ratio is None else ratio
-        if not isinstance(ratio, (int, float)):
-            lo, hi = ratio
-            dev = B["plane_id"].device
-            u = torch.rand((), generator=gen, device=dev) if (gen is not None and gen.device.type == dev.type) \
-                else torch.rand((), device=dev)
-            ratio = lo + (hi - lo) * u
         return make_mask(B, m,
-                         ratio,
+                         self.mask_ratio if ratio is None else ratio,
                          self.n_planes if n_planes is None else n_planes, gen=gen,
                          loc_ticks=self.loc_ticks)
 
