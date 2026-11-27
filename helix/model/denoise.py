@@ -228,9 +228,10 @@ class DenoiseModel(nn.Module):
     loss compares checkpoints of one head, not heads."""
 
     def __init__(self, fm, head, *, tokenizer=None, freeze_encoder=False, cond_charge=False, lr_head=1e-2,
-                 per_charged=False):
+                 per_charged=False, charge_weight=1.0):
         super().__init__()
-        self.per_charged = bool(per_charged)       # the cat loss in nats per charged cell (cat_nll_per_charged)
+        self.per_charged = bool(per_charged)
+        self.charge_weight = float(charge_weight)  # per_charged only: the charge term's weight (a pilot knob)       # the cat loss in nats per charged cell (cat_nll_per_charged)
         self.fm, self.head = fm, head
         self.tokenizer = tokenizer                 # the FM run's PatchConfig (FMTrainer gives it to the data)
         self.freeze_encoder, self.cond_charge, self.lr_head = bool(freeze_encoder), bool(cond_charge), float(lr_head)
@@ -309,7 +310,7 @@ class DenoiseModel(nn.Module):
             return {"loss": nll + bce, "mse": mse.detach(), "bce": bce.detach(), "nll": nll.detach()}
         if self.head.dist == "cat" and self.per_charged:
             occ, val = cat_nll_per_charged(out[2], y, present, B["q_block"].float(), self.head.edges, self.head.hl_sigma)
-            return {"loss": occ + val, "mse": mse.detach(), "bce": occ.detach(), "ce": val.detach()}
+            return {"loss": occ + self.charge_weight * val, "mse": mse.detach(), "bce": occ.detach(), "ce": val.detach()}
         if self.head.dist == "cat":
             ce = cat_loss(out[2], y, present, self.head.edges, self.head.hl_sigma)
             return {"loss": ce, "mse": mse.detach(), "bce": bce.detach(), "ce": ce.detach()}
@@ -458,7 +459,7 @@ def pad_input_columns(module, state_dict):
 
 def build_denoise(fm, *, pretrained=True, freeze_encoder=False, cond_charge=False, lr_head=1e-2,
                   compile_blocks=True, lin_amp_scale=0.0, dist="point", support_min_q=25.0,
-                  checkpoint_decoder=False, per_charged=False):
+                  checkpoint_decoder=False, per_charged=False, charge_weight=1.0):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).
 
     The encoder takes the run's architecture and tokenizer and, with ``pretrained``, its weights
@@ -495,4 +496,5 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, cond_charge=Fals
     head = CellDecoder(enc.d, n_bands=enc.band_emb.weight.shape[0], n_slot=enc.n_slot, dist=dist,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
     return DenoiseModel(enc, head, tokenizer=tokenizer_config(config), freeze_encoder=freeze_encoder,
-                        cond_charge=cond_charge, lr_head=lr_head, per_charged=per_charged)
+                        cond_charge=cond_charge, lr_head=lr_head, per_charged=per_charged,
+                         charge_weight=charge_weight)
