@@ -68,9 +68,12 @@ def run_dir(path):
     raise FileNotFoundError(f"{p}: no {_CONFIG} in it or above it -- not inside a pimm run directory")
 
 
-#: Training options a run's config may carry that ``build_fm`` no longer accepts: partial
-#: decoding (``dec_frac``) and several masks per step (``n_masks``), both training-only.
-RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks")
+#: Options a run's config may carry that the model no longer accepts, none of which changes what
+#: a run's weights compute now: partial decoding (``dec_frac``) and several masks per step
+#: (``n_masks``), both training-only; the denoiser's factored cat loss (``per_charged``), training-
+#: only and now what input-only cells mean; the attention grouping (``groups``), only ever
+#: recorded as ``"event"``, the one grouping there is.
+RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "groups")
 
 
 def model_config(config):
@@ -108,7 +111,7 @@ def build_model(config):
     m = dict(config["model"])
     if m.get("type") == "Coeff-Denoise":
         from helix.model.denoise import build_denoise
-        kw = {k: v for k, v in m.items() if k not in ("type", "fm")}
+        kw = {k: v for k, v in m.items() if k not in ("type", "fm") + RETIRED_TRAIN_OPTS}
         return build_denoise(m["fm"], **dict(kw, pretrained=False, compile_blocks=False))
     from helix.model import build_fm
     return build_fm(model_config(config))

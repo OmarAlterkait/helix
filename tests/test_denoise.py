@@ -617,6 +617,15 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
         load_denoiser(os.path.join(d, "model", "iter_3.pth"), "cpu")
 
 
+def test_a_run_that_recorded_per_charged_still_builds(fm_run):
+    """The input-only pilots recorded ``per_charged=True``: what input-only cells now mean, so it is dropped."""
+    from helix.model.checkpoint import build_model
+    d, _ = fm_run
+    m = build_model({"model": {"type": "Coeff-Denoise", "fm": str(d), "cond_charge": True, "dist": "cat",
+                               "per_charged": True, "charge_weight": 2.0}})
+    assert m.charge_weight == 2.0 and not hasattr(m, "per_charged")
+
+
 def test_load_denoiser_reads_last_and_scores_presence_as_a_logit(fm_run, sample, tmp_path):
     """The default weight set is ``model/last`` (the end of the fixed budget), ``best`` on request.
     A head confident everywhere (presence logit ~40) is exactly 1.0 as a float32 probability on
