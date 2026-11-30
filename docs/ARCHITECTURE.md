@@ -152,7 +152,7 @@ scale of every `log1p(q / Q0)`) is defined here once. ~197 MB per 200-event shar
   `compare` byte for byte; `corpus_runs`, `corpus_identity`, `check_corpus_matches`, and
   `resolve_corpus`, which finds a run's recorded corpus at another site and holds it to the
   recorded digest.
-- `bins.py`: the value grid (section 7); `denoise.py`: `DenoiseRows` (section 8).
+- `bins.py`: the value grid (section 7); `denoise.py`: `DenoiseBlocks` (section 8).
 
 ## 7. The foundation model (`helix/model`)
 
@@ -197,16 +197,14 @@ baseline). A pretrained FM loads into a `lin_amp_scale` encoder with the new col
 
 - **`CellDecoder`:** each 2 x 16 fine cell's query (its offsets and the covering tokens' input
   slots) cross-attends the encoder features of the 3 x 3 token neighbourhood in every band, with
-  a learned null key. It predicts charge `log1p(q / Q0)` and a **presence** logit (q > 25 e-).
-- **`cond_charge`:** False regresses charge on every queried cell (detection, maps); True on
-  charged cells only, a charge conditional on presence (a hurdle; calorimetry).
-- **`dist`**, the charge head: `point` (squared error, default), `gauss` (+ a per-cell
-  log-width, Gaussian NLL), `cat` (one categorical: bin 0 = no charge, 256 bins in y, HL-Gauss
-  targets; requires `cond_charge=True`). Every head returns `(charge, presence_logit)` first.
-- **Labels** (`DenoiseRows`, a transform after `CoeffTokenize` on a `("coeff", "cells")`
-  sample): every charged cell, cells near charge and random cells under kept coefficients,
-  coefficient-free cells inside covered tokens, whole charge-free windows far from and near
-  activity (`near_windows`). Cells no token covers are not queried (predicted 0).
+  a learned null key. Its readout is ONE categorical over the cell's charge `log1p(q / Q0)`: bin
+  0 = no charge (q <= 25 e-), 256 bins in y, HL-Gauss targets. Presence is 1 - p0 (a hurdle by
+  construction), the charge the mean given charge; it returns `(charge, presence_logit, logits)`.
+- **Labels** (`DenoiseBlocks`, a transform after `CoeffTokenize` on a `("coeff", "cells")`
+  sample): cells drawn from the INPUT alone -- every covered cell of random 16-wire x 128-tick
+  blocks -- so presence is calibrated on natural cells, plus charged cells of the whole event for
+  the charge term. The loss is the categorical likelihood factored by the chain rule, presence on
+  the block cells and charge given presence on every charged cell (weighted `charge_weight`).
 
 ## 9. Training through pimm (`helix/integrations/pimm`)
 
@@ -216,7 +214,7 @@ local commits on the site's pinned checkout (`docs/STATUS.md`). A config's
 
 | registry | names |
 |---|---|
-| TRANSFORMS | `CoeffTokenize`, `DenoiseRows`, `CoeffCollect` |
+| TRANSFORMS | `CoeffTokenize`, `DenoiseBlocks`, `CoeffCollect` |
 | DATASETS | `CoeffTPCDataset` |
 | MODELS | `Coeff-FM` (with `init=<run>`: a warm start from that run's `model/last`), `Coeff-Denoise` |
 | TRAINERS | `FMTrainer`: the one-event-per-rank and `required_world_size` checks, muP param groups, peak LR x sqrt(world / `lr_ref_world`), `"auto"` warmup and save cadence from the step count, the denoiser's tokenizer from its FM run |
@@ -239,7 +237,7 @@ a wiring check; `denoise.py` the denoiser on `model.fm`; `ft_eval.py` the evalua
 ## 10. Evaluation (`helix/eval`)
 
 **The primary evaluation of a pretrained encoder is a fine-tune**, `configs/pimm/ft_eval.py`:
-the denoiser (point head, `cond_charge`, no linear amplitude) on a fixed 1,024-event labelled
+the denoiser (`denoise.py`'s head and labels, no linear amplitude) on a fixed 1,024-event labelled
 subset for 16 epochs on exactly 4 ranks (4,096 steps; `required_world_size`), then
 `python -m helix.eval <run>`, which scores the run's `model/last` on every probe-split event of
 its corpus (`helix.eval.denoise`):

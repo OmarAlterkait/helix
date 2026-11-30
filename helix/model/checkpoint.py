@@ -111,7 +111,17 @@ def build_model(config):
     m = dict(config["model"])
     if m.get("type") == "Coeff-Denoise":
         from helix.model.denoise import build_denoise
-        kw = {k: v for k, v in m.items() if k not in ("type", "fm") + RETIRED_TRAIN_OPTS}
+        # Earlier denoiser runs record their charge head (``dist``) and whether charge was given
+        # presence (``cond_charge``). The categorical head is the one there is, and it only ever
+        # trained with cond_charge=True, so for a "cat" run neither says anything; the point and
+        # gauss heads were removed and are refused here. (A run from before ``dist`` existed, a
+        # point head, records neither: its 2-output readout does not load into the categorical's
+        # K + 1, and the strict load refuses it.)
+        dist = m.pop("dist", "cat")
+        if dist != "cat":
+            raise ValueError(f"a denoiser run with the {dist!r} charge head: that head was removed, "
+                             f"only the categorical head ('cat') builds")
+        kw = {k: v for k, v in m.items() if k not in ("type", "fm", "cond_charge") + RETIRED_TRAIN_OPTS}
         return build_denoise(m["fm"], **dict(kw, pretrained=False, compile_blocks=False))
     from helix.model import build_fm
     return build_fm(model_config(config))

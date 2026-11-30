@@ -159,7 +159,6 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
     scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 2 --chain.jobs 1
     scripts/submit.sh ft_eval --run.name ft_cool --resources.nnodes 1 -- model.fm=$HELIX_EXP/fm_cooldown
     scripts/submit.sh denoise --resources.nnodes 4 -- model.fm=$HELIX_EXP/fm_cooldown
-    scripts/submit.sh denoise --run.name dn_gauss -- model.cond_charge=True model.dist=gauss
 
 - **No step counts.** Warmup and save cadence are `"auto"` (log line `cadence over N steps`);
   change the length with `epoch=`. A label subset (`data.train.n_events=N`) needs more epochs.
@@ -192,8 +191,7 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
 [--only A,B]` submits each arm through `submit.sh`, an optional second stage per arm (`then:`,
 e.g. the cooldown), and evaluation jobs (`after_each`, `after_all`) on the site's `eval` job
 kind, held by `afterok`. Studies: `d1m_lr.yaml` (LR and seed, with cooldowns and uprobe),
-`ft_eval.yaml` (encoders through the fine-tune, two seeds each, plus from-scratch),
-`d1m_denoise.yaml` (denoiser heads at full length).
+`ft_eval.yaml` (encoders through the fine-tune, two seeds each, plus from-scratch).
 
 ## 7. Evaluate an encoder: the fine-tune
 

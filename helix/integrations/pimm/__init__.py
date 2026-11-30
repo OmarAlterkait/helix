@@ -3,7 +3,7 @@
 Importing this module registers helix's names into pimm's registries, among them:
 
     CoeffTokenize     TRANSFORMS  coeff rows -> patch tokens (helix.model.tokenize)
-    DenoiseRows       TRANSFORMS  the denoiser's query cells and labels (helix.data.denoise)
+    DenoiseBlocks     TRANSFORMS  the denoiser's query cells and labels (helix.data.denoise)
     CoeffTPCDataset   DATASETS    the corpus, read by pimm-data
     Coeff-FM          MODELS      helix.model.build_fm, with its bin table
     Coeff-Denoise     MODELS      an FM run plus the denoising head (helix.model.denoise)
@@ -36,7 +36,7 @@ There is no in-training evaluation: validation loss does not rank representation
 is scored afterwards (``python -m helix.eval``, and a fine-tune) from its ``model/last``.
 """
 
-from helix.data.denoise import DenoiseRows
+from helix.data.denoise import DenoiseBlocks
 from helix.integrations.pimm.data import CoeffCollect, CoeffTPCDataset
 from helix.integrations.pimm.hooks import (FiniteGuard, HelixPathBootstrap, HelixProvenance,
                                            StepWatchdog)
@@ -45,7 +45,7 @@ from helix.integrations.pimm.trainer import (FMTrainer, WarmupCosineLR,
 from helix.model.tokenize import CoeffTokenize
 from pimm.models.builder import MODELS
 
-__all__ = ["CoeffTokenize", "DenoiseRows", "CoeffCollect", "CoeffTPCDataset", "CoeffFM",
+__all__ = ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect", "CoeffTPCDataset", "CoeffFM",
            "CoeffDenoise", "build_coeff_fm",
            "FMTrainer", "WarmupCosineLR",
            "WSDStableLR", "WSDCooldownLR", "FiniteGuard", "StepWatchdog", "HelixProvenance",

@@ -534,7 +534,7 @@ def test_the_cat_mean_charge_is_the_bins_mean_not_expm1_of_the_mean():
     from helix.eval.denoise import head_charge
     from helix.model.denoise import cat_edges, cat_mean
     e = cat_edges(25.0, 7.5, 64)
-    head = SimpleNamespace(dist="cat", edges=e, centers=0.5 * (e[1:] + e[:-1]))
+    head = SimpleNamespace(edges=e, centers=0.5 * (e[1:] + e[:-1]))
     lg = torch.full((2, 65), -50.0)
     lg[0, 1:] = 0.0                                          # flat over every charged bin
     lg[1, 30] = 10.0                                         # one bin
@@ -734,7 +734,7 @@ def test_the_ft_eval_config_is_the_protocol_and_needs_four_ranks(monkeypatch):
         pytest.skip(f"config needs a root this site does not configure: {exc}")
     t, m = cfg.data["train"], cfg.model
     assert (t["n_events"], t["subset_seed"], cfg.epoch) == (1024, 0, 16) and cfg.required_world_size == 4
-    assert m["type"] == "Coeff-Denoise" and m["cond_charge"] and m["dist"] == "point" and m["lin_amp_scale"] == 0.0
+    assert m["type"] == "Coeff-Denoise" and m["lin_amp_scale"] == 0.0 and "dist" not in m
     assert m["pretrained"] and not m["freeze_encoder"]                  # the frozen diagnostic is an override
     from helix.integrations.pimm.trainer import check_world
     check_world(dict_cfg(batch_size=4, required_world_size=4), 4)
@@ -1388,7 +1388,6 @@ def _fake_fine(y, lg, qm):
         j = np.array([pos[k] for k in np.asarray(keys).tolist()], np.int64)
         return (y.ravel()[j].astype(np.float32), lg.ravel()[j].astype(np.float32), qm.ravel()[j],
                 np.full(len(j), np.nan))
-    predict.conditional = True
     return predict
 
 
@@ -1440,9 +1439,6 @@ def test_coarsen_is_the_noisy_or_and_keeps_the_expected_charge():
     k = C.fkey(np.zeros(2, np.int64), np.zeros(2, np.int64), np.array([0, 1]))   # two of its sub-cells
     out = co(ev, k, grid=(1, 4))
     np.testing.assert_array_equal(out[1], lg[0, :2].astype(np.float32))
-    fine.conditional = False
-    with pytest.raises(ValueError, match="cond_charge"):
-        coarsen(fine, (1, 4))
 
 
 def test_subcell_scores_the_fine_charge_against_the_even_spread():

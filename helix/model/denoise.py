@@ -2,11 +2,10 @@
 
 A denoiser is a pretrained FM run plus a task head. The target is the simulation's ``hits``
 (charge arriving at each wire before the field response) on the cell grid of
-the truth (:mod:`helix.data.cells`; the record's ``grid``, 2 wires x 16 ticks for d1m), predicted as ``log1p(q / Q0)``, together
-with a presence logit for "this cell carries charge" (a hurdle model: the floor is a detection
-question, and a regression alone pulls an ambiguous blip to an intermediate value). The input is
-exactly what the FM sees -- every noisy token of an event, none masked. The query cells and their
-labels come from :class:`helix.data.denoise.DenoiseRows`.
+the truth (:mod:`helix.data.cells`; the record's ``grid``, 2 wires x 16 ticks for d1m), as
+``y = log1p(q / Q0)``. The input is exactly what the FM sees -- every noisy token of an event,
+none masked. The query cells and their labels come from :class:`helix.data.denoise.DenoiseBlocks`:
+cells drawn from the input alone, plus charged cells for the charge term.
 
 ``DenoiseModel`` = the FM encoder (``FMModel.encode``) + ``CellDecoder``. The encoder's
 architecture and tokenizer are those of the FM run ``fm`` (:func:`helix.model.checkpoint.
@@ -17,29 +16,16 @@ the all-reduce). ``lin_amp_scale`` > 0 gives the encoder the linear-amplitude in
 (``FMModel``); a pretrained FM without it loads with those columns at zero
 (:func:`pad_input_columns`).
 
-``cond_charge`` selects the product: off (M6d, DENOISE at tag archive-2026-11) regresses charge on every queried
-cell -- detection and maps; on (M6dc) regresses it on charged cells only, a charge conditional on
-presence -- calorimetry.
+The head is ONE categorical over the cell's charge: bin 0 "no charge" (q <= ``support_min_q``),
+bins 1..K uniform in y from y(``support_min_q``) to ``y_hi``, trained against HL-Gauss targets
+(:func:`cat_targets`). Presence is 1 - p0 (a hurdle by construction: the floor is a detection
+question, and a regression alone pulls an ambiguous blip to an intermediate value), the charge the
+mean of y over bins 1..K given charge. Its likelihood factors by the chain rule into presence and
+charge given presence (:func:`cat_nll_per_charged`), each trained on its own rows.
 
-``dist`` is the charge head's form (one will be chosen by a full-length comparison):
-
-  point   a value per cell, squared error: a Gaussian of one fixed width for every cell (the
-          original, and the default)
-  gauss   + a log-width per cell (``dist_out``), trained by the Gaussian likelihood
-          (:func:`gauss_nll_loss`, beta 0) -- with ``cond_charge``, on the charged cells; without
-          it, on every queried cell as the squared error is
-  cat     ONE categorical over the cell's charge in place of both heads: bin 0 "no charge"
-          (q <= ``support_min_q``), bins 1..K uniform in y from y(``support_min_q``) to ``y_hi``,
-          trained by cross-entropy against HL-Gauss targets (:func:`cat_targets`). Presence is
-          1 - p0, the charge the mean of y over bins 1..K. Its cross-entropy is exactly the
-          presence BCE plus the charged rows' conditional cross-entropy, so it is a hurdle --
-          ``cond_charge`` -- by construction, and it refuses ``cond_charge=False``
-
-``CellDecoder.forward`` returns ``(charge, presence_logit)`` for point and
-``(charge, presence_logit, extra)`` otherwise: ``extra`` is the log-width (gauss) or the K + 1
-logits (cat), ``charge`` the point estimate (gauss: the mean; cat: the conditional mean) and
-``sigmoid(presence_logit)`` the probability of charge (cat: exactly 1 - p0). So every consumer of
-the first two works on every head; :meth:`DenoiseModel.predict` returns just those two.
+``CellDecoder.forward`` returns ``(charge, presence_logit, logits)``: ``charge`` the conditional
+mean, ``sigmoid(presence_logit)`` exactly the probability of charge, ``logits`` the K + 1 bins.
+:meth:`DenoiseModel.predict` returns the first two.
 """
 from __future__ import annotations
 
@@ -52,10 +38,6 @@ from helix.data.cells import Q0
 
 #: Encoder parameters ``encode`` reads; everything else in the FM is frozen.
 ENCODER_PREFIXES = ("embed.", "film.", "band_emb.", "plane_emb.", "enc.")
-#: The charge head's forms (``CellDecoder(dist=...)``; module docstring).
-DISTS = ("point", "gauss", "cat")
-#: The gauss head's log-width is clamped here (y units: 1e-3 .. 20) in the loss and in its use.
-LOG_SIGMA_RANGE = (-7.0, 3.0)
 #: Rows per tile when cells come grouped by neighbourhood (``CellDecoder.forward``'s ``group``):
 #: how the attention executes, not what it computes.
 GROUP_TILE = 32
@@ -63,8 +45,8 @@ GROUP_TILE = 32
 
 class CellDecoder(nn.Module):
     """Per-cell readout at cell resolution: cross-attention over the token neighbourhood, plus
-    the covering tokens' raw coefficients; returns ``(charge, presence_logit)`` per cell, and the
-    distribution's own output third when ``dist`` is not point (module docstring).
+    the covering tokens' raw coefficients; returns ``(charge, presence_logit, logits)`` per cell
+    (module docstring).
 
     Each cell's query (its offsets and the covering tokens' ``n_slot`` input slots per band, i.e.
     the coefficients themselves) attends to the encoder features of the (2r+1)^2 patches around
@@ -74,10 +56,8 @@ class CellDecoder(nn.Module):
     16-wire x 128-tick patch, cannot compare the cell with the patch beside it, and spreads
     probability over the whole patch near activity: DENOISE at tag archive-2026-11, "Output model".)
 
-    ``dist="cat"``: ``n_bins`` = K charged bins over y in [y(``support_min_q``), ``y_hi``], targets
-    smoothed by a Gaussian of ``hl_sigma`` bin widths. ``dist="gauss"``: ``dist_out`` starts at
-    zero (log-width 0), so a point head's weights loaded into it (``strict=False``: ``dist_out``
-    is the only key they lack) start at the point head's charge.
+    ``n_bins`` = K charged bins over y in [y(``support_min_q``), ``y_hi``], targets smoothed by a
+    Gaussian of ``hl_sigma`` bin widths.
 
     ``checkpoint``: recompute each attention block in the backward pass instead of keeping its
     activations (``torch.utils.checkpoint``), the same numbers. A block keeps its gathered keys
@@ -93,11 +73,9 @@ class CellDecoder(nn.Module):
     """
 
     def __init__(self, d, n_bands=4, n_nbr=9, n_slot=128, proj=128, heads=4, layers=2, hidden=512,
-                 dist="point", n_bins=256, support_min_q=25.0, y_hi=7.5, hl_sigma=0.75, checkpoint=False):
+                 n_bins=256, support_min_q=25.0, y_hi=7.5, hl_sigma=0.75, checkpoint=False):
         super().__init__()
-        if dist not in DISTS:
-            raise ValueError(f"dist must be one of {DISTS}, got {dist!r}")
-        self.n_bands, self.n_nbr, self.heads, self.dist = n_bands, n_nbr, heads, dist
+        self.n_bands, self.n_nbr, self.heads = n_bands, n_nbr, heads
         self.checkpoint = bool(checkpoint)
         n_aux = 13 * n_bands                                                    # helix.model.cells_join.cell_inputs
         self.norm = nn.LayerNorm(d)
@@ -113,22 +91,17 @@ class CellDecoder(nn.Module):
                 nm=nn.LayerNorm(proj), mlp=nn.Sequential(nn.Linear(proj, 4 * proj), nn.GELU(), nn.Linear(4 * proj, proj)))))
         # a plain linear readout of the residual stream: a LayerNorm before it bounds the
         # charge logit by the weights (M5d/M5dc capped near 0.8M e- per cell, M4n reaches 2.6M)
-        self.out = nn.Linear(proj, int(n_bins) + 1 if dist == "cat" else 2)
+        self.out = nn.Linear(proj, int(n_bins) + 1)
         nn.init.normal_(self.pos, std=0.02); nn.init.normal_(self.null, std=0.02)
-        if dist == "gauss":
-            self.dist_out = nn.Linear(proj, 1)
-            nn.init.zeros_(self.dist_out.weight); nn.init.zeros_(self.dist_out.bias)
-        elif dist == "cat":
-            edges = cat_edges(support_min_q, y_hi, n_bins)
-            self.register_buffer("edges", edges, persistent=False)              # derived from the arguments
-            self.register_buffer("centers", 0.5 * (edges[1:] + edges[:-1]), persistent=False)
-            self.hl_sigma = float(hl_sigma) * float(edges[1] - edges[0])        # in y
+        edges = cat_edges(support_min_q, y_hi, n_bins)
+        self.register_buffer("edges", edges, persistent=False)                  # derived from the arguments
+        self.register_buffer("centers", 0.5 * (edges[1:] + edges[:-1]), persistent=False)
+        self.hl_sigma = float(hl_sigma) * float(edges[1] - edges[0])            # in y
 
     def forward(self, feats, idx, aux, nbr, B, group=None):
         """feats (N_tok, d); idx (n, n_bands) covering token or -1; aux (n, 13 n_bands); nbr
         (n, n_bands, n_nbr) neighbourhood tokens or -1; ``B`` the FM batch (its ``inp``/``occ``).
-        -> ``(charge, presence_logit)``, each (n,) float32, + the log-width (n,) (gauss) or the
-        K + 1 logits (n, K + 1) (cat).
+        -> ``(charge, presence_logit, logits)``: (n,), (n,) and (n, K + 1), float32.
 
         ``group`` (n,) int64: ``nbr`` is instead one row per neighbourhood (G, n_bands, n_nbr) and
         cell i's is ``nbr[group[i]]`` (:func:`helix.model.cells_join.cell_groups`) -- the same
@@ -169,11 +142,7 @@ class CellDecoder(nn.Module):
         # keeps its rounding -- a 0.031 step in y above y = 4 (~110k e-), ~3% in charge.
         with torch.autocast(q.device.type, enabled=False):
             out = self.out(q.float())
-            if self.dist == "cat":
-                return cat_mean(out, self.centers), cat_presence_logit(out), out
-            if self.dist == "gauss":
-                return out[:, 0], out[:, 1], self.dist_out(q.float()).squeeze(-1)
-        return out[:, 0], out[:, 1]
+            return cat_mean(out, self.centers), cat_presence_logit(out), out
 
     def _block(self, blk, q, z, gidx, keep, tile=None):
         """One attention block: the cells' queries ``q`` (n, P) attend their gathered neighbourhood
@@ -218,32 +187,21 @@ def group_tiles(group, n_groups, tile):
 
 
 class DenoiseModel(nn.Module):
-    """The FM encoder + :class:`CellDecoder`; ``forward(batch) -> {loss, mse, bce, ...}`` (pimm's
-    Trainer contract) on the query cells the labels put in the batch: :class:`helix.data.denoise.
-    DenoiseBlocks`' cells drawn from the input alone (``q_key``, ``q_block``, ...; the default), or
-    :class:`helix.data.denoise.DenoiseRows`' (``q_idx``, ``q_aux``, ``q_nbr``).
+    """The FM encoder + :class:`CellDecoder`; ``forward(batch) -> {loss, bce, ce, mse}`` (pimm's
+    Trainer contract) on the cells :class:`helix.data.denoise.DenoiseBlocks` put in the batch
+    (``q_key``, ``q_block``, ``q_y``, ``q_present``, ...).
 
-    Every head reports ``mse`` (its point estimate's squared error, on the rows ``cond_charge``
-    regresses) and ``bce`` (its presence probability's), which pimm's InformationWriter logs;
-    ``loss`` is what trains: ``mse + bce`` (point), ``nll + bce`` (gauss), ``ce`` (cat) -- so the
-    loss compares checkpoints of one head, not heads. On input-only cells cat's loss is the same
-    likelihood factored by the chain rule (:func:`cat_nll_per_charged`): presence on the cells drawn
-    from the input, charge on every charged cell, the charge term weighted ``charge_weight``."""
+    ``loss`` is the head's likelihood factored by the chain rule (:func:`cat_nll_per_charged`):
+    ``bce`` presence on the cells drawn from the input, ``ce`` charge given presence on every
+    charged cell, weighted ``charge_weight``. ``mse`` (the charge point estimate's squared error on
+    the charged cells) is logged, not trained."""
 
-    def __init__(self, fm, head, *, tokenizer=None, freeze_encoder=False, cond_charge=False, lr_head=1e-2,
-                 charge_weight=1.0):
+    def __init__(self, fm, head, *, tokenizer=None, freeze_encoder=False, lr_head=1e-2, charge_weight=1.0):
         super().__init__()
-        self.charge_weight = float(charge_weight)  # input-only cells (q_block): the charge term's weight
+        self.charge_weight = float(charge_weight)  # the charge term's weight against presence
         self.fm, self.head = fm, head
         self.tokenizer = tokenizer                 # the FM run's PatchConfig (FMTrainer gives it to the data)
-        self.freeze_encoder, self.cond_charge, self.lr_head = bool(freeze_encoder), bool(cond_charge), float(lr_head)
-        if head.dist == "cat" and not self.cond_charge:
-            raise ValueError("dist='cat' is a hurdle by construction (bin 0 is 'no charge', the charge is "
-                             "conditional on the rest): set cond_charge=True")
-        if head.dist == "gauss" and not self.cond_charge:
-            # a Gaussian likelihood on the empty rows' exact zeros drives their width to the clamp,
-            # where its gradient stops and their squared error is weighted ~1e6
-            raise ValueError("dist='gauss' models the charge of charged cells: set cond_charge=True")
+        self.freeze_encoder, self.lr_head = bool(freeze_encoder), float(lr_head)
         for n, p in self.fm.named_parameters():
             if self.freeze_encoder or not n.startswith(ENCODER_PREFIXES):
                 p.requires_grad_(False)
@@ -261,7 +219,7 @@ class DenoiseModel(nn.Module):
         from helix.model.cells_join import cell_inputs, cell_neighbors
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_encoder):
             feats = self.fm.encode(B)
-        blk = B["q_block"].bool() if "q_block" in B else torch.ones_like(B["q_key"], dtype=torch.bool)
+        blk = B["q_block"].bool()
         out = None
         for sel, grouped in ((blk, True), (~blk, False)):
             if not bool(sel.any()):
@@ -293,31 +251,17 @@ class DenoiseModel(nn.Module):
         return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid), group
 
     def predict(self, B, idx, aux, nbr):
-        """``(charge, presence_logit)`` per queried cell, float32, whatever the head."""
+        """``(charge, presence_logit)`` per queried cell, float32."""
         return self.outputs(B, idx, aux, nbr)[:2]
 
     def forward(self, batch):
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
-        out = self.outputs_blocks(B) if "q_key" in B else self.outputs(B, B["q_idx"], B["q_aux"], B["q_nbr"])
-        y_hat, logit = out[0], out[1]
+        y_hat, _, logits = self.outputs_blocks(B)
         y, present = B["q_y"].float(), B["q_present"].float()
-        bce = nn.functional.binary_cross_entropy_with_logits(logit, present)
-        if self.cond_charge:                       # charge only where there is charge
-            mse = ((y_hat - y) ** 2 * present).sum() / present.sum().clamp(min=1)
-        else:
-            mse = nn.functional.mse_loss(y_hat, y)
-        if self.head.dist == "gauss":
-            nll = gauss_nll_loss(y_hat, out[2], y, present if self.cond_charge else torch.ones_like(present))
-            return {"loss": nll + bce, "mse": mse.detach(), "bce": bce.detach(), "nll": nll.detach()}
-        if self.head.dist == "cat" and "q_block" in B:
-            # input-only cells (DenoiseBlocks): the chain rule's two factors, each on its own rows
-            occ, val = cat_nll_per_charged(out[2], y, present, B["q_block"].float(), self.head.edges, self.head.hl_sigma)
-            return {"loss": occ + self.charge_weight * val, "mse": mse.detach(), "bce": occ.detach(), "ce": val.detach()}
-        if self.head.dist == "cat":
-            ce = cat_loss(out[2], y, present, self.head.edges, self.head.hl_sigma)
-            return {"loss": ce, "mse": mse.detach(), "bce": bce.detach(), "ce": ce.detach()}
-        return {"loss": mse + bce, "mse": mse.detach(), "bce": bce.detach()}
+        occ, val = cat_nll_per_charged(logits, y, present, B["q_block"].float(), self.head.edges, self.head.hl_sigma)
+        mse = ((y_hat - y) ** 2 * present).sum() / present.sum().clamp(min=1)
+        return {"loss": occ + self.charge_weight * val, "bce": occ.detach(), "ce": val.detach(), "mse": mse.detach()}
 
     def param_groups(self, base_lr, weight_decay=None):
         """The encoder's muP groups at ``base_lr`` (trainable parameters only: none when frozen)
@@ -329,20 +273,7 @@ class DenoiseModel(nn.Module):
         return groups + [g]
 
 
-# ---------------------------------------------------------------------------- distributional heads
-def gauss_nll_loss(mu, log_sigma, y, w, beta=0.0):
-    """Gaussian negative log-likelihood of y under (mu, sigma), up to the constant log sqrt(2 pi),
-    weighted per row by ``w`` (the charged rows, or all) and normalised by its sum. The width is
-    the network's own per cell, so each cell weighs by its achievable precision (inverse
-    variance), set from the INPUT, and the mean stays unbiased. ``beta`` > 0 is beta-NLL
-    (Seitzer et al. 2022: each row times stop-grad sigma^(2 beta)); 0, the plain likelihood, is
-    the measured default (M14: beta 0.5 was worse)."""
-    ls = log_sigma.float().clamp(*LOG_SIGMA_RANGE)
-    nll = 0.5 * (y.float() - mu.float()) ** 2 * torch.exp(-2 * ls) + ls
-    wt = w.to(nll.dtype) * (torch.exp(2 * beta * ls).detach() if beta else 1.0)
-    return (nll * wt).sum() / w.to(nll.dtype).sum().clamp(min=1)
-
-
+# ---------------------------------------------------------------------------- the categorical head
 def cat_edges(support_min_q, y_hi, n_bins):
     """The cat head's K + 1 charged-bin edges in y = log1p(q / Q0): uniform from
     y(``support_min_q``) -- the presence threshold, bin 0's top -- to ``y_hi``."""
@@ -366,19 +297,12 @@ def cat_targets(y, present, edges, sigma):
     return torch.cat([1 - pres, p * pres], 1)
 
 
-def cat_loss(logits, y, present, edges, sigma):
-    """Mean cross-entropy of the K + 1 logits against :func:`cat_targets`. Since log p_k =
-    log(1 - p0) + log p(k | charged), it is the presence BCE plus the charged rows' conditional
-    cross-entropy, both averaged over every row."""
-    t = cat_targets(y, present, edges, sigma)
-    return -(t * logits.float().log_softmax(-1)).sum(-1).mean()
-
-
 def cat_nll_per_charged(logits, y, present, block, edges, sigma):
     """``(presence, charge)``: the cat head's likelihood in nats per charged cell, its two factors
     on their own rows. Presence: the BCE summed over the ``block`` rows (drawn without looking at
     the truth) per charged block row. Charge: the mean conditional cross-entropy over every charged
-    row, block or not. With block rows alone it is :func:`cat_loss` times rows / charged rows."""
+    row, block or not. Since log p_k = log(1 - p0) + log p(k | charged), with block rows alone the
+    two sum to the cross-entropy against :func:`cat_targets` over every row, per charged row."""
     bce = nn.functional.binary_cross_entropy_with_logits(cat_presence_logit(logits), present, reduction="none")
     t = cat_targets(y, present, edges, sigma)[:, 1:]
     ce = -(t * logits.float()[:, 1:].log_softmax(-1)).sum(-1)
@@ -426,16 +350,10 @@ def cat_median(logits, edges):
 
 
 def calibration_stats(head, out, y_true):
-    """``(stat, width)`` per cell of a distributional head's output ``out`` (its forward's) against
-    the truth ``y_true``: gauss -- z = (y_true - mu) / sigma and sigma; cat -- the PIT
-    (:func:`cat_cdf`) and the predictive std, whose coverage says whether the width is calibrated
-    (the evaluation no longer scores it: tag eval-probes-final)."""
-    if head.dist == "gauss":
-        sig = torch.exp(out[2].float().clamp(*LOG_SIGMA_RANGE))
-        return (y_true.float() - out[0].float()) / sig, sig
-    if head.dist == "cat":
-        return cat_cdf(out[2], head.edges, y_true), cat_std(out[2], head.centers)
-    raise ValueError(f"dist={head.dist!r} has no distribution to calibrate")
+    """``(pit, std)`` per cell of the head's output ``out`` (its forward's) against the truth
+    ``y_true``: the PIT (:func:`cat_cdf`) and the predictive std, whose coverage says whether the
+    width is calibrated (the evaluation no longer scores it: tag eval-probes-final)."""
+    return cat_cdf(out[2], head.edges, y_true), cat_std(out[2], head.centers)
 
 
 # ---------------------------------------------------------------------------- building one
@@ -460,18 +378,16 @@ def pad_input_columns(module, state_dict):
     return out
 
 
-def build_denoise(fm, *, pretrained=True, freeze_encoder=False, cond_charge=False, lr_head=1e-2,
-                  compile_blocks=True, lin_amp_scale=0.0, dist="point", support_min_q=25.0,
-                  checkpoint_decoder=False, charge_weight=1.0):
+def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, compile_blocks=True,
+                  lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False, charge_weight=1.0):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).
 
     The encoder takes the run's architecture and tokenizer and, with ``pretrained``, its weights
     (``load_run``: the run's last checkpoint, or the one named); otherwise it is freshly initialised.
     ``lin_amp_scale`` > 0 adds the linear-amplitude input channel to that architecture (0 keeps
     the run's own); the run's weights load into it with the new columns at zero
-    (:func:`pad_input_columns`). ``dist`` is the
-    charge head (module docstring); ``support_min_q`` (e-) is the presence threshold of the labels
-    (``DenoiseRows``'), the top of cat's bin 0. ``compile_blocks`` is how the encoder executes
+    (:func:`pad_input_columns`). ``support_min_q`` (e-) is the presence threshold of the labels
+    (``DenoiseBlocks``'), the top of bin 0. ``compile_blocks`` is how the encoder executes
     (``torch.compile`` per block) and ``checkpoint_decoder`` how the head trains
     (:class:`CellDecoder`'s ``checkpoint``), not what either is.
     """
@@ -496,7 +412,7 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, cond_charge=Fals
     if pretrained:
         sd = load_run(fm, device="cpu").model.state_dict()
         enc.load_state_dict(pad_input_columns(enc, sd), strict=True)
-    head = CellDecoder(enc.d, n_bands=enc.band_emb.weight.shape[0], n_slot=enc.n_slot, dist=dist,
+    head = CellDecoder(enc.d, n_bands=enc.band_emb.weight.shape[0], n_slot=enc.n_slot,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
     return DenoiseModel(enc, head, tokenizer=tokenizer_config(config), freeze_encoder=freeze_encoder,
-                        cond_charge=cond_charge, lr_head=lr_head, charge_weight=charge_weight)
+                        lr_head=lr_head, charge_weight=charge_weight)

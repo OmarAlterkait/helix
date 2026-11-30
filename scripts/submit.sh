@@ -5,7 +5,7 @@
 #
 #   scripts/submit.sh fm --resources.nnodes 4                      # FM stable phase, 16 GPUs, preempt chain
 #   scripts/submit.sh fm_cooldown --chain.jobs 1
-#   scripts/submit.sh denoise --run.name denoise_m6dc -- model.cond_charge=True
+#   scripts/submit.sh denoise --run.name denoise_full
 #   scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 2 --dry-run
 #
 # CONFIG is a file under configs/pimm/ (fm, fm_cooldown, fm_smoke, denoise) or a

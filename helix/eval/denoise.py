@@ -8,10 +8,9 @@ with ``model.freeze_encoder=True`` is the frozen diagnostic. One scoring path fo
 The metric needs only a predictor, ``predict(event, keys) -> (y, logit[, q_mean[, y_sd]])`` per
 fine-cell key: ``y`` the point estimate of ``log1p(q / Q0)`` given charge, ``logit`` the presence
 log-odds, ``q_mean`` the MEAN charge (e-) given charge (default ``Q0 expm1(y)``) and ``y_sd`` the
-predictive width of y given charge (NaN for a point head). A cell no token covers is ``y = 0``,
+predictive width of y given charge (default NaN). A cell no token covers is ``y = 0``,
 ``logit =`` :data:`UNCOVERED_LOGIT`. :func:`load_denoiser` makes one from a denoiser run
-(``configs/pimm/denoise.py``); ``predict.conditional`` False marks a head whose charge is
-regressed on every cell rather than given charge (``cond_charge=False``).
+(``configs/pimm/denoise.py``).
 
 Definitions. ``q`` is a cell's truth charge (e-); a cell is CHARGED when ``q > presence_q`` (the
 training's presence label, 25 e-; the simulation's own per-sample cut on d1m); ``p =
@@ -19,11 +18,10 @@ sigmoid(logit)``. Per cell, two charge estimates and one comparison:
 
   call        ``q_call = Q0 expm1(y)`` where ``p > CALL_P`` (0.5, the presence decision), else 0:
               what a reconstruction that keeps the cells it believes charged reports
-  expectation ``q_exp = p q_mean`` (``q_mean`` alone for an unconditional head): the cell's
-              expected charge, whose sum over cells is the predicted total. ``q_mean`` comes
-              from the head's distribution where it has one (cat: the mean of ``Q0 expm1(y)``
-              over its bins, y uniform within a bin; gauss: ``Q0 (exp(mu + s^2 / 2) - 1)``),
-              not ``Q0 expm1(E[y])``, which is low by Jensen on a wide faint cell
+  expectation ``q_exp = p q_mean``: the cell's expected charge, whose sum over cells is the
+              predicted total. ``q_mean`` comes from the head's distribution (the mean of
+              ``Q0 expm1(y)`` over its bins, y uniform within a bin), not ``Q0 expm1(E[y])``,
+              which is low by Jensen on a wide faint cell
   log ratio   ``log(max(pred, F) / max(q, F))``, ``F = presence_q``: a charge at or below the
               label's own zero counts as it, so a miss and a false call are finite
 
@@ -332,26 +330,16 @@ def charge_tables(chg, emp, w_emp, floor):
 
 def head_charge(head, out):
     """``(q_mean, y_sd)`` per cell from a :class:`helix.model.denoise.CellDecoder`'s output, as
-    float64 tensors: the mean charge (e-) given charge from the head's distribution -- cat: the
-    mean of ``Q0 expm1(y)`` over its bins 1..K, y uniform within a bin; gauss: ``Q0 (exp(mu +
-    s^2 / 2) - 1)``; point: ``Q0 expm1(y)``, having none -- and the predictive std of y given
-    charge (NaN for point)."""
+    float64 tensors: the mean charge (e-) given charge -- the mean of ``Q0 expm1(y)`` over its
+    bins 1..K, y uniform within a bin -- and the predictive std of y given charge."""
     import torch
-    from helix.model.denoise import LOG_SIGMA_RANGE
-    dist = getattr(head, "dist", "point")
-    y = out[0].double()
-    if dist == "cat":
-        e = head.edges.double()
-        a, b = e[:-1], e[1:]
-        bin_mean = Q0 * ((torch.exp(b) - torch.exp(a)) / (b - a) - 1.0)          # (K,)
-        pc = out[2].double()[:, 1:].softmax(-1)
-        c = head.centers.double()
-        m = (pc * c).sum(-1, keepdim=True)
-        return (pc * bin_mean).sum(-1), (pc * (c - m) ** 2).sum(-1).sqrt()
-    if dist == "gauss":
-        s = torch.exp(out[2].double().clamp(*LOG_SIGMA_RANGE))
-        return Q0 * torch.expm1(y + s * s / 2), s
-    return Q0 * torch.expm1(y.clamp(min=0)), torch.full_like(y, float("nan"))
+    e = head.edges.double()
+    a, b = e[:-1], e[1:]
+    bin_mean = Q0 * ((torch.exp(b) - torch.exp(a)) / (b - a) - 1.0)              # (K,)
+    pc = out[2].double()[:, 1:].softmax(-1)
+    c = head.centers.double()
+    m = (pc * c).sum(-1, keepdim=True)
+    return (pc * bin_mean).sum(-1), (pc * (c - m) ** 2).sum(-1).sqrt()
 
 
 def head_chunk(head, batch, device, frac=0.5):
@@ -375,8 +363,7 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
     ``fm`` relocates its FM run). ``predict(ev, keys) -> (y, logit, q_mean, y_sd)`` (module
     docstring); the event is encoded once (:meth:`helix.eval.events.Event.features`, cached for
     this encoder) however many calls read it. ``predict.provenance`` is that run's,
-    ``predict.run`` the run itself (its config names the corpus), ``predict.dist`` its charge
-    head, ``predict.conditional`` whether its charge is given presence.
+    ``predict.run`` the run itself (its config names the corpus).
 
     ``predict`` takes any number of keys: their inputs (:func:`helix.model.cells_join.cell_inputs`,
     and ``cell_neighbors`` once per neighbourhood, ``cell_groups``) are built on the model's device
@@ -421,8 +408,6 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
 
     predict.provenance = run.provenance          # which checkpoint (``weights``) it read, for the JSON
     predict.run = run                            # its config names the corpus and the events
-    predict.dist = getattr(model.head, "dist", "point")
-    predict.conditional = bool(getattr(model, "cond_charge", True))
     return predict, cfg
 
 
@@ -455,12 +440,8 @@ def coarsen(predict, fine):
     so the cell's expected charge ``P q_mean`` is its sub-cells' summed expected charge, and the
     closure is the fine predictor's. A sub-cell no token covers is ``p_i = 0``; a cell none of
     whose sub-cells is covered is uncovered (``y = 0``, :data:`UNCOVERED_LOGIT`). On ``fine``
-    itself it is ``predict``. Conditional heads only: an unconditional head's charge is not given
-    presence, and these sums would not hold."""
+    itself it is ``predict``."""
     fine = Grid(*fine)
-    if not getattr(predict, "conditional", True):
-        raise ValueError("coarsen: the head's charge is not given presence (cond_charge=False), so its "
-                         "sub-cells do not aggregate as a hurdle")
 
     def coarse(ev, keys, grid=None):
         grid = ev.grid if grid is None else Grid(*grid)
@@ -486,7 +467,7 @@ def coarsen(predict, fine):
         out_q = np.where(anyc, (w * qm).sum(1), 0.0)
         return out_y, out_l, out_q, np.full(n, np.nan)
 
-    for k in ("provenance", "run", "dist", "conditional"):
+    for k in ("provenance", "run"):
         if hasattr(predict, k):
             setattr(coarse, k, getattr(predict, k))
     coarse.grid = fine
@@ -529,7 +510,6 @@ class Denoise:
     def add(self, ev):
         c = self.ctx
         cfg, pq, f = c.run.tokenizer, self.presence_q, self.empty_frac
-        cond = bool(getattr(c.denoiser, "conditional", True))
         tr = ev.truth(c.seed)
         win = self._predict(ev, tr["wkey"])
         self.scored.add(ev, tr, {"presence": win[1], "amplitude": amplitude(ev, tr["wkey"])})
@@ -565,8 +545,8 @@ class Denoise:
                          minlength=3 * ns * nb) / f
         self.hist.append(H.reshape(3, ns, nb).astype(np.float32))
 
-        ex_c, ex_s = (p * qm, sp * sqm) if cond else (qm, sqm)
-        pt_c, pt_s = (p * qp, sp * sqp) if cond else (qp, sqp)
+        ex_c, ex_s = p * qm, sp * sqm
+        pt_c, pt_s = p * qp, sp * sqp
         bc = lambda v, x: np.bincount(v, x, 3)                                    # noqa: E731
         self.sums.append(np.stack([bc(unkey(keys)[0] % 3, q), bc(cview, ex_c), bc(sview, ex_s) / f,
                                    bc(cview, pt_c), bc(sview, pt_s) / f], 1))
@@ -680,7 +660,7 @@ class Denoise:
                                            n_events=int(ok.sum()))
         out["cells"] = dict(n_events=len(H), n_charged=int(len(chg["q"])), presence_q=self.presence_q,
                             q_floor=self.presence_q, call_p=CALL_P, empty_frac=self.empty_frac,
-                            conditional=bool(getattr(c.denoiser, "conditional", True)), level=level,
+                            level=level,
                             frac_uncovered=charge["all"]["frac_uncovered"],
                             detection=det, calibration=calib, charge=charge)
         return out

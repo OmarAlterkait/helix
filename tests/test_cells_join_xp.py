@@ -146,8 +146,7 @@ def _reference(model, ev, keys, cfg):
 
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("chunk", [None, 997])
-@pytest.mark.parametrize("dist", ["cat", "gauss"])
-def test_the_predictor_returns_its_heads_answer_on_the_numpy_inputs(tmp_path, dev, chunk, dist):
+def test_the_predictor_returns_its_heads_answer_on_the_numpy_inputs(tmp_path, dev, chunk):
     """The predictor's four outputs are the head's on the numpy-built inputs, per cell: to float32
     rounding on a CPU, in one chunk or many. On CUDA to bf16 rounding: the head runs under bf16
     autocast there, and its matmuls round by the kernel their shapes pick -- the batch size, and
@@ -160,7 +159,7 @@ def test_the_predictor_returns_its_heads_answer_on_the_numpy_inputs(tmp_path, de
 
     fm = tmp_path / "fm"
     _write_run(fm)
-    _write_denoise_run(str(tmp_path / "dn"), str(fm), dist=dist, cond_charge=True)
+    _write_denoise_run(str(tmp_path / "dn"), str(fm))
     s = _sample(np.random.default_rng(3), 0)
     predict, cfg = load_denoiser(str(tmp_path / "dn"), dev, chunk=chunk)
     ev = next(events(_DS([s]), cfg, torch.device(dev)))
