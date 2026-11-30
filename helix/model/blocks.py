@@ -223,16 +223,6 @@ def cross_block(blk, q, kv, qcos, qsin, kcos, ksin, cuq, cuk, mq, mk, fused=Fals
     return q + blk.mlp(blk.n2(q))
 
 
-def _cu_chunks(T, g, device):
-    """[0, g, 2g, ..., T] built on device (a host-built tensor is a copy + sync)."""
-    return torch.arange(0, T + g, g, device=device).clamp_(max=T).to(torch.int32)
-
-
-def _cu_even(T, nb, device):
-    """nb near-equal groups over T rows: no group is empty while T >= nb."""
-    return ((torch.arange(nb + 1, device=device) * T) // nb).to(torch.int32)
-
-
 _COMPILED = {}
 
 

@@ -55,7 +55,7 @@ def test_forward_returns_loss_dict():
     """pimm's Trainer calls ``model(batch)["loss"]``; the loss must carry grad."""
     model = binned(build_fm(SMALL))
     out = model(make_batch(n_slot=SMALL["n_slot"]))
-    assert set(out) >= {"loss", "occ", "val", "empty", "masked_frac"}
+    assert set(out) >= {"loss", "occ", "val", "masked_frac"}
     assert out["loss"].ndim == 0 and torch.isfinite(out["loss"])
     assert out["loss"].requires_grad
     out["loss"].backward()

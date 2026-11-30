@@ -80,14 +80,6 @@ def losses_cat(occ, logits, B, tok_mask, edges):
     return (bce_e * (mrow & valid)).sum(), (ce_e * act).sum(), act.sum()
 
 
-def empty_nats(model, feat, valid, weight):
-    """The occupancy nats of empty patches (``feat`` (m, d) their decoded queries, ``valid`` (m,
-    n_slot)): every slot's truth is "empty", so a slot costs ``-log(1 - p) = softplus(logit)``.
-    ``weight``: the inverse of the rate they were sampled at."""
-    occ = model.occ_head(feat) * model.readout_mult
-    return (F.softplus(occ) * valid).sum() * weight
-
-
 def cat_head_sparse(model, feat, B, rows):
     """``losses_cat``'s ``(occ_nats, val_nats, n)`` over the masked rows ``rows`` of the batch,
     whose decoded features are ``feat``."""
