@@ -235,7 +235,7 @@ def test_every_trainable_parameter_lands_in_exactly_one_group():
 
 # ------------------------------------------------------- mask reproducibility
 
-@pytest.mark.parametrize("mode", ["random", "loc", "plane"])
+@pytest.mark.parametrize("mode", ["random", "block", "plane"])
 def test_the_same_generator_seed_gives_the_same_mask(mode):
     """Reproducibility is the contract; the exact token selection is NOT.
 
@@ -264,47 +264,66 @@ def test_random_mode_honours_the_ratio():
         assert abs(float(m.float().mean()) - ratio) < 0.03
 
 
-def _mixed_at(B, m, ticks):
-    """Locations (plane, patch column, ``ticks`` bin of t_phys) that ``m`` hides only partly."""
-    t = torch.div(B["t_phys"], ticks, rounding_mode="floor").long()
-    loc = torch.unique(torch.stack([B["plane_id"], B["wire_pos"].long(), t], 1),
-                       dim=0, return_inverse=True)[1]
-    n = int(loc.max()) + 1
-    hid = torch.zeros(n).index_add_(0, loc, m.float())
-    return int(((hid > 0) & (hid < torch.bincount(loc, minlength=n))).sum())
+def _mixed(inv, m):
+    """Blocks (``inv``: each token's) that ``m`` hides only partly."""
+    n = int(inv.max()) + 1
+    hid = torch.zeros(n).index_add_(0, inv, m.float())
+    return int(((hid > 0) & (hid < torch.bincount(inv, minlength=n))).sum())
 
 
-def test_loc_mode_hides_every_band_at_a_location_together():
-    """No location is partly hidden: a hidden token never has another band's token visible in
-    its (plane, patch column, 128-tick bin). Random masking leaves most of them partly hidden."""
+@pytest.mark.parametrize("scale", [0, 2])
+def test_block_mode_hides_every_band_of_a_block_together(scale):
+    """No block is partly hidden: a hidden token never has a visible token of another band in its
+    view's region. Random masking leaves most locations partly hidden."""
+    from helix.model.fm import block_ids, block_mask
     B = _loc_batch()
-    gen = lambda: torch.Generator().manual_seed(1)
-    m = make_mask(B, "loc", 0.75, 1, gen())
-    assert _mixed_at(B, m, 128.0) == 0
-    assert abs(float(m.float().mean()) - 0.75) < 0.05
-    assert _mixed_at(B, make_mask(B, "random", 0.75, 1, gen()), 128.0) > 500
-    # loc_ticks sets the location's length
-    m2 = make_mask(B, "loc", 0.75, 1, gen(), loc_ticks=256.0)
-    assert _mixed_at(B, m2, 256.0) == 0 and _mixed_at(B, m2, 128.0) == 0
+    off = torch.tensor([0.3, 0.7])
+    inv, cnt = block_ids(B, scale, off)
+    m = block_mask(B, 0.75, scale, off, torch.Generator().manual_seed(1))
+    assert _mixed(inv, m) == 0
+    assert abs(float(m.float().mean()) - 0.75) <= float(cnt.max()) / (2 * B["n_cells"]) + 1e-9
+    loc, _ = block_ids(B, 0, torch.zeros(2))
+    assert _mixed(loc, make_mask(B, "random", 0.75, 1, torch.Generator().manual_seed(1))) > 500
 
 
-def test_loc_frac_mixes_location_steps_with_the_others():
-    """plane_frac, loc_frac and mask_mode share one draw per step."""
+def test_blocks_are_views_regions_and_exist_only_where_tokens_are():
+    """A block is one view's: the same wire x time region of two views are two blocks. And every
+    block holds tokens, so a step's hidden share does not depend on how much of the detector is
+    empty."""
+    from helix.model.fm import LOCATION, block_ids
     B = _loc_batch()
-    model = build_fm(dict(SMALL, plane_frac=0.2, loc_frac=0.4))
+    inv, cnt = block_ids(B, 1, torch.zeros(2))
+    assert (cnt > 0).all() and int(cnt.sum()) == B["n_cells"]
+    for b in range(int(inv.max()) + 1):
+        rows = inv == b
+        assert B["plane_id"][rows].unique().numel() == 1
+        w, t = B["wire_pos"][rows], B["t_phys"][rows]
+        assert float(w.max() - w.min()) < 2 * LOCATION[0] and float(t.max() - t.min()) < 2 * LOCATION[1]
+
+
+def test_block_scale_is_drawn_per_step_within_its_range():
+    """Every step is a fresh draw (scale, offset, order) hiding ~``mask_ratio`` of the tokens."""
+    B = _loc_batch()
+    model = build_fm(dict(SMALL, mask_mode="block", block_scales=3))
+    sizes = []
+    for seed in range(40):
+        m = model.make_mask(B, gen=torch.Generator().manual_seed(seed))
+        assert abs(float(m.float().mean()) - 0.75) < 0.2
+        sizes.append(m)
+    assert len({x.numpy().tobytes() for x in sizes}) == 40
+    m0 = build_fm(dict(SMALL, mask_mode="block")).make_mask(B, gen=torch.Generator().manual_seed(0))
+    assert m0.any() and not m0.all()
+
+
+def test_plane_frac_mixes_whole_view_steps_with_block_steps():
+    """plane_frac and mask_mode share one draw per step."""
+    B = _loc_batch()
+    model = build_fm(dict(SMALL, plane_frac=0.3, mask_mode="block"))
     torch.manual_seed(0)
     gid = B["plane_id"]
-    kinds = {"plane": 0, "loc": 0, "random": 0}
-    for _ in range(300):
-        m = model.make_mask(B)
-        if all(bool(m[gid == g].all()) or bool((~m[gid == g]).all()) for g in gid.unique()):
-            kinds["plane"] += 1
-        elif _mixed_at(B, m, 128.0) == 0:
-            kinds["loc"] += 1
-        else:
-            kinds["random"] += 1
-    assert 30 < kinds["plane"] < 90 and 90 < kinds["loc"] < 150 and 90 < kinds["random"] < 150, kinds
-    assert build_fm(dict(SMALL, mask_mode="loc")).make_mask(B).any()
+    views = sum(all(bool(m[gid == g].all()) or bool((~m[gid == g]).all()) for g in gid.unique())
+                for m in (model.make_mask(B) for _ in range(200)))
+    assert 35 < views < 85, views
 
 
 # --------------------------------------------------------- full-step wiring

@@ -72,8 +72,9 @@ def run_dir(path):
 #: a run's weights compute now: partial decoding (``dec_frac``) and several masks per step
 #: (``n_masks``), both training-only; the denoiser's factored cat loss (``per_charged``), training-
 #: only and now what input-only cells mean; the attention grouping (``groups``), only ever
-#: recorded as ``"event"``, the one grouping there is.
-RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "groups")
+#: recorded as ``"event"``, the one grouping there is; whole-location masking mixed per step
+#: (``loc_frac``) and its length (``loc_ticks``), training-only, now ``mask_mode="block"``.
+RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "groups", "loc_frac", "loc_ticks")
 
 
 def model_config(config):

@@ -20,10 +20,10 @@ from helix.model.loss import cat_head_sparse
 # the architecture, which keeps a checkpoint's architecture metadata and its
 # parameter tree in exact correspondence. build_fm() sets them as attributes.
 #
-# plane_frac and loc_frac mix the masking modes PER STEP: whole-plane masking
-# with probability plane_frac, whole-location masking with loc_frac, mask_mode
-# otherwise. They are NOT mask_mode="plane" / "loc", which mask that way every
-# step. loc_ticks is a location's length in time (make_mask).
+# plane_frac mixes the masking modes PER STEP: whole-view masking with that
+# probability, mask_mode otherwise (it is NOT mask_mode="plane", which masks that
+# way every step). block_scales is the largest block of mask_mode="block", in
+# doublings of a location (make_mask).
 #
 # act_ckpt recomputes each block's activations in the backward pass instead of
 # storing them: ~1.3x the step for a fraction of the activation memory, which is
@@ -38,7 +38,7 @@ from helix.model.loss import cat_head_sparse
 # (helix.model.kernels); the same arithmetic to ~1e-5, so it is an
 # implementation choice, not an architecture one. Needs qk_norm and head dim 64.
 _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
-                   plane_frac=0.0, loc_frac=0.0, loc_ticks=128.0,
+                   plane_frac=0.0, block_scales=0,
                    compile_blocks=False, act_ckpt=False, fused_qk=False)
 
 
@@ -52,34 +52,65 @@ _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
 VIEWS_PER_VOLUME = 3
 
 
-def make_mask(B, mode, ratio, n_planes, gen=None, loc_ticks=128.0):
-    """mode: random | loc | plane.
+#: A location: a token's 16 wires (``wire_pos``, which every band shares) by the coarsest band's
+#: patch in time (8 coefficients at level 4 = 128 ticks). The smallest block.
+LOCATION = (16, 128)
 
-    * ``random`` — ``ratio`` of tokens, drawn independently.
-    * ``loc``    — ``ratio`` of LOCATIONS, each hidden with every band's tokens in
-      it. A location is one plane's 16-wire patch column (``wire_pos``, which all
-      bands share) over a ``loc_ticks`` bin of ``t_phys``; 128 ticks is the
-      coarsest band's patch (8 ticks at level 4). A token belongs to the bin of
-      its time, so a coarse token centred next door can still reach up to half
-      its span (64 ticks) into a hidden location.
-    * ``plane``  — ``n_planes`` whole planes PER VOLUME; every volume punctured
-      (``ratio`` is unused).
+
+def block_ids(B, scale, offset):
+    """``(inv, counts)``: each token's block -- a view's :data:`LOCATION` x 2**``scale`` region --
+    and the tokens per block, on a grid shifted by ``offset`` (2,) in [0, 1) of a block. Only
+    blocks holding tokens exist."""
+    bw, bt = LOCATION[0] << int(scale), LOCATION[1] << int(scale)
+    off = offset.to(device=B["plane_id"].device, dtype=torch.float64)
+    w = torch.div(B["wire_pos"].double() + off[0] * bw, bw, rounding_mode="floor").long()
+    t = torch.div(B["t_phys"].double() + off[1] * bt, bt, rounding_mode="floor").long()
+    _, inv, cnt = torch.unique(torch.stack([B["plane_id"].long(), w, t], 1), dim=0,
+                               return_inverse=True, return_counts=True)
+    return inv, cnt
+
+
+def block_mask(B, ratio, scale, offset, gen=None):
+    """``ratio`` of the tokens hidden in whole blocks (:func:`block_ids`), drawn in a random order
+    until that share of the tokens is hidden: the block crossing it is hidden if its midpoint is
+    below it, so the hidden share is ``ratio`` within half a block's tokens."""
+    inv, cnt = block_ids(B, scale, offset)
+    order = torch.randperm(cnt.numel(), generator=gen, device=cnt.device)
+    c = cnt[order].cumsum(0)
+    hide = torch.zeros(cnt.numel(), dtype=torch.bool, device=cnt.device)
+    hide[order] = (c - cnt[order] / 2) < ratio * B["n_cells"]
+    return hide[inv]
+
+
+def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
+    """mode: random | block | plane.
+
+    * ``random`` -- each token hidden with probability ``ratio``.
+    * ``block``  -- ``ratio`` of the tokens, hidden in whole BLOCKS: a view's wire x time region,
+      every band's tokens in it together. A block is a :data:`LOCATION` times 2**s on both axes,
+      s drawn per call uniformly from 0..``block_scales`` (0: locations only), on a grid at a
+      random offset. Only blocks holding tokens exist, so a block over empty detector hides
+      nothing and is never drawn; blocks are hidden in a random order until ``ratio`` of the
+      tokens are (the block that crosses it by its midpoint), so every step hides the same
+      share of the event's data whatever its blocks hold.
+    * ``plane``  -- ``n_planes`` whole views PER VOLUME; every volume punctured (``ratio`` unused).
+
+    Random per-token masking leaves 57% of hidden tokens overlapping, in ticks, a visible token
+    of another band in their patch column -- the same signal at another scale; whole locations
+    leave 18%, at their edges (d1m, 120 events). Frozen along-wire probe, one run each (r1,
+    STATUS): random 0.527, locations 0.573, random without whole-view steps 0.330.
     """
     n = B["n_cells"]; dev = B["plane_id"].device
-    rnd = (lambda *s: torch.rand(*s, generator=gen, device=dev)) if (gen is not None and gen.device.type == dev.type) \
-        else (lambda *s: torch.rand(*s, device=dev))
+    own = gen is not None and gen.device.type == dev.type
+    rnd = (lambda *s: torch.rand(*s, generator=gen, device=dev)) if own else (lambda *s: torch.rand(*s, device=dev))
     if mode == "random":
         return rnd(n) < ratio
-    if mode == "loc":
-        # Random per-token masking leaves 57% of hidden tokens overlapping, in ticks, a
-        # visible token of another band in their patch column -- the same signal at
-        # another scale; whole locations leave 18%, at their edges (d1m, 120 events).
-        t = torch.div(B["t_phys"].double(), loc_ticks, rounding_mode="floor").long()
-        loc = torch.stack([B["plane_id"].long(), B["wire_pos"].long(), t], 1)
-        u, inv = torch.unique(loc, dim=0, return_inverse=True)
-        return (rnd(u.shape[0]) < ratio)[inv]
+    if mode == "block":
+        sc = int(torch.randint(0, int(block_scales) + 1, (), generator=gen if own else None,
+                               device=dev if own else "cpu"))
+        return block_mask(B, ratio, sc, rnd(2).double(), gen if own else None)
     if mode != "plane":
-        raise ValueError(f"mask mode must be 'random', 'loc' or 'plane', got {mode!r}")
+        raise ValueError(f"mask mode must be 'random', 'block' or 'plane', got {mode!r}")
     # Cross-plane: hide whole planes. Puncturing EVERY volume, measured on a real
     # R1 event (gids 0..5 = 2 volumes x 3 views):
     #
@@ -474,18 +505,18 @@ class FMModel(nn.Module):
     def make_mask(self, B, ratio=None, mode=None, n_planes=None, gen=None):
         """Draw a token mask for this batch under the model's configured policy.
 
-        ``plane_frac`` and ``loc_frac`` mix the modes PER STEP: with those
-        probabilities the step masks whole planes (``"plane"``) or whole
-        locations (``"loc"``), otherwise it uses ``mask_mode``. That mix is the
-        point — a run that only ever masks randomly never has to reconstruct a
-        plane it cannot see, so nothing forces cross-plane triangulation, and a
-        run that only ever masks planes never learns the within-plane task.
+        ``plane_frac`` mixes the modes PER STEP: with that probability the step
+        masks whole views (``"plane"``), otherwise it uses ``mask_mode``. That mix
+        is the point -- a run that never masks a view never has to reconstruct one
+        it cannot see, so nothing forces cross-view triangulation (the frozen
+        probe falls 0.527 -> 0.330 without it), and a run that only ever masks
+        views never learns the within-view task.
 
         An explicit ``mode=`` overrides the policy and skips the draw, so callers
         that want one specific mode (evaluation, tests) are unaffected.
         """
         m = self.mask_mode if mode is None else mode
-        if mode is None and (self.plane_frac > 0 or self.loc_frac > 0):
+        if mode is None and self.plane_frac > 0:
             # torch, not numpy's global RNG: the draw stays on the batch's device
             # and honours `gen`.
             dev = B["plane_id"].device
@@ -494,12 +525,10 @@ class FMModel(nn.Module):
                       else torch.rand((), device=dev))
             if r < self.plane_frac:
                 m = "plane"
-            elif r < self.plane_frac + self.loc_frac:
-                m = "loc"
         return make_mask(B, m,
                          self.mask_ratio if ratio is None else ratio,
                          self.n_planes if n_planes is None else n_planes, gen=gen,
-                         loc_ticks=self.loc_ticks)
+                         block_scales=self.block_scales)
 
     def require_batch_keys(self, B):
         """Raise a named KeyError for anything the objective needs and lacks.

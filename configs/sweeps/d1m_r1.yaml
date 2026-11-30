@@ -17,7 +17,7 @@ config: fm
 submit: [--resources.nnodes, "4"]
 arms:
   r1_rand:  {overrides: {model.mask_mode: random}}
-  r1_loc:   {overrides: {model.mask_mode: loc}}
+  r1_loc:   {overrides: {model.mask_mode: block}}   # ran as mask_mode loc; block with block_scales 0 is its successor
   r1_xp0:   {overrides: {model.mask_mode: random, model.plane_frac: 0.0}}
   r1_xp03:  {overrides: {model.mask_mode: random, model.plane_frac: 0.3}}
 then:

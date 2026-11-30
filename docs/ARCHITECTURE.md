@@ -168,10 +168,12 @@ scale of every `log1p(q / Q0)`) is defined here once. ~197 MB per 200-event shar
 - **FiLM** (`ResponseFiLM`) conditions every token on (band, plane, wire feature).
   **RoPE** is axial on (time, wire); `wire_rope` and `rope_split` are switches kept for a
   re-test, because a disabled axis leaves its half of each head unrotated (`rope_tables`).
-- **Masking** (`make_mask`): 75% of tokens at random; with probability `plane_frac` (0.1) a
-  step hides whole planes instead. Grouped by `plane_id`, the token set is order-free.
-  `mask_mode="loc"` (or `loc_frac` per step) hides 75% of locations -- a plane's 16-wire patch
-  column over a `loc_ticks` (128) bin of time -- with every band's tokens in each.
+- **Masking** (`make_mask`): 75% of tokens, at random (`mask_mode="random"`) or in whole
+  blocks (`"block"`): a view's wire x time region with every band's tokens together, a location
+  (16 wires x 128 ticks) times 2**s, s drawn per step from 0..`block_scales`, on a randomly
+  offset grid; blocks exist only where tokens are and are hidden until 75% of the tokens are.
+  With probability `plane_frac` (0.1) a step hides one whole view per volume instead. Grouped by
+  `plane_id`, the token set is order-free.
 - **Decoder:** 4 CrossMAE blocks; masked queries cross-attend the visible encoded tokens in
   drift-time groups: the keys in equal counts, each query in the group covering its time.
 - **Head and loss** (`loss.py`): per slot an occupancy logit and a **categorical value head**
