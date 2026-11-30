@@ -3,16 +3,16 @@
 A masked autoencoder over patch tokens of sparse wavelet coefficients: the
 encoder runs on the visible tokens only, in grouped attention along four token
 orders (:mod:`helix.model.blocks`); a CrossMAE decoder's masked queries
-cross-attend the encoded visible tokens in drift-time groups bounded by the
-keys' times; a categorical head predicts each slot's occupancy and its value's
+cross-attend the encoded visible tokens of their chunk of the event's drift
+order; a categorical head predicts each slot's occupancy and its value's
 bin. ``forward`` implements the
 pimm Trainer contract (``model(batch) -> dict`` with a ``loss`` key).
 """
 import torch
 import torch.nn as nn
-from helix.model.blocks import (Block, CrossBlock, ResponseFiLM, _blocks, _ckpt, _cu_chunks,
-                                _cu_even, _inverse, _permute, rope_angles, rope_tables)
-from helix.model.loss import cat_head_sparse, empty_nats
+from helix.model.blocks import (Block, CrossBlock, ResponseFiLM, _blocks, _ckpt, _inverse,
+                                _permute, rope_angles, rope_tables)
+from helix.model.loss import cat_head_sparse
 
 
 # Training-policy options: how to mask, how a step executes. They carry no
@@ -114,19 +114,17 @@ class FMModel(nn.Module):
     """``rope_split=True`` rotates by time AND wire on the plane-order layers but
     by TIME ONLY on the drift-order ones (whose groups mix planes, and wire_pos
     is a per-plane axis); False rotates by both everywhere. ``wire_rope=False``
-    rotates by time only, everywhere. ``gp`` / ``gd`` are the group sizes of the
-    plane-order and the drift-order layers (and the decoder).
+    rotates by time only, everywhere.
 
-    ``groups`` says what those sizes count. ``"event"``: tokens of the WHOLE event. Each layout's
-    order is taken over every token, masked ones included, and cut into chunks of ``gp`` / ``gd``;
-    masking only removes tokens from their chunks, so the partition -- which tokens may attend
-    which -- is the same at any mask ratio and with every token visible (downstream), and a
-    group never holds more than its size. The decoder's groups are the drift order's chunks: a
-    masked token attends the visible tokens of its own chunk. ``"visible"``: chunks of the
-    VISIBLE tokens -- every run before ``groups`` existed, which records nothing and so reads
-    back as this. A visible group spans ~1 / (1 - mask ratio) times more of the event while
-    masked than at full visibility, a mismatch the summed-nats objective does not survive
-    (``docs/STATUS.md`` 11b). With every token visible the two are the same computation.
+    Attention groups are chunks of the WHOLE event: each layout's order is taken over every
+    token, masked ones included, and cut into chunks of ``gp`` (plane orders) / ``gd`` (drift
+    orders) tokens. Masking only removes tokens from their chunks, so which tokens may attend
+    which is the same at any mask ratio and with every token visible (downstream), and a group
+    never holds more than its size. The decoder's groups are the drift order's chunks: a masked
+    token attends the visible tokens of its own chunk. (Chunks of the VISIBLE tokens, as before,
+    span ~1 / (1 - mask ratio) times more of the event while masked than at full visibility, a
+    mismatch the summed-nats objective does not survive: ``docs/STATUS.md`` 11b. With every
+    token visible the two are the same computation, so earlier checkpoints encode as they did.)
 
     ``lin_amp_scale`` S > 0 adds a linear-amplitude channel: the embedding also reads each slot's
     ``sinh(inp) / S`` (``inp`` is ``asinh(v / sigma)``, so this is the coefficient in noise units,
@@ -137,11 +135,8 @@ class FMModel(nn.Module):
     def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
                  heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
                  mup=False, d_base=128, wire_rope=True, qk_norm=False,
-                 rope_split=False, gp=1024, gd=2048, groups="visible", lin_amp_scale=0.0):
+                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0):
         super().__init__()
-        if groups not in ("event", "visible"):
-            raise ValueError(f"groups={groups!r}: 'event' (chunks of the whole event) or 'visible'")
-        self.groups = groups
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
         self.d, self.n_slot, self.heads, self.n_bins = d, n_slot, heads, int(n_bins)
@@ -302,21 +297,16 @@ class FMModel(nn.Module):
         """The encoder's layouts over rows ``idx`` of B (None = all): per layout, (the rows'
         order, varlen ``cu``, a bound on a group's length, wire RoPE on).
 
-        ``groups="event"`` takes each order over EVERY token of B and cuts it into chunks of
-        the layout's size; the rows keep their places in it, and a chunk none of them is in is a
-        zero-length group (no host sync to drop it). ``"visible"`` cuts the rows' own order."""
-        dev = B["plane_id"].device
-        if idx is None or self.groups == "visible":
-            sel = slice(None) if idx is None else idx
-            T = B["plane_id"].shape[0] if idx is None else idx.numel()
-            return [(o, _cu_chunks(T, g, dev), min(g, T), uw)
-                    for o, g, uw in self._layouts(B["plane_id"][sel], B["t_phys"][sel], B["wire_pos"][sel])]
-        N, T, out = B["plane_id"].shape[0], idx.numel(), []
+        Each order is taken over EVERY token of B and cut into chunks of the layout's size; the
+        rows keep their places in it, and a chunk none of them is in is a zero-length group (no
+        host sync to drop it)."""
+        N = B["plane_id"].shape[0]
+        T, out = (N if idx is None else idx.numel()), []
         for o, g, uw in self._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
-            r = _inverse(o)[idx]                         # each row's place in the event's order
+            r = _inverse(o) if idx is None else _inverse(o)[idx]   # each row's place in the event's order
             cnt = torch.bincount(r // g, minlength=(N + g - 1) // g)
             cu = torch.cat([cnt.new_zeros(1), torch.cumsum(cnt, 0)]).to(torch.int32)
-            out.append((torch.argsort(r), cu, min(g, T), uw))
+            out.append((o if idx is None else torch.argsort(r), cu, min(g, T), uw))
         return out
 
     def _emb(self, B, idx=None):
@@ -362,54 +352,32 @@ class FMModel(nn.Module):
                 out[i + 1] = _permute(xp, inv)
         return _permute(xp, inv), out
 
-    def _decode(self, qm, xv, qpos, kpos, n_tok, t_all=None):
+    def _decode(self, qm, xv, qpos, kpos, t_all):
         """The grouped-cross decoder. ``qpos`` / ``kpos`` are (t_phys, ang_t, ang_w)
-        of the queries / keys.
+        of the queries / keys; ``t_all`` is every token's time.
 
-        The visible keys, in time order, form ``nb`` near-equal groups; group j
-        covers the times from its first key to the next group's first key (the
-        first and last groups are open-ended), and each query attends the group
-        covering ITS time. The boundaries are the keys', never the queries' own
-        quantiles: a hidden view is not distributed in time like the views left
-        visible, and splitting the queries into equal counts as well put 61% of
-        hidden-Y queries outside their keys' time range. Query groups are
-        therefore uneven and may be empty; the varlen ``cu`` boundaries carry both.
-
-        ``n_tok``: how many of the queries are masked tokens. It sets the number of groups; queries
-        beside them (empty patches) join the groups their times fall in, so that how many there are
-        changes no other query's keys.
-
-        ``groups="event"`` (``t_all``: every token's time) replaces those boundaries by the
-        event's: the drift order of ALL tokens cut into chunks of ``gd``, i.e. the times at
-        which chunk 1, 2, ... start. Keys and queries join the chunk their time falls in; a
-        chunk with queries and no keys (only at extreme masking) is merged into the nearest
-        earlier chunk that has keys (the first one, if none is earlier).
+        The groups are the event's: the drift order of ALL tokens cut into chunks of ``gd``,
+        i.e. the times at which chunk 1, 2, ... start. Keys and queries join the chunk their
+        time falls in, so a hidden view's queries meet the keys of their own time whatever is
+        hidden. A chunk with queries and no keys (only at extreme masking) is merged into the
+        nearest earlier chunk that has keys (the first one, if none is earlier). Query and key
+        groups are uneven and may be empty; the varlen ``cu`` boundaries carry both.
 
         ``rope_split`` does not reach the decoder: it keeps the wire rotation,
         since it needs the wire address to know which wire it reconstructs
         (dropping it froze reconstruction, var_expl ~2%)."""
         (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
-        Tq, Tk, dev = qm.shape[0], xv.shape[0], xv.device
         qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
-        if self.groups == "event":
-            ta = torch.sort(t_all.double()).values
-            nb = (ta.numel() + self.gd - 1) // self.gd
-            start = ta[self.gd::self.gd].contiguous()    # chunk j >= 1 starts at its first token's time
-            gk = torch.searchsorted(start, kts, right=True)
-            gq = torch.searchsorted(start, qts, right=True)
-            keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
-            ck, cq = torch.bincount(keyed[gk], minlength=nb), torch.bincount(keyed[gq], minlength=nb)
-            cuk = torch.cat([ck.new_zeros(1), torch.cumsum(ck, 0)]).to(torch.int32)
-            cuq = torch.cat([cq.new_zeros(1), torch.cumsum(cq, 0)]).to(torch.int32)
-            mq, mk = torch.stack([cq.max(), ck.max()]).tolist()
-        else:
-            nb = max(1, min((max(n_tok, Tk) + self.gd - 1) // self.gd, Tk))
-            cuk = _cu_even(Tk, nb, dev)
-            # cuq[j] = the queries earlier than key group j's first key
-            cuq = torch.cat([cuk.new_zeros(1),
-                             torch.searchsorted(qts, kts[cuk[1:-1].long()]).to(torch.int32),
-                             cuk.new_full((1,), Tq)])
-            mq, mk = int((cuq[1:] - cuq[:-1]).max()), (Tk + nb - 1) // nb
+        ta = torch.sort(t_all.double()).values
+        nb = (ta.numel() + self.gd - 1) // self.gd
+        start = ta[self.gd::self.gd].contiguous()        # chunk j >= 1 starts at its first token's time
+        gk = torch.searchsorted(start, kts, right=True)
+        gq = torch.searchsorted(start, qts, right=True)
+        keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
+        ck, cq = torch.bincount(keyed[gk], minlength=nb), torch.bincount(keyed[gq], minlength=nb)
+        cuk = torch.cat([ck.new_zeros(1), torch.cumsum(ck, 0)]).to(torch.int32)
+        cuq = torch.cat([cq.new_zeros(1), torch.cumsum(cq, 0)]).to(torch.int32)
+        mq, mk = torch.stack([cq.max(), ck.max()]).tolist()
         qcos, qsin = rope_tables(qat[oq], None if qaw is None else qaw[oq], qm.dtype)
         kcos, ksin = rope_tables(kat[okv], None if kaw is None else kaw[okv], xv.dtype)
         cross_blk, fused = _ckpt(_blocks(self)[1], self), self._fused()
@@ -430,14 +398,10 @@ class FMModel(nn.Module):
         at, aw = self._angles(B)
         return self._encode(B, None, at, aw, layers)[1]
 
-    def forward_feat(self, B, tok_mask, masked_only=False, empty=None):
+    def forward_feat(self, B, tok_mask, masked_only=False):
         """(N, d) decoded features: visible rows are the encoder's output, masked
         rows the decoder's. ``masked_only`` -> (decoded rows, their indices), for
-        an objective that reads nothing else.
-
-        ``empty`` (m,) bool over the batch's empty patches (``e_*``: :func:`helix.model.tokenize.
-        empty_patches`): those are queried beside the masked tokens, by the same query -- position
-        and response, nothing that says they are empty -- and their features are returned third."""
+        an objective that reads nothing else."""
         at, aw = self._angles(B)
         # ONE host sync (the visible count) instead of one per boolean-mask index
         # below: a stable argsort of the mask lists visible rows then masked rows,
@@ -450,21 +414,12 @@ class FMModel(nn.Module):
         xv, _ = self._encode(B, vis_idx, atv, awv)
 
         # the mask queries carry the (known) position and response conditioning
-        Q = {k: B[k][mask_idx] for k in ("band_id", "plane_id", "wirefeat", "t_phys", "wire_pos")}
-        if empty is not None:
-            e = empty.nonzero().squeeze(1)
-            Q = {k: torch.cat([v, B[n][e].to(v.dtype)]) for (k, v), n in
-                 zip(Q.items(), ("e_band", "e_plane", "e_wirefeat", "e_t", "e_wire"))}
-        qat, qaw = self._angles(Q)
-        band, plane = Q["band_id"], Q["plane_id"]
-        g, b = self.film(band, plane, Q["wirefeat"])
-        qm = g * self.mask_tok.expand(band.numel(), self.d) + b
+        band, plane = B["band_id"][mask_idx], B["plane_id"][mask_idx]
+        g, b = self.film(band, plane, B["wirefeat"][mask_idx])
+        qm = g * self.mask_tok.expand(mask_idx.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
-        qm = self._decode(qm, xv, (Q["t_phys"], qat, qaw), (B["t_phys"][vis_idx], atv, awv),
-                          mask_idx.numel(), t_all=B["t_phys"])
-        if empty is not None:
-            f, n_m = self.dec_norm(qm), mask_idx.numel()
-            return f[:n_m], mask_idx, f[n_m:]
+        qm = self._decode(qm, xv, (B["t_phys"][mask_idx], at[mask_idx], rows(aw, mask_idx)),
+                          (B["t_phys"][vis_idx], atv, awv), B["t_phys"])
         if masked_only:
             return self.dec_norm(qm), mask_idx
         x = torch.zeros(B["inp"].shape[0], self.d, dtype=xv.dtype, device=xv.device)
@@ -562,28 +517,15 @@ class FMModel(nn.Module):
                 f"helix.model.tokenize.to_fm() emits all of them")
 
     def forward(self, batch, tok_mask=None):
-        """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``: the masked patches'
-        negative log-likelihood in nats, per occupied masked slot (``occ + val + empty``, its parts).
+        """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``: the masked tokens'
+        negative log-likelihood in nats, per occupied masked slot (``occ + val``, its parts).
 
-        Draws the mask (unless one is supplied; ``(tokens, empty)`` with empty patches in the
-        batch), decodes the masked rows and applies the objective to them."""
+        Draws the mask (unless one is supplied), decodes the masked rows and applies the
+        objective to them."""
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
         self.require_batch_keys(B)
-        return self._forward_one(B, self._step_mask(B) if tok_mask is None else tok_mask)
-
-    def _step_mask(self, B):
-        """:meth:`make_mask` of the tokens -- and, with empty patches in the batch, of the tokens and
-        the empty ones TOGETHER, ``(tokens, empty)``: one draw decides what is hidden, whether or
-        not there is anything there, so being queried says nothing about occupancy."""
-        if "e_band" not in B:
-            return self.make_mask(B)
-        n = B["n_cells"]
-        A = {k: torch.cat([B[k], B[e].to(B[k].dtype)]) for k, e in
-             (("plane_id", "e_plane"), ("t_phys", "e_t"), ("wire_pos", "e_wire"))}
-        A["n_cells"] = A["plane_id"].shape[0]
-        mask = self.make_mask(A)
-        return mask[:n], mask[n:]
+        return self._forward_one(B, self.make_mask(B) if tok_mask is None else tok_mask)
 
     def _forward_one(self, B, m):
         if not getattr(self, "_bins_checked", False):
@@ -595,20 +537,11 @@ class FMModel(nn.Module):
                  "cannot invent.")
         # Only masked rows enter the objective, so only they are decoded, and the
         # value head is evaluated only on the slots it weights.
-        if "e_band" not in B:
-            feat, rows = self.forward_feat(B, m, masked_only=True)
-            occ, val, n = cat_head_sparse(self, feat, B, rows)
-            empty = occ * 0
-        else:
-            # A masked patch is occupied or empty: the sampled empty ones hidden by this step's
-            # mask, weighted back up to all of them, complete the sum over the masked patches.
-            m, em = m
-            feat, rows, ef = self.forward_feat(B, m, masked_only=True, empty=em)
-            occ, val, n = cat_head_sparse(self, feat, B, rows)
-            empty = empty_nats(self, ef, B["e_valid"][em], B["e_weight"][0])
+        feat, rows = self.forward_feat(B, m, masked_only=True)
+        occ, val, n = cat_head_sparse(self, feat, B, rows)
         n = n.clamp(min=1)
-        return {"loss": (occ + val + empty) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
-                "empty": (empty / n).detach(), "masked_frac": m.float().mean().detach()}
+        return {"loss": (occ + val) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
+                "masked_frac": m.float().mean().detach()}
 
 
 for _k, _v in _TRAIN_OPTS.items():       # class defaults; build_fm overrides per instance

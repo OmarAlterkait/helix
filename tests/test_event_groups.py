@@ -1,5 +1,5 @@
-"""helix.model.fm ``groups="event"``: attention groups cut from the WHOLE event, so masking only
-removes tokens from them.
+"""helix.model.fm's attention groups: chunks cut from the WHOLE event, so masking only removes
+tokens from them.
 
 The references here are written per group from the definition -- each layout's order over every
 token, cut into chunks of its size; the decoder's chunks the times at which the drift order's
@@ -29,9 +29,9 @@ def make_batch(n_cells=300, seed=0):
                 tgt=torch.randn(n_cells, 8, generator=g), n_cells=n_cells)
 
 
-def model(groups="event", seed=0, **kw):
+def model(seed=0, **kw):
     torch.manual_seed(seed)
-    m = build_fm({**SMALL, "groups": groups, **kw})
+    m = build_fm({**SMALL, **kw})
     m.set_bins(torch.linspace(-6, 6, SMALL["n_bins"] + 1).repeat(SMALL["n_band"], 1))
     return m.eval()
 
@@ -40,8 +40,12 @@ def random_mask(n, ratio, seed):
     return torch.rand(n, generator=torch.Generator().manual_seed(seed)) < ratio
 
 
-MASKS = {"r0.75": lambda n: random_mask(n, 0.75, 1), "r0.05": lambda n: random_mask(n, 0.05, 2),
-         "r0.95": lambda n: random_mask(n, 0.95, 3)}
+MASKS = {"r0.75": lambda B: random_mask(B["n_cells"], 0.75, 1),
+         "r0.05": lambda B: random_mask(B["n_cells"], 0.05, 2),
+         "r0.95": lambda B: random_mask(B["n_cells"], 0.95, 3),
+         "views": lambda B: torch.isin(B["plane_id"], torch.tensor([2, 4]))}   # one view per volume
+CASES = {"default": {}, "rope_split": dict(rope_split=True), "no_wire_rope": dict(wire_rope=False),
+         "6_blocks_wrap": dict(blocks=6), "2_blocks": dict(blocks=2), "qk_norm": dict(qk_norm=True)}
 
 
 # ---- the references ------------------------------------------------------------------------
@@ -153,16 +157,10 @@ def group_ids(m, B, idx):
 
 # ---- the encoder ---------------------------------------------------------------------------
 
-def test_with_every_token_visible_event_and_visible_groups_are_the_same_computation():
-    B = make_batch()
-    a, b = model("event"), model("visible")
-    assert torch.equal(a.encode(B), b.encode(B))
-
-
 @pytest.mark.parametrize("which", MASKS)
 def test_the_encoder_attends_within_the_events_chunks_restricted_to_the_visible(which):
     m, B = model(), make_batch()
-    vis = (~MASKS[which](B["n_cells"])).nonzero().squeeze(1)
+    vis = (~MASKS[which](B)).nonzero().squeeze(1)
     at, aw = m._angles(B)
     x, _ = m._encode(B, vis, at[vis], None if aw is None else aw[vis])
     assert torch.equal(x, encode_ref(m, B, vis))
@@ -181,21 +179,17 @@ def test_a_masked_view_leaves_the_other_views_their_full_visibility_groups():
 
 def test_which_visible_tokens_share_a_group_does_not_depend_on_the_mask():
     """Two different masks: for tokens visible under both, the same-group relation in every
-    layout is the one every token visible gives. Visible-count groups fail this."""
-    B = make_batch(600)
-    for groups, same in (("event", True), ("visible", False)):
-        m = model(groups)
-        full = group_ids(m, B, torch.arange(B["n_cells"]))
-        a, b = (~random_mask(600, 0.75, 11)), (~random_mask(600, 0.5, 12))
-        both = (a & b).nonzero().squeeze(1)
-        ok = True
-        for vis in (a.nonzero().squeeze(1), b.nonzero().squeeze(1)):
-            ids = group_ids(m, B, vis)
-            pos = torch.full((600,), -1, dtype=torch.long); pos[vis] = torch.arange(vis.numel())
-            for gl, gf in zip(ids, full):
-                g_m, g_f = gl[pos[both]], gf[both]
-                ok &= bool(torch.equal(g_m[:, None] == g_m[None], g_f[:, None] == g_f[None]))
-        assert ok is same, groups
+    layout is the one every token visible gives."""
+    m, B = model(), make_batch(600)
+    full = group_ids(m, B, torch.arange(B["n_cells"]))
+    a, b = (~random_mask(600, 0.75, 11)), (~random_mask(600, 0.5, 12))
+    both = (a & b).nonzero().squeeze(1)
+    for vis in (a.nonzero().squeeze(1), b.nonzero().squeeze(1)):
+        ids = group_ids(m, B, vis)
+        pos = torch.full((600,), -1, dtype=torch.long); pos[vis] = torch.arange(vis.numel())
+        for gl, gf in zip(ids, full):
+            g_m, g_f = gl[pos[both]], gf[both]
+            assert torch.equal(g_m[:, None] == g_m[None], g_f[:, None] == g_f[None])
 
 
 def test_no_group_holds_more_than_its_size_and_the_bound_covers_it():
@@ -210,10 +204,11 @@ def test_no_group_holds_more_than_its_size_and_the_bound_covers_it():
 
 # ---- the decoder ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("kw", CASES.values(), ids=CASES.keys())
 @pytest.mark.parametrize("which", MASKS)
-def test_masked_only_features_are_the_reference(which):
-    m, B = model(), make_batch()
-    mask = MASKS[which](B["n_cells"])
+def test_masked_only_features_are_the_reference(which, kw):
+    m, B = model(**kw), make_batch()
+    mask = MASKS[which](B)
     f, rows = m.forward_feat(B, mask, masked_only=True)
     fr, rr = forward_feat_ref(m, B, mask)
     assert torch.equal(rows, rr) and torch.equal(f, fr)
@@ -237,7 +232,7 @@ def test_a_query_sees_only_its_chunks_keys():
     at, aw = m._angles(B)
     q = torch.randn(msk.numel(), m.d); xv = torch.randn(vis.numel(), m.d)
     pos = lambda i: (B["t_phys"][i], at[i], None if aw is None else aw[i])
-    out = lambda xv: m._decode(q, xv, pos(msk), pos(vis), msk.numel(), t_all=B["t_phys"])
+    out = lambda xv: m._decode(q, xv, pos(msk), pos(vis), B["t_phys"])
     ta = torch.sort(B["t_phys"]).values
     first = B["t_phys"] < ta[m.gd]                       # the event's first drift chunk
     x2 = xv.clone(); x2[~first[vis]] += 1.0
@@ -257,20 +252,9 @@ def test_the_objective_trains_through_event_groups():
     assert all(g is not None and torch.isfinite(g).all() and float(g.abs().sum()) > 0 for g in grads)
 
 
-# ---- what a run records ----------------------------------------------------------------------
+# ---- the config ------------------------------------------------------------------------------
 
-def test_a_run_that_records_no_groups_reads_back_as_visible():
-    from helix.model.checkpoint import model_config
-    arch = model_config({"model": {"type": "Coeff-FM", **SMALL}})
-    assert "groups" not in arch and build_fm(arch).groups == "visible"
-
-
-def test_an_unknown_grouping_is_refused():
-    with pytest.raises(ValueError, match="groups"):
-        build_fm({**SMALL, "groups": "physical"})
-
-
-def test_the_pretraining_config_groups_by_event_and_queries_no_empties():
+def test_the_pretraining_config_groups_4096_and_8192_event_tokens():
     pimm = pytest.importorskip("pimm")                   # noqa: F841
     import os
     from pimm.utils.config import Config
@@ -280,9 +264,7 @@ def test_the_pretraining_config_groups_by_event_and_queries_no_empties():
         cfg = Config.fromfile(os.path.join(root, "configs", "pimm", "fm.py"))
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root this site does not configure: {exc}")
-    assert (cfg.model["groups"], cfg.model["gp"], cfg.model["gd"]) == ("event", 4096, 8192)
-    tok = [t for t in cfg.data["train"]["transform"] if t["type"] == "CoeffTokenize"]
-    assert tok and not tok[0].get("n_empty")
+    assert (cfg.model["gp"], cfg.model["gd"]) == (4096, 8192)
 
 
 # ---- the kernel ----------------------------------------------------------------------------
