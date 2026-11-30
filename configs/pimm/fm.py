@@ -83,8 +83,16 @@ model = dict(
     qk_norm=True,                       # without it the d768 stable phase went NaN
     d_base=128,
     rope_split=False,
-    gp=1024,
-    gd=2048,
+    # Attention groups are chunks of the WHOLE event (helix.model.fm.FMModel ``groups``): masking only
+    # removes tokens from them, so which tokens may attend which is the same while pretraining and
+    # downstream (every token visible). 4,096 / 8,192 event tokens hold ~1,024 / 2,048 visible ones
+    # at the 75 % mask -- the groups the visible-count runs trained with. Visible-count groups shrank
+    # ~4x in extent at full visibility; with the summed-nats objective that cost 1.9-2.8 nats per
+    # occupied slot at 5 % masking (6.03-6.98 vs 4.13-4.23), and chunks of the event removed it
+    # (docs/STATUS.md 11b).
+    groups="event",
+    gp=4096,
+    gd=8192,
     plane_frac=0.1,
     compile_blocks=True,
     fused_qk=True,
@@ -99,11 +107,13 @@ scheduler = dict(type="WSDStableLR", warmup="auto")
 
 # ---------------------------------------------------------------------------- data
 # n_empty: patches no coefficient lies in, queried beside the masked tokens (helix.model.tokenize.
-# empty_patches) so the objective is the likelihood of every hidden patch, occupied or not. Without
-# them a query says "occupied": cooled pilot encoders spent 0.64 nats per occupied slot on hidden
-# empty patches without, 0.08 with (2026-11-26, one seed per arm); 8,192 cost ~9% of a step.
+# empty_patches), which makes the objective the joint likelihood of every hidden patch, occupied
+# or not. Off: the objective is the likelihood of the hidden patches' content given where the
+# occupied ones are. Querying 8,192 calibrated existence (0.64 -> 0.08 nats per occupied slot)
+# but cost every masking mode 0.09-0.26 nats per occupied slot of content, with no fine-tune
+# change (2026-11-26/28, one seed per arm; docs/STATUS.md 11a).
 transform = [
-    dict(type="CoeffTokenize", part="coeff", cfg=dict(pw=16, pt=8), n_empty=8192),
+    dict(type="CoeffTokenize", part="coeff", cfg=dict(pw=16, pt=8)),
     dict(type="CoeffCollect", part="coeff"),
 ]
 # The split hashes each event's identity, so it does not depend on the corpus's build,

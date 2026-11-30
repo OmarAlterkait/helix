@@ -117,6 +117,17 @@ class FMModel(nn.Module):
     rotates by time only, everywhere. ``gp`` / ``gd`` are the group sizes of the
     plane-order and the drift-order layers (and the decoder).
 
+    ``groups`` says what those sizes count. ``"event"``: tokens of the WHOLE event. Each layout's
+    order is taken over every token, masked ones included, and cut into chunks of ``gp`` / ``gd``;
+    masking only removes tokens from their chunks, so the partition -- which tokens may attend
+    which -- is the same at any mask ratio and with every token visible (downstream), and a
+    group never holds more than its size. The decoder's groups are the drift order's chunks: a
+    masked token attends the visible tokens of its own chunk. ``"visible"``: chunks of the
+    VISIBLE tokens -- every run before ``groups`` existed, which records nothing and so reads
+    back as this. A visible group spans ~1 / (1 - mask ratio) times more of the event while
+    masked than at full visibility, a mismatch the summed-nats objective does not survive
+    (``docs/STATUS.md`` 11b). With every token visible the two are the same computation.
+
     ``lin_amp_scale`` S > 0 adds a linear-amplitude channel: the embedding also reads each slot's
     ``sinh(inp) / S`` (``inp`` is ``asinh(v / sigma)``, so this is the coefficient in noise units,
     uncompressed) beside ``inp`` and ``occ``. Its ``n_slot`` input columns start at zero and every
@@ -126,8 +137,11 @@ class FMModel(nn.Module):
     def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
                  heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
                  mup=False, d_base=128, wire_rope=True, qk_norm=False,
-                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0):
+                 rope_split=False, gp=1024, gd=2048, groups="visible", lin_amp_scale=0.0):
         super().__init__()
+        if groups not in ("event", "visible"):
+            raise ValueError(f"groups={groups!r}: 'event' (chunks of the whole event) or 'visible'")
+        self.groups = groups
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
         self.d, self.n_slot, self.heads, self.n_bins = d, n_slot, heads, int(n_bins)
@@ -284,6 +298,27 @@ class FMModel(nn.Module):
         cell = [(o_pt, self.gp, True), (o_t, self.gd, dw), (o_pw, self.gp, True), (o_ts, self.gd, dw)]
         return cell[:len(self.enc)]
 
+    def _groups(self, B, idx):
+        """The encoder's layouts over rows ``idx`` of B (None = all): per layout, (the rows'
+        order, varlen ``cu``, a bound on a group's length, wire RoPE on).
+
+        ``groups="event"`` takes each order over EVERY token of B and cuts it into chunks of
+        the layout's size; the rows keep their places in it, and a chunk none of them is in is a
+        zero-length group (no host sync to drop it). ``"visible"`` cuts the rows' own order."""
+        dev = B["plane_id"].device
+        if idx is None or self.groups == "visible":
+            sel = slice(None) if idx is None else idx
+            T = B["plane_id"].shape[0] if idx is None else idx.numel()
+            return [(o, _cu_chunks(T, g, dev), min(g, T), uw)
+                    for o, g, uw in self._layouts(B["plane_id"][sel], B["t_phys"][sel], B["wire_pos"][sel])]
+        N, T, out = B["plane_id"].shape[0], idx.numel(), []
+        for o, g, uw in self._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
+            r = _inverse(o)[idx]                         # each row's place in the event's order
+            cnt = torch.bincount(r // g, minlength=(N + g - 1) // g)
+            cu = torch.cat([cnt.new_zeros(1), torch.cumsum(cnt, 0)]).to(torch.int32)
+            out.append((torch.argsort(r), cu, min(g, T), uw))
+        return out
+
     def _emb(self, B, idx=None):
         """Embedded tokens (rows ``idx`` of B, None = all), FiLM-conditioned on
         (band, plane, wire) plus the additive band and plane identities."""
@@ -306,13 +341,11 @@ class FMModel(nn.Module):
         """The encoder over rows ``idx`` of B (None = all) -> (x, {layer: x}),
         both in natural order. ``at``/``aw`` are already those rows'. The residual
         stream is fp32 (the weights' dtype), whatever autocast made of the embedding."""
-        sel = slice(None) if idx is None else idx
         x = self._emb(B, idx).to(self.embed.weight.dtype)
-        T, dev = x.shape[0], x.device
         lay = []
-        for o, g, uw in self._layouts(B["plane_id"][sel], B["t_phys"][sel], B["wire_pos"][sel]):
+        for o, cu, mx, uw in self._groups(B, idx):
             cos, sin = rope_tables(at[o], aw[o] if (uw and aw is not None) else None, x.dtype)
-            lay.append((o, _inverse(o), _cu_chunks(T, g, dev), min(g, T), cos, sin))
+            lay.append((o, _inverse(o), cu, mx, cos, sin))
         if not lay:
             return x, {}
         # layout j's rows, gathered from layout j-1's stream
@@ -329,7 +362,7 @@ class FMModel(nn.Module):
                 out[i + 1] = _permute(xp, inv)
         return _permute(xp, inv), out
 
-    def _decode(self, qm, xv, qpos, kpos, n_tok):
+    def _decode(self, qm, xv, qpos, kpos, n_tok, t_all=None):
         """The grouped-cross decoder. ``qpos`` / ``kpos`` are (t_phys, ang_t, ang_w)
         of the queries / keys.
 
@@ -346,19 +379,37 @@ class FMModel(nn.Module):
         beside them (empty patches) join the groups their times fall in, so that how many there are
         changes no other query's keys.
 
+        ``groups="event"`` (``t_all``: every token's time) replaces those boundaries by the
+        event's: the drift order of ALL tokens cut into chunks of ``gd``, i.e. the times at
+        which chunk 1, 2, ... start. Keys and queries join the chunk their time falls in; a
+        chunk with queries and no keys (only at extreme masking) is merged into the nearest
+        earlier chunk that has keys (the first one, if none is earlier).
+
         ``rope_split`` does not reach the decoder: it keeps the wire rotation,
         since it needs the wire address to know which wire it reconstructs
         (dropping it froze reconstruction, var_expl ~2%)."""
         (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
         Tq, Tk, dev = qm.shape[0], xv.shape[0], xv.device
         qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
-        nb = max(1, min((max(n_tok, Tk) + self.gd - 1) // self.gd, Tk))
-        cuk = _cu_even(Tk, nb, dev)
-        # cuq[j] = the queries earlier than key group j's first key
-        cuq = torch.cat([cuk.new_zeros(1),
-                         torch.searchsorted(qts, kts[cuk[1:-1].long()]).to(torch.int32),
-                         cuk.new_full((1,), Tq)])
-        mq, mk = int((cuq[1:] - cuq[:-1]).max()), (Tk + nb - 1) // nb
+        if self.groups == "event":
+            ta = torch.sort(t_all.double()).values
+            nb = (ta.numel() + self.gd - 1) // self.gd
+            start = ta[self.gd::self.gd].contiguous()    # chunk j >= 1 starts at its first token's time
+            gk = torch.searchsorted(start, kts, right=True)
+            gq = torch.searchsorted(start, qts, right=True)
+            keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
+            ck, cq = torch.bincount(keyed[gk], minlength=nb), torch.bincount(keyed[gq], minlength=nb)
+            cuk = torch.cat([ck.new_zeros(1), torch.cumsum(ck, 0)]).to(torch.int32)
+            cuq = torch.cat([cq.new_zeros(1), torch.cumsum(cq, 0)]).to(torch.int32)
+            mq, mk = torch.stack([cq.max(), ck.max()]).tolist()
+        else:
+            nb = max(1, min((max(n_tok, Tk) + self.gd - 1) // self.gd, Tk))
+            cuk = _cu_even(Tk, nb, dev)
+            # cuq[j] = the queries earlier than key group j's first key
+            cuq = torch.cat([cuk.new_zeros(1),
+                             torch.searchsorted(qts, kts[cuk[1:-1].long()]).to(torch.int32),
+                             cuk.new_full((1,), Tq)])
+            mq, mk = int((cuq[1:] - cuq[:-1]).max()), (Tk + nb - 1) // nb
         qcos, qsin = rope_tables(qat[oq], None if qaw is None else qaw[oq], qm.dtype)
         kcos, ksin = rope_tables(kat[okv], None if kaw is None else kaw[okv], xv.dtype)
         cross_blk, fused = _ckpt(_blocks(self)[1], self), self._fused()
@@ -410,7 +461,7 @@ class FMModel(nn.Module):
         qm = g * self.mask_tok.expand(band.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
         qm = self._decode(qm, xv, (Q["t_phys"], qat, qaw), (B["t_phys"][vis_idx], atv, awv),
-                          mask_idx.numel())
+                          mask_idx.numel(), t_all=B["t_phys"])
         if empty is not None:
             f, n_m = self.dec_norm(qm), mask_idx.numel()
             return f[:n_m], mask_idx, f[n_m:]
