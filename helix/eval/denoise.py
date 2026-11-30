@@ -203,16 +203,17 @@ def covered_cells(ev, cfg):
     return namespace(ck).numpy(footprint_cells(ck, ev.band_lengths, cfg, ev.grid))
 
 
-def footprint_cells(cell_key, band_lengths, cfg, grid):
+def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
     """Every fine cell (on ``grid``) of a token's footprint in its band -- the token's wires, and
     the ticks its taus round from, within one cell -- for which
     :func:`helix.model.cells_join.covering_tokens` (``cell_inputs``' own lookup) finds a token;
     sorted, unique. ``cell_key``: the tokens' keys, numpy or a tensor (answered in kind,
     :mod:`helix.core.xp`). A cell beyond every footprint (before or past the readout, which
-    ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell."""
+    ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell. ``tokens``: the
+    footprints of these tokens (keys) only; a cell is still covered by any token of ``cell_key``."""
     from helix.model.tokenize import tick_of_tau, unpack_cell_key
     xp = namespace(cell_key)
-    g, b, wb, tb = unpack_cell_key(cell_key)
+    g, b, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
     if not xp.size(g):
         return xp.full(0, 0, xp.int64)
     grid = Grid(*grid)

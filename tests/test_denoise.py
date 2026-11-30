@@ -23,7 +23,7 @@ torch = pytest.importorskip("torch")
 
 from helix.data import cells as C                                   # noqa: E402
 from helix.model import cells_join as J                             # noqa: E402
-from helix.data.denoise import KEYS, DenoiseRows, kept_coefficients  # noqa: E402
+from helix.data.denoise import KEYS, DenoiseBlocks, DenoiseRows, kept_coefficients  # noqa: E402
 from helix.model.denoise import (ENCODER_PREFIXES, CellDecoder, build_denoise, calibration_stats,  # noqa: E402
                                  cat_cdf, cat_edges, cat_loss, cat_mean, cat_median, cat_presence_logit,
                                  cat_targets, gauss_nll_loss)
@@ -202,6 +202,95 @@ def test_forward_backward_trains_what_it_should(fm_run, sample, freeze):
     g = m.fm.enc[0].qkv.weight.grad
     assert (g is None) if freeze else (g.abs().sum() > 0)
     assert all(p.grad is None for n, p in m.fm.named_parameters() if n.startswith(("dec", "occ_head", "val_head")))
+
+
+# ------------------------------------------------------------------------------------ input-only cells
+def _blocks(s, **kw):
+    s = CoeffTokenize(part="coeff", cfg=CFG)(dict(s))
+    return DenoiseBlocks(part="coeff", **kw)(s)
+
+
+@pytest.mark.parametrize("which", ["sample", "sample_1x4"])
+def test_blocks_are_the_natural_covered_cells(request, which):
+    """Every block drawn: exactly the event's covered cells, with their truth. Some drawn: a subset,
+    whole blocks of it, fixed by the seed."""
+    from helix.eval.denoise import footprint_cells
+    s = request.getfixturevalue(which)
+    grid = s["cells"]["grid"]
+    t = _blocks(s, seed=0, n_blocks=10**9)["coeff"]
+    bl = np.asarray(s["coeff"]["_meta"]["band_lengths"])
+    full = footprint_cells(np.asarray(t["cell_key"]), bl, CFG, grid)
+    np.testing.assert_array_equal(t["q_key"], full)
+    truth = dict(zip(s["cells"]["key"].tolist(), s["cells"]["q"].tolist()))
+    q = np.array([truth.get(k, 0.0) for k in full.tolist()])
+    np.testing.assert_allclose(t["q_y"], np.log1p(q / C.Q0).astype(np.float32))
+    np.testing.assert_array_equal(t["q_present"], (t["q_y"] > np.log1p(25.0 / C.Q0)).astype(np.float32))
+    a, b = (_blocks(s, seed=0, n_blocks=5)["coeff"]["q_key"] for _ in range(2))
+    np.testing.assert_array_equal(a, b)
+    assert 0 < len(a) < len(full) and np.isin(a, full).all()
+    nw, nt = grid.cells(16, 128)
+    bid = lambda k: np.stack([x // n for x, n in zip(C.unkey(k), (1, nw, nt))], 1)      # noqa: E731
+    in_drawn = (bid(full)[:, None] == np.unique(bid(a), axis=0)[None]).all(2).any(1)
+    np.testing.assert_array_equal(full[in_drawn], a)                            # whole blocks
+
+
+def test_blocks_do_not_see_the_truth(sample):
+    """The same cells are asked whatever the truth is: the label never decides."""
+    k = _blocks(sample, seed=0, n_blocks=5)["coeff"]["q_key"]
+    empty = {**sample, "cells": {**sample["cells"], "key": sample["cells"]["key"][:0], "q": sample["cells"]["q"][:0]}}
+    t = _blocks(empty, seed=0, n_blocks=5)["coeff"]
+    np.testing.assert_array_equal(t["q_key"], k)
+    assert not t["q_present"].any()
+
+
+def test_extra_charged_cells_are_for_the_charge_term_alone(sample):
+    """They are charged cells outside the blocks, drawn whatever their charge; the presence rows are
+    the same blocks; and they do not move the presence term."""
+    from helix.model.denoise import cat_nll_per_charged
+    a = _blocks(sample, seed=0, n_blocks=5)["coeff"]
+    b = _blocks(sample, seed=0, n_blocks=5, n_charged=200)["coeff"]
+    np.testing.assert_array_equal(b["q_key"][b["q_block"]], a["q_key"])
+    assert (~b["q_block"]).sum() > 0 and b["q_present"][~b["q_block"]].all() and (np.diff(b["q_key"]) > 0).all()
+    edges = cat_edges(25.0, 7.5, 16)
+    y, pres, blk = (torch.from_numpy(b[k]).float() for k in ("q_y", "q_present", "q_block"))
+    lg = torch.randn(len(y), 17, generator=torch.Generator().manual_seed(0))
+    occ, _ = cat_nll_per_charged(lg, y, pres, blk, edges, 0.3)
+    lg2 = torch.where(blk.bool()[:, None], lg, lg + 3 * torch.randn_like(lg))
+    occ2, _ = cat_nll_per_charged(lg2, y, pres, blk, edges, 0.3)
+    torch.testing.assert_close(occ, occ2)
+
+
+def test_per_charged_on_blocks_alone_is_the_joint_cross_entropy():
+    """The chain rule: with every row a block row, the two terms sum to cat_loss over every row,
+    counted per charged row instead of per row."""
+    from helix.model.denoise import cat_nll_per_charged
+    g = torch.Generator().manual_seed(0)
+    edges = cat_edges(25.0, 7.5, 16)
+    present = (torch.rand(400, generator=g) < 0.1).float()
+    y = present * (0.5 + 6 * torch.rand(400, generator=g))
+    lg = torch.randn(400, 17, generator=g)
+    occ, val = cat_nll_per_charged(lg, y, present, torch.ones(400), edges, 0.3)
+    torch.testing.assert_close(occ + val, cat_loss(lg, y, present, edges, 0.3) * 400 / present.sum())
+
+
+def test_blocks_train_through_the_grouped_head(fm_run, sample_1x4):
+    """The join on the model's device gives per-cell inputs' own outputs; gradients reach encoder and head."""
+    d, _ = fm_run
+    B = _batch(_blocks(sample_1x4, seed=0, n_blocks=6))
+    torch.manual_seed(0)
+    m = build_denoise(str(d), cond_charge=True, dist="cat", compile_blocks=False).train()
+    out = m(B)
+    out["loss"].backward()
+    assert torch.isfinite(out["loss"]) and m.fm.enc[0].qkv.weight.grad.abs().sum() > 0
+    bl, grid, keys = B["q_bl"].numpy(), C.Grid(*B["q_grid"].tolist()), B["q_key"].numpy()
+    ck = B["cell_key"].numpy()
+    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid)
+    nbr = J.cell_neighbors(keys, ck, bl, CFG, grid)
+    with torch.no_grad():
+        y, lg = m.predict(B, *(torch.from_numpy(a) for a in (idx, aux, nbr)))
+        yg, lgg = m.outputs(B, *m.join(B))[:2]
+    torch.testing.assert_close(y, yg, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(lg, lgg, atol=1e-4, rtol=1e-4)
 
 
 def test_cond_charge_regresses_charged_cells_only(fm_run, sample):
@@ -613,11 +702,12 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     assert cfg.train["type"] == "FMTrainer" and not cfg.evaluate and set(cfg.data) == {"train"}
     dd = cfg.data["train"]
     assert tuple(dd["modalities"]) == ("coeff", "cells") and dd["holdout"] == cfg.HOLDOUT
-    assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseRows", "CoeffCollect"]
+    assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect"]
+    assert (dd["transform"][1]["n_blocks"], dd["transform"][1]["n_charged"], m["charge_weight"]) == (2000, 20000, 2.0)
     # presence = q > 25 e-, the cells-3 truth's cut: the labels, the model (cat's bin 0), the
     # transform's own default and the evaluation agree
     from helix.eval.denoise import PRESENCE_Q
-    assert dd["transform"][1]["support_min_q"] == m["support_min_q"] == DenoiseRows().support_min_q == PRESENCE_Q
+    assert dd["transform"][1]["support_min_q"] == m["support_min_q"] == DenoiseBlocks().support_min_q == PRESENCE_Q
     assert "seed" not in dd["transform"][1]
     hooks = [h["type"] for h in cfg.hooks]
     assert [h for h in hooks if "Saver" in h] == ["CheckpointSaverIteration"] and "FiniteGuard" in hooks
