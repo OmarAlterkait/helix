@@ -702,11 +702,12 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     assert cfg.train["type"] == "FMTrainer" and not cfg.evaluate and set(cfg.data) == {"train"}
     dd = cfg.data["train"]
     assert tuple(dd["modalities"]) == ("coeff", "cells") and dd["holdout"] == cfg.HOLDOUT
-    assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseRows", "CoeffCollect"]
+    assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect"]
+    assert (dd["transform"][1]["n_blocks"], dd["transform"][1]["n_charged"], m["charge_weight"]) == (2000, 20000, 2.0)
     # presence = q > 25 e-, the cells-3 truth's cut: the labels, the model (cat's bin 0), the
     # transform's own default and the evaluation agree
     from helix.eval.denoise import PRESENCE_Q
-    assert dd["transform"][1]["support_min_q"] == m["support_min_q"] == DenoiseRows().support_min_q == PRESENCE_Q
+    assert dd["transform"][1]["support_min_q"] == m["support_min_q"] == DenoiseBlocks().support_min_q == PRESENCE_Q
     assert "seed" not in dd["transform"][1]
     hooks = [h["type"] for h in cfg.hooks]
     assert [h for h in hooks if "Saver" in h] == ["CheckpointSaverIteration"] and "FiniteGuard" in hooks

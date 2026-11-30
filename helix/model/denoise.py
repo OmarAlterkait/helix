@@ -219,19 +219,21 @@ def group_tiles(group, n_groups, tile):
 
 class DenoiseModel(nn.Module):
     """The FM encoder + :class:`CellDecoder`; ``forward(batch) -> {loss, mse, bce, ...}`` (pimm's
-    Trainer contract) on the query cells :class:`helix.data.denoise.DenoiseRows` put in the
-    batch (``q_idx``, ``q_aux``, ``q_nbr``, ``q_y``, ``q_present``).
+    Trainer contract) on the query cells the labels put in the batch: :class:`helix.data.denoise.
+    DenoiseBlocks`' cells drawn from the input alone (``q_key``, ``q_block``, ...; the default), or
+    :class:`helix.data.denoise.DenoiseRows`' (``q_idx``, ``q_aux``, ``q_nbr``).
 
     Every head reports ``mse`` (its point estimate's squared error, on the rows ``cond_charge``
     regresses) and ``bce`` (its presence probability's), which pimm's InformationWriter logs;
     ``loss`` is what trains: ``mse + bce`` (point), ``nll + bce`` (gauss), ``ce`` (cat) -- so the
-    loss compares checkpoints of one head, not heads."""
+    loss compares checkpoints of one head, not heads. On input-only cells cat's loss is the same
+    likelihood factored by the chain rule (:func:`cat_nll_per_charged`): presence on the cells drawn
+    from the input, charge on every charged cell, the charge term weighted ``charge_weight``."""
 
     def __init__(self, fm, head, *, tokenizer=None, freeze_encoder=False, cond_charge=False, lr_head=1e-2,
-                 per_charged=False, charge_weight=1.0):
+                 charge_weight=1.0):
         super().__init__()
-        self.per_charged = bool(per_charged)
-        self.charge_weight = float(charge_weight)  # per_charged only: the charge term's weight (a pilot knob)       # the cat loss in nats per charged cell (cat_nll_per_charged)
+        self.charge_weight = float(charge_weight)  # input-only cells (q_block): the charge term's weight
         self.fm, self.head = fm, head
         self.tokenizer = tokenizer                 # the FM run's PatchConfig (FMTrainer gives it to the data)
         self.freeze_encoder, self.cond_charge, self.lr_head = bool(freeze_encoder), bool(cond_charge), float(lr_head)
@@ -308,7 +310,8 @@ class DenoiseModel(nn.Module):
         if self.head.dist == "gauss":
             nll = gauss_nll_loss(y_hat, out[2], y, present if self.cond_charge else torch.ones_like(present))
             return {"loss": nll + bce, "mse": mse.detach(), "bce": bce.detach(), "nll": nll.detach()}
-        if self.head.dist == "cat" and self.per_charged:
+        if self.head.dist == "cat" and "q_block" in B:
+            # input-only cells (DenoiseBlocks): the chain rule's two factors, each on its own rows
             occ, val = cat_nll_per_charged(out[2], y, present, B["q_block"].float(), self.head.edges, self.head.hl_sigma)
             return {"loss": occ + self.charge_weight * val, "mse": mse.detach(), "bce": occ.detach(), "ce": val.detach()}
         if self.head.dist == "cat":
@@ -459,7 +462,7 @@ def pad_input_columns(module, state_dict):
 
 def build_denoise(fm, *, pretrained=True, freeze_encoder=False, cond_charge=False, lr_head=1e-2,
                   compile_blocks=True, lin_amp_scale=0.0, dist="point", support_min_q=25.0,
-                  checkpoint_decoder=False, per_charged=False, charge_weight=1.0):
+                  checkpoint_decoder=False, charge_weight=1.0):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).
 
     The encoder takes the run's architecture and tokenizer and, with ``pretrained``, its weights
@@ -496,5 +499,4 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, cond_charge=Fals
     head = CellDecoder(enc.d, n_bands=enc.band_emb.weight.shape[0], n_slot=enc.n_slot, dist=dist,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
     return DenoiseModel(enc, head, tokenizer=tokenizer_config(config), freeze_encoder=freeze_encoder,
-                        cond_charge=cond_charge, lr_head=lr_head, per_charged=per_charged,
-                         charge_weight=charge_weight)
+                        cond_charge=cond_charge, lr_head=lr_head, charge_weight=charge_weight)
