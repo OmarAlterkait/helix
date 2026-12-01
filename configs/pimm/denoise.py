@@ -79,6 +79,7 @@ hooks = [                                   # the order is fm.py's, and why
     dict(type="ModelHook"),
     dict(type="IterationTimer", warmup_iter=1),
     dict(type="InformationWriter", log_frequency=50),
+    dict(type="GradientNormLogger", log_frequency=50),   # pre-clip norm: is clip_grad (fm.py's 1.0) binding?
     dict(type="FiniteGuard", check_every=100, max_skips=20),
     dict(type="CheckpointSaverIteration", save_freq="auto"),
     dict(type="StepWatchdog", timeout=300),     # a stuck rank dumps its stacks before NCCL's 600 s
