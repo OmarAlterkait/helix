@@ -72,7 +72,7 @@ uprobe (frozen, along-wire R^2): `fm_cooldown` 0.534; NERSC arms 0.445 (2.2e-3) 
 | 22 | Comparisons are paired (`compare`), seed-averaged, read per view | a pooled gain carried by one view is not a win | none |
 | 23 | Presence is q > 25 e- everywhere | it is the truth's own cut | a truth with a lower cut |
 | 24 | Train and score on cells-3 `q` as built, recording `q_cut` (user decision) | re-simulating is expensive | r1: complete truth gave +0.035-0.05 detection; re-simulate if that matters |
-| 25 | Denoiser defaults: `dist` cat, `lin_amp_scale` 30, `cond_charge`, encoder `fm_cooldown` | full-length d1m: 2-3x tighter bright charge for -0.013 LAUC (the loss is on V) | a presence head beside cat recovering V |
+| 25 | Denoiser: one categorical head (bin 0 = no charge), `lin_amp_scale` 30, encoder `fm_cooldown`; cells drawn from the input alone (`DenoiseBlocks`), the loss their plain cross-entropy (no extra charged cells, no charge weight) | cat over point/gauss, full-length d1m: 2-3x tighter bright charge for -0.013 LAUC (the loss is on V); input-only cells: calibrated with no offset (the truth-drawn rows were ~2.1 log-odds off at 1 x 4) | the plain loss's charge resolution against dn1x4_blocks_c3_full / dn1x4_cat |
 | 26 | Training launches through `pimm submit` (`scripts/submit.sh`) at NERSC, pimm pinned (`helix-min`, pimm-pin2; the image by digest); no training at S3DF for now | multi-node shifter with `nccl-plugin`: 4.9 GiB/s vs podman-hpc 1.23 | none |
 | 27 | Reading a run has one owner, `load_run`, from pimm's run directory | an export layer duplicated what the run records | none |
 

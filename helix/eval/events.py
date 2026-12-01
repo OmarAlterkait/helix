@@ -30,9 +30,9 @@ Windows, per event, from the cells record (no tokenizer, no checkpoint): 32 wire
         :data:`N_BG_PLANE` per plane, so every view has its own background
   near  the NEAR background: no truth charge in the window or within :data:`MARGIN` of it, but some
         within +-16 w / +-128 t -- exactly the surroundings ``bg`` must keep empty
-        (:func:`helix.data.denoise.near_windows`, the denoiser's own training windows) -- and at
-        least one kept coefficient inside, as every ``bg`` window has (both uniform in area: they
-        differ in distance to charge alone); up to :data:`N_BG_PLANE` per plane
+        (:func:`helix.data.denoise.near_windows`) -- and at least one kept coefficient inside, as
+        every ``bg`` window has (both uniform in area: they differ in distance to charge alone);
+        up to :data:`N_BG_PLANE` per plane
   isox  extra CLEAR iso windows (clear windows are ~6% of iso ones, too few below 0.1 MeV): they
         count in the clear efficiency and nowhere else
 

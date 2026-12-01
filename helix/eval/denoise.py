@@ -60,18 +60,15 @@ Charge (``cells.charge``, pooled over views and per view)
               ``charge_frac_no_kept``: the share of the bin's charge in cells holding no kept
               coefficient
   closure     sum of the expected charge over ALL cells / the events' whole truth charge (every
-              truth cell, charged or not): ``pooled`` (sums over events, with its interval),
-              split into ``on_charged`` and ``on_empty`` (the haze), ``median`` over events, and
-              ``point_pooled``, the same with ``q_mean`` replaced by ``Q0 expm1(y)``
+              truth cell, charged or not), summed over events, with its interval: ``pooled``, and
+              ``on_empty`` its part on cells without charge (the haze)
 
 Calibration (``cells.calibration``) of ``p`` against "charged" on the natural covered cells,
 importance-weighted: ``raw`` (:func:`binary_calibration`: ECE over 15 equal-width bins, Brier,
-log-loss), and one global log-odds ``offset`` fitted by weighted log-loss on the events at even
-positions, stored, with ``eval_half`` the events at odd positions scored raw and corrected. A
-denoiser trains on rows ~35% charged against 6.5% here, so its raw probabilities are
-prior-shifted by construction; the offset says how much of the miscalibration that shift is.
-The per-cell detection and calibration read the log-odds quantised to :data:`LOGIT_STEP` (per-event
-histograms, so a bootstrap resample is a weighted sum).
+log-loss) and ``ece`` with its interval. The denoiser trains on cells drawn from the input alone
+(:class:`helix.data.denoise.DenoiseBlocks`), so ``p`` is calibrated on these cells by construction;
+this checks it. The per-cell detection and calibration read the log-odds quantised to
+:data:`LOGIT_STEP` (per-event histograms, so a bootstrap resample is a weighted sum).
 
 Intervals: central ``level`` (95%) over an event bootstrap that resamples the same events for the
 windows, the per-cell detection and the closure; the charge tables are point values.
@@ -154,29 +151,12 @@ def binary_calibration(p, y, w=None, n_bins=ECE_BINS, eps=1e-7):
                 log_loss=r(-(w * (y * np.log(pc) + (1 - y) * np.log(1 - pc))).sum() / W))
 
 
-def hist_calibration(hpos, hneg, offset=0.0):
+def hist_calibration(hpos, hneg):
     """:func:`binary_calibration` of log-odds histograms (weight per :data:`LOGIT_CENTERS` bin of
-    the charged and of the uncharged cells), each bin at its centre plus ``offset``."""
-    p = sigmoid(LOGIT_CENTERS + offset)
+    the charged and of the uncharged cells), each bin at its centre."""
+    p = sigmoid(LOGIT_CENTERS)
     return binary_calibration(np.concatenate([p, p]), np.r_[np.ones(len(p)), np.zeros(len(p))],
                               np.concatenate([hpos, hneg]))
-
-
-def fit_logit_offset(hpos, hneg, iters=100):
-    """The single log-odds offset ``b`` minimising the weighted log-loss of ``sigmoid(logit +
-    b)`` on log-odds histograms (Newton on the intercept, steps capped at 5: the loss is convex
-    in ``b``)."""
-    b, W = 0.0, hpos + hneg
-    for _ in range(iters):
-        p = sigmoid(LOGIT_CENTERS + b)
-        g, h = (W * p - hpos).sum(), (W * p * (1 - p)).sum()
-        if not h > 0:
-            break
-        step = float(np.clip(g / h, -5, 5))
-        b -= step
-        if abs(step) < 1e-10:
-            break
-    return b
 
 
 def average_precision(hpos, hneg):
@@ -491,7 +471,7 @@ class Denoise:
         if self.dump_dir:
             os.makedirs(self.dump_dir, exist_ok=True)
         self.hist = []         # per event: (3 views, 1 + len(STRATA), bins) weight per log-odds bin
-        self.sums = []         # per event: (3 views, 5) truth; q_exp on charged, on the rest; point same
+        self.sums = []         # per event: (3 views, 3) truth; q_exp on charged, on the rest
         self.chg = dict(q=[], qp=[], qm=[], flags=[], view=[])
         self.emp = dict(q=[], qp=[], qm=[], view=[])
 
@@ -545,11 +525,8 @@ class Denoise:
                          minlength=3 * ns * nb) / f
         self.hist.append(H.reshape(3, ns, nb).astype(np.float32))
 
-        ex_c, ex_s = p * qm, sp * sqm
-        pt_c, pt_s = p * qp, sp * sqp
         bc = lambda v, x: np.bincount(v, x, 3)                                    # noqa: E731
-        self.sums.append(np.stack([bc(unkey(keys)[0] % 3, q), bc(cview, ex_c), bc(sview, ex_s) / f,
-                                   bc(cview, pt_c), bc(sview, pt_s) / f], 1))
+        self.sums.append(np.stack([bc(unkey(keys)[0] % 3, q), bc(cview, p * qm), bc(sview, sp * sqm) / f], 1))
 
         flags = (cov * F_COVERED | kept * F_KEPT | called * _F_CALLED).astype(np.uint8)
         for k, x in (("q", cq), ("qp", qp), ("qm", qm)):
@@ -607,7 +584,7 @@ class Denoise:
         out["headline"] = {k: {h: out[k][h] for h in HEADLINE + SECONDARY} for k in ("presence", "amplitude")}
         out["_windows"] = self.scored.windows()          # popped by the CLI into <out>.windows.npz
         H = np.stack(self.hist).astype(np.float64)       # (events, 3, 1 + strata, bins)
-        S = np.stack(self.sums)                          # (events, 3, 5)
+        S = np.stack(self.sums)                          # (events, 3, 3)
         groups = [("all", None)] + [(VIEWS[v], v) for v in range(3)]
         sfx = lambda name: "" if name == "all" else f"_{name}"                   # noqa: E731
         pick = lambda a, v: a.sum(0) if v is None else a[v]                       # noqa: E731
@@ -623,9 +600,7 @@ class Denoise:
                     r[f"ap_{st}{t}"] = average_precision(hv[0], hv[1 + j])
                 r[f"ece{t}"] = hist_calibration(hv[0], hv[1:].sum(0))["ece"]
                 r[f"closure{t}"] = _ratio(sv[1] + sv[2], sv[0])
-                r[f"closure_on_charged{t}"] = _ratio(sv[1], sv[0])
                 r[f"closure_on_empty{t}"] = _ratio(sv[2], sv[0])
-                r[f"closure_point{t}"] = _ratio(sv[3] + sv[4], sv[0])
             return r
 
         b = bootstrap(stat, len(H), c.n_boot, c.seed, level=level)
@@ -638,26 +613,16 @@ class Denoise:
             for j, st in enumerate(STRATA):
                 det[f"prevalence_{st}{t}"] = _ratio(P, P + hv[1 + j].sum())
 
-        def cal(hh, off=0.0):
-            return {name: hist_calibration(pick(hh, v)[0], pick(hh, v)[1:].sum(0), off) for name, v in groups}
-        even, odd = H[0::2].sum(0), H[1::2].sum(0)
-        off = fit_logit_offset(even.sum(0)[0], even.sum(0)[1:].sum(0))
-        calib = dict(population="natural covered cells, importance-weighted", raw=cal(tot),
-                     ece={name: b[f"ece{sfx(name)}"] for name, _ in groups},
-                     offset=round(off, 6), offset_fit="events at even positions",
-                     eval_half=dict(events="odd positions", raw=cal(odd), corrected=cal(odd, off)))
+        calib = dict(population="natural covered cells, importance-weighted",
+                     raw={name: hist_calibration(pick(tot, v)[0], pick(tot, v)[1:].sum(0)) for name, v in groups},
+                     ece={name: b[f"ece{sfx(name)}"] for name, _ in groups})
 
         chg = {k: np.concatenate(v) for k, v in self.chg.items()}
         emp = {k: np.concatenate(v) for k, v in self.emp.items()}
         charge = charge_tables(chg, emp, 1.0 / self.empty_frac, self.presence_q)
-        for name, v in groups:
-            e, t = (S.sum(1) if v is None else S[:, v]), sfx(name)
-            ok = e[:, 0] > 0
-            ratio = (e[ok, 1] + e[ok, 2]) / e[ok, 0]
-            charge[name]["closure"] = dict(pooled=b[f"closure{t}"], on_charged=b[f"closure_on_charged{t}"],
-                                           on_empty=b[f"closure_on_empty{t}"], point_pooled=b[f"closure_point{t}"],
-                                           median=round(float(np.median(ratio)), 6) if ok.any() else float("nan"),
-                                           n_events=int(ok.sum()))
+        for name, _ in groups:
+            t = sfx(name)
+            charge[name]["closure"] = dict(pooled=b[f"closure{t}"], on_empty=b[f"closure_on_empty{t}"])
         out["cells"] = dict(n_events=len(H), n_charged=int(len(chg["q"])), presence_q=self.presence_q,
                             q_floor=self.presence_q, call_p=CALL_P, empty_frac=self.empty_frac,
                             level=level,

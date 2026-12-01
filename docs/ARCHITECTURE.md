@@ -204,9 +204,9 @@ baseline). A pretrained FM loads into a `lin_amp_scale` encoder with the new col
   construction), the charge the mean given charge; it returns `(charge, presence_logit, logits)`.
 - **Labels** (`DenoiseBlocks`, a transform after `CoeffTokenize` on a `("coeff", "cells")`
   sample): cells drawn from the INPUT alone -- every covered cell of random 16-wire x 128-tick
-  blocks -- so presence is calibrated on natural cells, plus charged cells of the whole event for
-  the charge term. The loss is the categorical likelihood factored by the chain rule, presence on
-  the block cells and charge given presence on every charged cell (weighted `charge_weight`).
+  blocks -- so presence is calibrated on natural cells. The loss is the categorical's
+  cross-entropy averaged over those cells, the plain likelihood (logged as its chain-rule factors,
+  presence `bce` and charge given presence `ce`).
 
 ## 9. Training through pimm (`helix/integrations/pimm`)
 

@@ -8,8 +8,9 @@ events for every encoder) for 16 epochs, then scored on the probe split by
 
 Held fixed so that the encoder is what varies: ``denoise.py``'s head and labels, with no
 linear-amplitude input. (Until 2026-11-30 the protocol trained a point charge head on
-truth-dependent label cells; those were removed, so fine-tune numbers from before then are on
-that protocol and do not compare with later ones.) Vary ``model.fm`` (the encoder),
+truth-dependent label cells, and until 2026-12-01 its loss added 20,000 charged cells with the
+charge term weighted 2x; both were removed, so fine-tune numbers from before then are on those
+protocols and do not compare with later ones.) Vary ``model.fm`` (the encoder),
 ``seed`` (the fine-tune's own spread) and ``model.pretrained=False`` (the from-scratch floor);
 ``model.freeze_encoder=True`` is the frozen diagnostic, scored the same way.
 

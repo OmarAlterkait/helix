@@ -4,11 +4,12 @@ reading its run back (helix.model.checkpoint.load_run, helix.eval.denoise.load_d
 Synthetic events (tests/test_eval.py's: cells truth + coefficients under it) and an FM run laid
 out as pimm writes one. Pinned: the transform's cells are the natural covered cells of whole
 blocks, carry their full truth charge and a presence label at the support threshold, never depend
-on the truth, and are fixed by a seed; the extra charged cells reach the charge term alone; the
+on the truth, and are fixed by a seed; the
 model builds from an FM run with its architecture, tokenizer and (when pretrained) weights;
 ``freeze_encoder`` leaves only the head trainable; the param groups cover exactly the trainable
 parameters with the head at its own LR; the categorical head's targets, presence, point
-estimates and loss (the chain rule's two factors) are what their docstrings say; a denoiser run
+estimate and loss (the joint cross-entropy, reported as the chain rule's two factors) are what
+their docstrings say; a denoiser run
 reads back with its FM run's tokenizer (``model/last`` by default, presence as log-odds), and a
 run of a removed head is refused; a pretrained FM loads into an encoder with the
 linear-amplitude channel.
@@ -24,9 +25,8 @@ torch = pytest.importorskip("torch")
 from helix.data import cells as C                                   # noqa: E402
 from helix.model import cells_join as J                             # noqa: E402
 from helix.data.denoise import DenoiseBlocks                        # noqa: E402
-from helix.model.denoise import (ENCODER_PREFIXES, CellDecoder, build_denoise, calibration_stats,  # noqa: E402
-                                 cat_cdf, cat_edges, cat_mean, cat_median, cat_nll_per_charged,
-                                 cat_presence_logit, cat_targets)
+from helix.model.denoise import (ENCODER_PREFIXES, CellDecoder, build_denoise, cat_edges,  # noqa: E402
+                                 cat_mean, cat_nll, cat_presence_logit, cat_targets)
 from helix.model.tokenize import CoeffTokenize, PatchConfig, patch_config  # noqa: E402
 from test_eval import GRID, SMALL, TOK, _DS, _sample, _same, _write_run  # noqa: E402
 
@@ -77,7 +77,7 @@ def _batch(s):
 # ------------------------------------------------------------------------------------ transform
 def test_a_seed_fixes_the_draw_and_none_draws_afresh(sample):
     a, b = _blocks(sample, seed=0, n_blocks=5)["coeff"], _blocks(sample, seed=0, n_blocks=5)["coeff"]
-    for k in ("q_key", "q_y", "q_present", "q_block"):
+    for k in ("q_key", "q_y", "q_present"):
         np.testing.assert_array_equal(a[k], b[k])
     c, d = _blocks(sample, n_blocks=5)["coeff"], _blocks(sample, n_blocks=5)["coeff"]
     assert not np.array_equal(c["q_key"], d["q_key"])
@@ -144,7 +144,7 @@ def test_forward_backward_trains_what_it_should(fm_run, sample, freeze):
     d, _ = fm_run
     torch.manual_seed(0)
     m = build_denoise(str(d), freeze_encoder=freeze, compile_blocks=False).train()
-    out = m(_batch(_blocks(sample, seed=0, n_blocks=6, n_charged=50)))
+    out = m(_batch(_blocks(sample, seed=0, n_blocks=6)))
     assert set(out) == {"loss", "bce", "ce", "mse"} and torch.isfinite(out["loss"])
     out["loss"].backward()
     assert m.head.kv.weight.grad.abs().sum() > 0
@@ -187,32 +187,15 @@ def test_blocks_do_not_see_the_truth(sample):
     assert not t["q_present"].any()
 
 
-def test_extra_charged_cells_are_for_the_charge_term_alone(sample):
-    """They are charged cells outside the blocks, drawn whatever their charge; the presence rows are
-    the same blocks; and they do not move the presence term."""
-    a = _blocks(sample, seed=0, n_blocks=5)["coeff"]
-    b = _blocks(sample, seed=0, n_blocks=5, n_charged=200)["coeff"]
-    np.testing.assert_array_equal(b["q_key"][b["q_block"]], a["q_key"])
-    assert (~b["q_block"]).sum() > 0 and b["q_present"][~b["q_block"]].all() and (np.diff(b["q_key"]) > 0).all()
-    edges = cat_edges(25.0, 7.5, 16)
-    y, pres, blk = (torch.from_numpy(b[k]).float() for k in ("q_y", "q_present", "q_block"))
-    lg = torch.randn(len(y), 17, generator=torch.Generator().manual_seed(0))
-    occ, _ = cat_nll_per_charged(lg, y, pres, blk, edges, 0.3)
-    lg2 = torch.where(blk.bool()[:, None], lg, lg + 3 * torch.randn_like(lg))
-    occ2, _ = cat_nll_per_charged(lg2, y, pres, blk, edges, 0.3)
-    torch.testing.assert_close(occ, occ2)
-
-
-def test_per_charged_on_blocks_alone_is_the_joint_cross_entropy():
-    """The chain rule: with every row a block row, the two terms sum to the joint cross-entropy
-    over every row, counted per charged row instead of per row."""
+def test_the_loss_is_the_joint_cross_entropy():
+    """The chain rule: the two terms sum to the joint cross-entropy, averaged over every row."""
     g = torch.Generator().manual_seed(0)
     edges = cat_edges(25.0, 7.5, 16)
     present = (torch.rand(400, generator=g) < 0.1).float()
     y = present * (0.5 + 6 * torch.rand(400, generator=g))
     lg = torch.randn(400, 17, generator=g)
-    occ, val = cat_nll_per_charged(lg, y, present, torch.ones(400), edges, 0.3)
-    torch.testing.assert_close(occ + val, _joint_ce(lg, y, present, edges, 0.3) * 400 / present.sum())
+    occ, val = cat_nll(lg, y, present, edges, 0.3)
+    torch.testing.assert_close(occ + val, _joint_ce(lg, y, present, edges, 0.3))
 
 
 def test_blocks_train_through_the_grouped_head(fm_run, sample_1x4):
@@ -229,7 +212,7 @@ def test_blocks_train_through_the_grouped_head(fm_run, sample_1x4):
     idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid)
     nbr = J.cell_neighbors(keys, ck, bl, CFG, grid)
     with torch.no_grad():
-        y, lg = m.predict(B, *(torch.from_numpy(a) for a in (idx, aux, nbr)))
+        y, lg = m.outputs(B, *(torch.from_numpy(a) for a in (idx, aux, nbr)))[:2]
         yg, lgg = m.outputs(B, *m.join(B))[:2]
     torch.testing.assert_close(y, yg, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(lg, lgg, atol=1e-4, rtol=1e-4)
@@ -369,24 +352,23 @@ def test_cat_targets_are_bin_zero_when_empty_and_a_smoothed_unit_mass_when_charg
 
 
 def test_cat_presence_is_one_minus_p0_and_its_loss_is_the_hurdles():
-    """Presence is 1 - p0; the loss's two factors are the presence BCE on the block rows and the
-    conditional cross-entropy on the charged rows, each per charged row."""
+    """Presence is 1 - p0; the loss's two factors are the presence BCE and the conditional
+    cross-entropy on the charged rows, each averaged over every row."""
     g = torch.Generator().manual_seed(0)
     lg = torch.randn(200, 17, generator=g) * 3
     p = lg.softmax(-1)
     torch.testing.assert_close(torch.sigmoid(cat_presence_logit(lg)), 1 - p[:, 0])
     e = cat_edges(25.0, 7.5, 16)
     y, pres = torch.rand(200, generator=g) * 6, (torch.rand(200, generator=g) > 0.4).float()
-    blk = (torch.rand(200, generator=g) > 0.3).float()
     sigma = 0.75 * float(e[1] - e[0])
     bce = torch.nn.functional.binary_cross_entropy_with_logits(cat_presence_logit(lg), pres, reduction="none")
     cond = -(cat_targets(y, torch.ones(200), e, sigma)[:, 1:] * lg[:, 1:].log_softmax(-1)).sum(-1)
-    occ, val = cat_nll_per_charged(lg, y, pres, blk, e, sigma)
-    torch.testing.assert_close(occ, (bce * blk).sum() / (pres * blk).sum())
-    torch.testing.assert_close(val, (pres * cond).sum() / pres.sum())
+    occ, val = cat_nll(lg, y, pres, e, sigma)
+    torch.testing.assert_close(occ, bce.mean())
+    torch.testing.assert_close(val, (pres * cond).mean())
 
 
-def test_cat_point_estimates_are_exact_for_a_delta():
+def test_the_cat_point_estimate_is_exact_for_a_delta():
     e = cat_edges(25.0, 7.5, 16)
     c = 0.5 * (e[1:] + e[:-1])
     j = torch.tensor([0, 3, 15])
@@ -394,10 +376,6 @@ def test_cat_point_estimates_are_exact_for_a_delta():
     lg[torch.arange(3), 1 + j] = 0.0
     lg[1, 0] = 20.0                                                  # bin 0 does not move the charge given charge
     torch.testing.assert_close(cat_mean(lg, c), c[j])
-    torch.testing.assert_close(cat_median(lg, e), c[j])
-    torch.testing.assert_close(cat_cdf(lg, e, c[j]), torch.full((3,), 0.5))
-    torch.testing.assert_close(cat_cdf(lg, e, e[j]), torch.zeros(3))
-    torch.testing.assert_close(cat_cdf(lg, e, e[j + 1]), torch.ones(3))
 
 
 def test_the_cat_head_learns_a_toy_fit():
@@ -408,25 +386,10 @@ def test_the_cat_head_learns_a_toy_fit():
     opt = torch.optim.Adam(head.parameters(), lr=3e-3)
     losses = []
     for _ in range(80):
-        loss = sum(cat_nll_per_charged(head(*args)[2], y, pres, torch.ones_like(pres), head.edges, head.hl_sigma))
+        loss = sum(cat_nll(head(*args)[2], y, pres, head.edges, head.hl_sigma))
         opt.zero_grad(); loss.backward(); opt.step()
         losses.append(loss.item())
     assert losses[-1] < 0.5 * losses[0]
-
-
-def test_a_calibrated_distribution_covers_its_nominal_intervals():
-    """Draw y_true from each cell's own predicted distribution: the PIT then covers 0.68 / 0.95."""
-    g = torch.Generator().manual_seed(0)
-    n = 40000
-    cat = CellDecoder(SMALL["d"], n_bins=256)
-    e = cat.edges
-    mu, sig = torch.rand(n, generator=g) * 3 + 1.5, torch.full((n,), 0.3)
-    cdf = 0.5 * (1 + torch.erf((e[None, :] - mu[:, None]) / (sig[:, None] * 2 ** 0.5)))
-    lg = torch.cat([torch.full((n, 1), -30.0), (cdf[:, 1:] - cdf[:, :-1]).clamp(min=1e-30).log()], 1)
-    pit, std = calibration_stats(cat, (None, None, lg), mu + sig * torch.randn(n, generator=g))
-    assert ((pit > 0.16) & (pit < 0.84)).float().mean().item() == pytest.approx(0.68, abs=0.015)
-    assert ((pit > 0.025) & (pit < 0.975)).float().mean().item() == pytest.approx(0.95, abs=0.01)
-    assert std.median().item() == pytest.approx(0.3, rel=0.02)
 
 
 def _coeff_denoise(fm, **kw):
@@ -442,16 +405,16 @@ def _coeff_denoise(fm, **kw):
 def test_the_registered_model_trains(fm_run, sample):
     d, _ = fm_run
     torch.manual_seed(0)
-    m = _coeff_denoise(str(d), charge_weight=2.0, compile_blocks=False).train()
-    B = _batch(_blocks(sample, seed=0, n_blocks=6, n_charged=50))
+    m = _coeff_denoise(str(d), compile_blocks=False).train()
+    B = _batch(_blocks(sample, seed=0, n_blocks=6))
     out = m(B)
     assert set(out) == {"loss", "bce", "ce", "mse"} and all(torch.isfinite(v) for v in out.values())
-    torch.testing.assert_close(out["loss"], out["bce"] + 2.0 * out["ce"])
+    torch.testing.assert_close(out["loss"], out["bce"] + out["ce"])
     out["loss"].backward()
     assert m.head.kv.weight.grad.abs().sum() > 0 and m.fm.enc[0].qkv.weight.grad.abs().sum() > 0
     with torch.no_grad():
-        got = m.predict(B, *_inputs(B))
-    assert len(got) == 2 and got[0].shape == got[1].shape == B["q_y"].shape
+        got = m.outputs(B, *_inputs(B))
+    assert len(got) == 3 and got[0].shape == got[1].shape == B["q_y"].shape
 
 
 # ------------------------------------------------------------------------------- reading it back
@@ -478,7 +441,7 @@ def _model_logits(model, ev, keys, ok):
     idx, aux = J.cell_inputs(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid)
     nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid)
     with torch.no_grad():
-        return model.predict(ev.batch, *(torch.as_tensor(a) for a in (idx, aux, nbr)))[1].numpy()
+        return model.outputs(ev.batch, *(torch.as_tensor(a) for a in (idx, aux, nbr)))[1].numpy()
 
 
 def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tmp_path):
@@ -509,15 +472,16 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
         load_denoiser(os.path.join(d, "model", "iter_3.pth"), "cpu")
 
 
-def test_a_run_that_recorded_cat_cond_charge_and_per_charged_still_builds(fm_run):
-    """The adopted run (dn1x4_blocks_c3_full) records ``dist="cat"``, ``cond_charge=True`` and
-    ``per_charged=True``: the one head, a hurdle by construction, and what input-only cells now
-    mean -- so it builds."""
+def test_a_run_that_recorded_retired_denoiser_options_still_builds(fm_run):
+    """dn1x4_blocks_c3_full records ``dist="cat"``, ``cond_charge=True``, ``per_charged=True`` and
+    ``charge_weight=2.0`` (dn1x4_cat the first two): the one head, a hurdle by construction, and
+    two training-only loss options since removed -- none changes what the weights compute, so it
+    builds."""
     from helix.model.checkpoint import build_model
     d, _ = fm_run
     m = build_model({"model": {"type": "Coeff-Denoise", "fm": str(d), "cond_charge": True, "dist": "cat",
-                               "per_charged": True, "charge_weight": 2.0}})
-    assert m.charge_weight == 2.0 and not hasattr(m, "per_charged")
+                               "per_charged": True, "charge_weight": 2.0, "checkpoint_decoder": True}})
+    assert not hasattr(m, "charge_weight") and not hasattr(m, "per_charged") and m.head.checkpoint
 
 
 @pytest.mark.parametrize("dist", ["point", "gauss", None])
@@ -600,8 +564,8 @@ def _need_pimm():
 
 
 def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
-    """configs/pimm/denoise.py loads, states the recipe (input-only cells, linear amplitude, the
-    charge weight), and its tokenizer reference is filled
+    """configs/pimm/denoise.py loads, states the recipe (input-only cells, the plain loss, linear
+    amplitude), and its tokenizer reference is filled
     from the model built on the FM run (FMTrainer's resolve_tokenizer)."""
     _need_pimm()
     from pimm.utils.config import Config
@@ -620,7 +584,7 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     dd = cfg.data["train"]
     assert tuple(dd["modalities"]) == ("coeff", "cells") and dd["holdout"] == cfg.HOLDOUT
     assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect"]
-    assert (dd["transform"][1]["n_blocks"], dd["transform"][1]["n_charged"], m["charge_weight"]) == (2000, 20000, 2.0)
+    assert dd["transform"][1]["n_blocks"] == 2000 and "n_charged" not in dd["transform"][1] and "charge_weight" not in m
     # presence = q > 25 e-, the cells-3 truth's cut: the labels, the model (cat's bin 0), the
     # transform's own default and the evaluation agree
     from helix.eval.denoise import PRESENCE_Q
@@ -659,7 +623,7 @@ def test_the_readout_is_fp32_under_bf16_autocast(fm_run, sample):
     m = build_denoise(str(d), compile_blocks=False).eval()
     B = _batch(_blocks(sample, seed=0, n_blocks=6))
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
-        y, _ = m.predict(B, *_inputs(B))
+        y, _, _ = m.outputs(B, *_inputs(B))
     assert y.dtype == torch.float32
     assert (y - y.bfloat16().float()).abs().max() > 1e-4
 

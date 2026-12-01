@@ -8,7 +8,6 @@ tokens, what :class:`helix.model.denoise.DenoiseModel` consumes::
     q_key      (n,) int64      the cells (sorted keys on the truth's grid)
     q_y        (n,) float32    ``log1p(q / Q0)``, the cell's full charge
     q_present  (n,) float32    1 where the charge is above ``support_min_q``
-    q_block    (n,) bool       drawn from the input (True), or one of the extra charged cells
     q_grid     (2,) int64      the truth's grid;  q_bl  the band lengths
 
 The model joins the cells to the tokens on its own device. The cells are the truth's own (its
@@ -37,18 +36,12 @@ class DenoiseBlocks:
     Blocks are uniform over those any token's footprint touches, so cells are too; each block's
     cells share their token neighbourhoods, which the head's grouped path exploits.
 
-    Adds the keys of the module docstring.
-
-    ``n_charged`` > 0 adds that many of the event's charged cells, drawn uniformly, for the CHARGE
-    term alone (``q_block`` False: the model keeps them out of the presence term). Which charged
-    cells are asked does not depend on their charge, so charge given presence stays unbiased; a
-    block's charged cells are a few tracks, these are the whole event's."""
+    Adds the keys of the module docstring."""
 
     scope = "sample"
 
-    def __init__(self, part="coeff", *, n_blocks=2000, block=(16, 128), n_charged=0, support_min_q=25.0, seed=None):
+    def __init__(self, part="coeff", *, n_blocks=2000, block=(16, 128), support_min_q=25.0, seed=None):
         self.part, self.n_blocks, self.block = part, int(n_blocks), (int(block[0]), int(block[1]))
-        self.n_charged = int(n_charged)
         # A cell counts as 'charged' (the presence label, cat's bin 0) above this charge (e-): the
         # cells-3 truth's own 25 e- cut (d1m), the evaluation's PRESENCE_Q. The charge target is
         # the cell's full charge.
@@ -68,17 +61,6 @@ class DenoiseBlocks:
         ck = np.asarray(tok["cell_key"], np.int64)
         keys = self.cells(ck, bl, meta["cfg"], grid, rng)
         tkeys = np.asarray(cells["key"], np.int64)
-        block = np.ones(len(keys), bool)
-        if self.n_charged > 0:
-            from helix.model.cells_join import covering_tokens
-            sig = tkeys[np.asarray(cells["q"]) > self.support_min_q]
-            sig = rng.choice(sig, min(self.n_charged, len(sig)), replace=False)
-            sig = np.setdiff1d(sig, keys)
-            sig = sig[(covering_tokens(sig, ck, bl, meta["cfg"], grid) >= 0).any(1)]
-            block = np.concatenate([block, np.zeros(len(sig), bool)])
-            keys = np.concatenate([keys, sig])
-            o = np.argsort(keys)
-            keys, block = keys[o], block[o]
         q = np.zeros(len(keys))
         if len(tkeys) and len(keys):
             pos = np.clip(np.searchsorted(tkeys, keys), 0, len(tkeys) - 1)
@@ -86,7 +68,7 @@ class DenoiseBlocks:
             q[hit] = np.asarray(cells["q"], np.float64)[pos[hit]]
         y = np.log1p(q / Q0).astype(np.float32)
         tok.update(q_key=keys, q_y=y, q_present=(y > np.log1p(self.support_min_q / Q0)).astype(np.float32),
-                   q_block=block, q_grid=np.array(grid, np.int64), q_bl=bl)
+                   q_grid=np.array(grid, np.int64), q_bl=bl)
         return data
 
     def cells(self, cell_key, bl, cfg, grid, rng):

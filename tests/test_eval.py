@@ -406,8 +406,7 @@ def test_the_denoise_charge_numbers_are_exact_for_the_truth_and_see_a_scale(synt
             assert 0 < cal["frac_true"] < 1 and cal["ece"] < 1e-6 and cal["brier"] < 1e-6
         clo = cl["charge"]["all"]["closure"]
         assert clo["pooled"][0] == pytest.approx(scale * num / den, rel=1e-3)
-        assert clo["on_empty"][0] == pytest.approx(0, abs=1e-6) and clo["point_pooled"][0] == clo["pooled"][0]
-        assert clo["n_events"] == len(ds)
+        assert clo["on_empty"][0] == pytest.approx(0, abs=1e-6) and set(clo) == {"pooled", "on_empty"}
 
 
 def test_an_uncovered_charged_cell_is_a_miss(synth):
@@ -508,10 +507,10 @@ def test_activity_class_is_the_chebyshev_distance_stratum():
     assert activity_class(q4, C.fkey([0], [10], [10]), C.Grid(1, 4)).tolist() == [2, 3, 2]
 
 
-def test_average_precision_and_the_logit_offset():
+def test_average_precision():
     """AP from histograms equals the brute-force step sum (ties one threshold); a separable score
-    is 1, an uninformative one its prevalence; the offset recovers a known prior shift."""
-    from helix.eval.denoise import LOGIT_CENTERS, LOGIT_EDGES, average_precision, fit_logit_offset, sigmoid
+    is 1, an uninformative one its prevalence."""
+    from helix.eval.denoise import LOGIT_CENTERS, LOGIT_EDGES, average_precision
     rng = np.random.default_rng(0)
     h = lambda x, w=None: np.bincount(np.searchsorted(LOGIT_EDGES, x, side="right"), w, len(LOGIT_CENTERS))  # noqa: E731
     s_pos, s_neg = rng.normal(1, 1, 500).round(1), rng.normal(0, 1, 3000).round(1)
@@ -522,9 +521,6 @@ def test_average_precision_and_the_logit_offset():
     assert ap == pytest.approx(brute, rel=1e-9)
     assert average_precision(h(s_pos + 100), h(s_neg - 100)) == 1.0
     assert average_precision(h(np.zeros(500)), h(np.zeros(3000))) == pytest.approx(500 / 3500)
-    lg = rng.normal(-2, 2, 400000)
-    y = rng.random(len(lg)) < sigmoid(lg + 1.3)              # the truth is 1.3 nats above the logits
-    assert fit_logit_offset(h(lg[y]), h(lg[~y])) == pytest.approx(1.3, abs=0.03)
 
 
 def test_the_cat_mean_charge_is_the_bins_mean_not_expm1_of_the_mean():

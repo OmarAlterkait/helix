@@ -70,11 +70,13 @@ def run_dir(path):
 
 #: Options a run's config may carry that the model no longer accepts, none of which changes what
 #: a run's weights compute now: partial decoding (``dec_frac``) and several masks per step
-#: (``n_masks``), both training-only; the denoiser's factored cat loss (``per_charged``), training-
-#: only and now what input-only cells mean; the attention grouping (``groups``), only ever
-#: recorded as ``"event"``, the one grouping there is; whole-location masking mixed per step
-#: (``loc_frac``) and its length (``loc_ticks``), training-only, now ``mask_mode="block"``.
-RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "groups", "loc_frac", "loc_ticks")
+#: (``n_masks``), both training-only; the denoiser's per-charged-cell loss (``per_charged``) and
+#: its charge term's weight (``charge_weight``), training-only, now the plain cross-entropy; the
+#: attention grouping (``groups``), only ever recorded as ``"event"``, the one grouping there is;
+#: whole-location masking mixed per step (``loc_frac``) and its length (``loc_ticks``),
+#: training-only, now ``mask_mode="block"``. (A run's data options, e.g. ``DenoiseBlocks``'
+#: retired ``n_charged``, are never rebuilt when reading it: only its CoeffTokenize is read.)
+RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "charge_weight", "groups", "loc_frac", "loc_ticks")
 
 
 def model_config(config):
