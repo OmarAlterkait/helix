@@ -235,7 +235,7 @@ def test_every_trainable_parameter_lands_in_exactly_one_group():
 
 # ------------------------------------------------------- mask reproducibility
 
-@pytest.mark.parametrize("mode", ["random", "block", "plane"])
+@pytest.mark.parametrize("mode", ["random", "block", "band", "plane"])
 def test_the_same_generator_seed_gives_the_same_mask(mode):
     """Reproducibility is the contract; the exact token selection is NOT.
 
@@ -284,6 +284,21 @@ def test_block_mode_hides_every_band_of_a_block_together(scale):
     assert abs(float(m.float().mean()) - 0.75) <= float(cnt.max()) / (2 * B["n_cells"]) + 1e-9
     loc, _ = block_ids(B, 0, torch.zeros(2))
     assert _mixed(loc, make_mask(B, "random", 0.75, 1, torch.Generator().manual_seed(1))) > 500
+
+
+def test_band_mode_hides_each_bands_share_of_a_block_on_its_own():
+    """Per-band blocks: no (block, band) is partly hidden, but whole locations are -- other bands
+    of a hidden band's region stay visible, unlike ``block``."""
+    from helix.model.fm import block_ids, block_mask
+    B = _loc_batch()
+    off = torch.tensor([0.3, 0.7])
+    inv, cnt = block_ids(B, 0, off, per_band=True)
+    m = block_mask(B, 0.75, 0, off, torch.Generator().manual_seed(1), per_band=True)
+    assert _mixed(inv, m) == 0
+    assert abs(float(m.float().mean()) - 0.75) <= float(cnt.max()) / (2 * B["n_cells"]) + 1e-9
+    assert _mixed(block_ids(B, 0, off)[0], m) > 0
+    mm = make_mask(B, "band", 0.75, 1, torch.Generator().manual_seed(2))
+    assert abs(float(mm.float().mean()) - 0.75) < 0.05
 
 
 def test_blocks_are_views_regions_and_exist_only_where_tokens_are():

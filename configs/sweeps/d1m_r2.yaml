@@ -1,0 +1,25 @@
+# Pretraining round 2 on d1m (2026-12-01): whole-location blocks vs per-band blocks, at full length,
+# on the current recipe (event attention groups, summed-nats loss, whole-view steps plane_frac 0.1).
+#
+# - r2_loc:  `mask_mode: block`, block_scales 0 -- a view's 16-wire x 128-tick location, every band
+#   hidden together (r1_loc's masking; r1 frozen along-wire probe 0.573 vs random 0.527).
+# - r2_band: `mask_mode: band` -- the same blocks, each band's share hidden on its own, so the other
+#   bands of a hidden region can stay visible.
+#
+# Recipe otherwise fm.py's (16 GPUs, 3 epochs of j000000), each cooled by fm_cooldown with its arm's
+# overrides, then judged by the frozen along-wire probe (the fine-tune key is blind to masking).
+#
+#   python scripts/sweep.py configs/sweeps/d1m_r2.yaml --dry-run
+config: fm
+submit: [--resources.nnodes, "4"]
+arms:
+  r2_loc:  {overrides: {model.mask_mode: block, model.block_scales: 0}}
+  r2_band: {overrides: {model.mask_mode: band, model.block_scales: 0}}
+then:
+  config: fm_cooldown
+  suffix: _cool
+  submit: [--resources.nnodes, "4", --chain.jobs, "2"]
+  overrides: {model.init: "$HELIX_EXP/{run}"}
+after_each:
+  command: python -m helix.eval --uprobe $HELIX_EXP/{run} --weights last --out $HELIX_EXP/{run}/uprobe.json
+  time: "03:00:00"

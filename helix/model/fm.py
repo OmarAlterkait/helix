@@ -57,24 +57,25 @@ VIEWS_PER_VOLUME = 3
 LOCATION = (16, 128)
 
 
-def block_ids(B, scale, offset):
-    """``(inv, counts)``: each token's block -- a view's :data:`LOCATION` x 2**``scale`` region --
-    and the tokens per block, on a grid shifted by ``offset`` (2,) in [0, 1) of a block. Only
-    blocks holding tokens exist."""
+def block_ids(B, scale, offset, per_band=False):
+    """``(inv, counts)``: each token's block -- a view's :data:`LOCATION` x 2**``scale`` region,
+    and one band's share of it if ``per_band`` -- and the tokens per block, on a grid shifted by
+    ``offset`` (2,) in [0, 1) of a block. Only blocks holding tokens exist."""
     bw, bt = LOCATION[0] << int(scale), LOCATION[1] << int(scale)
     off = offset.to(device=B["plane_id"].device, dtype=torch.float64)
     w = torch.div(B["wire_pos"].double() + off[0] * bw, bw, rounding_mode="floor").long()
     t = torch.div(B["t_phys"].double() + off[1] * bt, bt, rounding_mode="floor").long()
-    _, inv, cnt = torch.unique(torch.stack([B["plane_id"].long(), w, t], 1), dim=0,
+    key = [B["plane_id"].long(), w, t] + ([B["band_id"].long()] if per_band else [])
+    _, inv, cnt = torch.unique(torch.stack(key, 1), dim=0,
                                return_inverse=True, return_counts=True)
     return inv, cnt
 
 
-def block_mask(B, ratio, scale, offset, gen=None):
+def block_mask(B, ratio, scale, offset, gen=None, per_band=False):
     """``ratio`` of the tokens hidden in whole blocks (:func:`block_ids`), drawn in a random order
     until that share of the tokens is hidden: the block crossing it is hidden if its midpoint is
     below it, so the hidden share is ``ratio`` within half a block's tokens."""
-    inv, cnt = block_ids(B, scale, offset)
+    inv, cnt = block_ids(B, scale, offset, per_band)
     order = torch.randperm(cnt.numel(), generator=gen, device=cnt.device)
     c = cnt[order].cumsum(0)
     hide = torch.zeros(cnt.numel(), dtype=torch.bool, device=cnt.device)
@@ -83,7 +84,7 @@ def block_mask(B, ratio, scale, offset, gen=None):
 
 
 def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
-    """mode: random | block | plane.
+    """mode: random | block | band | plane.
 
     * ``random`` -- each token hidden with probability ``ratio``.
     * ``block``  -- ``ratio`` of the tokens, hidden in whole BLOCKS: a view's wire x time region,
@@ -93,6 +94,8 @@ def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
       nothing and is never drawn; blocks are hidden in a random order until ``ratio`` of the
       tokens are (the block that crosses it by its midpoint), so every step hides the same
       share of the event's data whatever its blocks hold.
+    * ``band``   -- as ``block``, but each band's tokens of a block hidden on their own (a pilot:
+      does hiding the other bands with them matter?).
     * ``plane``  -- ``n_planes`` whole views PER VOLUME; every volume punctured (``ratio`` unused).
 
     Random per-token masking leaves 57% of hidden tokens overlapping, in ticks, a visible token
@@ -105,12 +108,12 @@ def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
     rnd = (lambda *s: torch.rand(*s, generator=gen, device=dev)) if own else (lambda *s: torch.rand(*s, device=dev))
     if mode == "random":
         return rnd(n) < ratio
-    if mode == "block":
+    if mode in ("block", "band"):
         sc = int(torch.randint(0, int(block_scales) + 1, (), generator=gen if own else None,
                                device=dev if own else "cpu"))
-        return block_mask(B, ratio, sc, rnd(2).double(), gen if own else None)
+        return block_mask(B, ratio, sc, rnd(2).double(), gen if own else None, per_band=mode == "band")
     if mode != "plane":
-        raise ValueError(f"mask mode must be 'random', 'block' or 'plane', got {mode!r}")
+        raise ValueError(f"mask mode must be 'random', 'block', 'band' or 'plane', got {mode!r}")
     # Cross-plane: hide whole planes. Puncturing EVERY volume, measured on a real
     # R1 event (gids 0..5 = 2 volumes x 3 views):
     #
