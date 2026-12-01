@@ -92,6 +92,11 @@ model = dict(
     # (docs/STATUS.md 11b).
     gp=4096,
     gd=8192,
+    # Masking: 75 % of the tokens in whole locations (a view's 16 wires x 128 ticks, every band
+    # together), whole views on 10 % of steps. Frozen along-wire probe (r2, full length, one run
+    # each): locations 0.569, the same blocks per band 0.526, random tokens 0.525 (r1) -- hiding
+    # one band leaves its signal visible in the others (docs/STATUS.md 11c).
+    mask_mode="block",
     plane_frac=0.1,
     compile_blocks=True,
     fused_qk=True,
