@@ -20,6 +20,39 @@ answered wrongly is worth as much as the answer.
 
 ---
 
+## One coherent gate and one coherent-noise model for every detector (2026-12-01)
+
+**Noise model.** Coherent noise has the intrinsic series spectrum (it enters before the
+shaper), RMS 0.5 x the plane's median intrinsic RMS, a per-group log-normal level (sd of log
+0.4), no adjacent-group coupling. Replaces JAXTPC's 2.5 ADC, (1 + f / 20 kHz)^-1.5, beta 0.15,
+which put shared / own at 2.4 in A4 and has no recorded provenance. Raw data: SBND ~0.35
+(group spread ~0.45), ICARUS 0.45-1.2 by plane (board spread ~0.2), MicroBooNE after its
+hardware fix 0.6-0.8. Simulation shards record `coh_ratio` and `coh_group_sigma` in
+`noise_json`.
+
+**Gate.** Per group: own noise, shared noise and their ratio r; refuse at 3 c below r = floor / 3,
+at 5 c above; burst-local c, counted only on positions where the pass-1 clip left out <= 5% of the
+rows; two passes with a 0.75 guard. The same settings for SBND and the
+simulation (only the groups differ: SBND board segments per plane, simulation 64-wire blocks).
+Removed: `kgate`, `tau`, `sigc_scope`, `cross_plane`, `gate_approx`, `coherent_gate_planes`,
+the neighbour rule. Measured (gatefix rounds 31-34, 80 held-out d1m events, ratio 0.5 / 1.0;
+E50 = faint-point energy at 2 false candidates per event):
+
+| d1m E50 U/V/Y | old gate (K3, tau .05) | this gate | ceiling (no coherent noise) |
+|---|---|---|---|
+| ratio 0.5 | .174/.195/.094 | .175/.195/.093 | .170/.189/.089 |
+| ratio 1.0 | .210/.236/.112 | .182/.199/.092 | .170/.189/.089 |
+
+Each piece was ablated: without the switch E50 at ratio 1 is .324/.355/.181; without the guard
+SBND x4 half-MIP tracks keep .55 instead of .63; without the burst rule SBND burst events store
++19.7k coefficients instead of +5.8k; the neighbour rule changed points by nothing and tracks
+by <= .05 at 4x noise, so it was dropped. The burst rule without the occupancy mask cost
+F0 (tests/test_corpus_acceptance.py, a real campaign event) 0.835 vs 0.934 on one plane even with no
+coherent noise: dense signal raised the local level and was subtracted. With the mask F0 equals
+no burst rule (min 0.906, mean 0.933 at ratio 0.5), d1m points and tracks are unchanged or better,
+and SBND burst events store +7.2k coefficients (unmasked +5.3k, no rule +17.7k).
+*Not output-neutral:* every corpus must be rebuilt.
+
 ## The simulation source is the 1M-event campaign (2026-10-28)
 
 **The simulation corpus is built from `doraemon_2026_1M_lartpc`, and only from it.** The

@@ -7,9 +7,10 @@ One event, per TPC:
      plane median) or with a baseline step (median of the first vs the last
      ``step_ticks`` ticks differing by more than ``step_k`` rms);
   3. DWT (one basis for every plane: periodization, time padded to a multiple of 2^level);
-  4. coherent removal (:mod:`helix.tpc.coherent_gate`) on the readout's electronics groups
-     (``coherent.groups``; null: none): SBND's front-end boards, across planes; the simulation's
-     64-wire blocks, per plane;
+  4. coherent removal (:mod:`helix.tpc.coherent_gate`) per plane on the readout's electronics groups
+     (``coherent.groups``; null: none): SBND's front-end boards (one board's segment on a plane), the
+     simulation's 64-wire blocks. Same gate settings for every detector; its switch uses
+     ``threshold.floor``;
   5. threshold (:mod:`helix.tpc.threshold_rows`): sigma on live rows per plane and band;
      hysteresis: seeds at the universal threshold (``kappa``), grown through ``floor``
      sigma. The ``drop_finest`` finest detail bands are zeroed (HELIX's FM tokenizes A4,
@@ -44,8 +45,7 @@ SBND_DEFAULT = {
     "status": {"method": "cuts", "dead_rms": 0.3, "noisy_factor": 4.0, "clip_k": 3.5, "step_k": 10.0, "step_ticks": 500},
     # HELIX's basis (coif3, level 4), so SBND coefficients tokenize with the FM's band set
     "dwt": {"wavelet": "coif3", "level": 4, "mode": "periodization"},
-    "coherent": {"groups": "femb", "cross_plane": True, "kgate": 3.0, "ksig": 3.0, "npass": 2, "tau": None,
-                 "sigc_scope": "group"},
+    "coherent": dict(groups="femb", **{k: v for k, v in cg.DEFAULTS.items() if k != "floor"}),
     "threshold": {"kappa": 1.0, "floor": 2.0, "sigma_scope": "plane",
                   "threshold_approx": True, "drop_finest": 1},
     # stored values rounded to a power-of-two step <= sigma / q of their (plane, band), sigma the
@@ -56,17 +56,15 @@ SBND_DEFAULT = {
 
 # The simulation (JAXTPC sensor files): its wire layout as the readout (``sim_config``), pedestals
 # already subtracted by the reader, SBND's status cuts (they cut no simulated wire), the gate on the
-# noise model's 64-wire blocks per plane (one coherent scale per band; occupancy tolerance 0.05),
-# the same threshold and basis as SBND.
+# noise model's 64-wire blocks; everything else as SBND.
 SIM_BASE = {
     "readout": {"kind": "layout", "num_wires": [], "group_size": 64},
     "pedestal": {"method": "file", "clip_k": 3.5},
     "status": {"method": "cuts", "dead_rms": 0.3, "noisy_factor": 4.0, "clip_k": 3.5, "step_k": 10.0, "step_ticks": 500},
     "dwt": {"wavelet": "coif3", "level": 4, "mode": "periodization"},
-    "coherent": {"groups": "block", "cross_plane": False, "kgate": 3.0, "ksig": 3.0, "npass": 2, "tau": 0.05,
-                 "sigc_scope": "global"},
-    "threshold": {"kappa": 1.0, "floor": 2.0, "sigma_scope": "plane", "threshold_approx": True, "drop_finest": 1},
-    "store": {"step_input": 16, "step_target": 32},
+    "coherent": dict(SBND_DEFAULT["coherent"], groups="block"),
+    "threshold": dict(SBND_DEFAULT["threshold"]),
+    "store": dict(SBND_DEFAULT["store"]),
 }
 
 
@@ -81,7 +79,6 @@ _CHOICES = {
     ("pedestal", "method"): ("file", "clipped_mean"),
     ("status", "method"): ("cuts", "none"),
     ("threshold", "sigma_scope"): ("plane", "channel", "group"),
-    ("coherent", "sigc_scope"): ("global", "group"),
 }
 
 
@@ -257,6 +254,15 @@ class TPCChain:
             b[i] = b[i] * 0
         return b
 
+    def _gate_kw(self, pl):
+        """The gate's settings for plane ``pl``: ``coherent`` minus groups, and the keep's grow floor
+        (``threshold.floor``; the gate's default when the keep has none)."""
+        kw = {k: per_plane(x, pl) for k, x in self.cfg["coherent"].items() if k != "groups"}
+        floor = per_plane(self.cfg["threshold"]["floor"], pl)
+        if floor is not None:
+            kw["floor"] = floor
+        return kw
+
     def _planes(self, raw_imgs, pres, tpc, return_images):
         cfg, ro = self.cfg, self.readout
         planes = ro.planes
@@ -273,13 +279,8 @@ class TPCChain:
         valid_np = [np.asarray(v.cpu() if hasattr(v, "cpu") else v) for v in valid]
         bands = [self._dwt(im, wav, lev) for im in imgs]
         if coh["groups"] is not None:
-            gkw = dict(kgate=coh["kgate"], ksig=coh["ksig"], npass=coh["npass"], tau=coh["tau"],
-                       sigc_scope=coh["sigc_scope"])
-            labels = [ro.labels(coh["groups"], r, v) for r, v in zip(rows_bp, valid_np)]
-            if coh["cross_plane"]:
-                bands = cg.coherent_gate_planes(bands, labels, **gkw)
-            else:
-                bands = [cg.coherent_gate_labeled(b, lab, **gkw) for b, lab in zip(bands, labels)]
+            bands = [cg.coherent_gate(b, ro.labels(coh["groups"], r, v), **self._gate_kw(pl))
+                     for b, r, v, pl in zip(bands, rows_bp, valid_np, planes)]
         self._mark("dwt_gate")
         tc = cfg["threshold"]
         nd = int(tc["drop_finest"])

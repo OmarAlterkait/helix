@@ -36,8 +36,8 @@ def test_config_defaults_overrides_and_digest():
 
 @pytest.mark.parametrize("overrides", [None, {"threshold": {"floor": None, "kappa": 1.1}},
                                        {"coherent": {"groups": None}, "threshold": {"floor": None}},
-                                       {"coherent": {"cross_plane": False}, "threshold": {"drop_finest": 0}},
-                                       {"coherent": {"groups": "asic", "tau": 0.05, "sigc_scope": "global"}}])
+                                       {"coherent": {"guard": None, "burst_window": None}, "threshold": {"drop_finest": 0}},
+                                       {"coherent": {"groups": "asic", "khi": {"U": 4.0, "V": 4.0, "Y": 5.0}}}])
 def test_chain_runs_and_excludes_dead_rows(overrides):
     adc, ped, present = _event()
     chain = ch.TPCChain(overrides)

@@ -87,8 +87,6 @@ def test_addnoise_defaults_come_from_the_noise_module():
     d = {k: v.default for k, v in
          inspect.signature(T.AddNoise.__init__).parameters.items()}
     assert d["group_size"] == N.DEFAULT_GROUP_SIZE
-    assert d["coh_rms"] == N.DEFAULT_COH_RMS_ADC
-    assert d["coh_corner_freq_hz"] == N.DEFAULT_COH_CORNER_FREQ_HZ
-    assert d["coh_spectral_slope"] == N.DEFAULT_COH_SLOPE
-    assert d["beta"] == N.DEFAULT_COH_BETA
+    assert d["coh_ratio"] == N.DEFAULT_COH_RATIO
+    assert d["coh_group_sigma"] == N.DEFAULT_COH_GROUP_SIGMA
     assert d["enc"] == N.DEFAULT_ENC

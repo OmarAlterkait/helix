@@ -121,32 +121,34 @@ Configuration is a nested dict merged and validated by `make_config`; `SBND_DEFA
 `SIM_BASE` (via `sim_config(num_wires)`) are the two bases.
 
 **The coherent gate** works on integer group labels from the readout
-(`helix.tpc.readout.ReadoutMap.labels`; -1 = excluded row). Per band and pass: the common
-mode per (group, position) is a clipped mean over non-signal rows; its scale `sigc` is a
-MAD over the band (`sigc_scope: global`) or per group (`group`); the mode is subtracted
-where `|M| < kgate * sigc`, and with `tau` also where it is larger unless more than `tau`
-of the group's rows were flagged as signal in pass 1; signal is re-detected between passes.
+(`helix.tpc.readout.ReadoutMap.labels`; -1 = excluded row), per plane. Per band and group:
+the shared waveform M is a clipped mean over non-signal rows; own noise s, shared noise c
+(MAD of M) and r = shared / own are measured per group (groups under `min_group` rows use the
+band's pooled values); M is kept (refused) where `|M| >= K c` and subtracted elsewhere, with
+K = `ksig` (3) if r < floor / ksig and `khi` (5) otherwise, floor being `threshold.floor`.
+Where the local level of M (window `burst_window` of the band, positions where the pass-1 clip
+left out more than `burst_occ` of the rows excluded) exceeds `burst_factor` x c, c is the local
+level. Signal is re-detected between passes; a position refused in pass 1 is
+released in pass 2 only if at least `guard` of the group's rows there are signal-free.
 
-    coherent: {groups, cross_plane, kgate, ksig, npass, tau, sigc_scope}
+    coherent: {groups, ksig, khi, npass, guard, burst_window, burst_factor, burst_occ, min_group}
 
-| | groups | cross_plane | kgate / ksig / npass | tau | sigc_scope |
-|---|---|---|---|---|---|
-| SBND (`SBND_DEFAULT`) | `femb`: front-end boards, 128 channels across planes | true | 3 / 3 / 2 | none | group |
-| simulation (`SIM_BASE`) | `block`: the noise model's 64-wire blocks (`readout.group_size`) | false | 3 / 3 / 2 | 0.05 | global |
-
-`groups: null` disables removal. Float32 reductions depend on summation order and a
-group's decision covers all its rows, so one GPU generation builds a corpus.
+The settings are the same for every detector (`coherent_gate.DEFAULTS`); only `groups`
+differs: SBND `femb` (a front-end board's segment on each plane), simulation `block` (the
+noise model's 64-wire blocks, `readout.group_size`). `groups: null` disables removal.
+Float32 reductions depend on summation order and a group's decision covers all its rows,
+so one GPU generation builds a corpus.
 
 **The noise model** (`helix.tpc.noise`, torch): incoherent ENC
 `sqrt(white^2 + (y + z L)^2)` with the measured MicroBooNE series spectrum by default
 (`DEFAULT_ENC = (0.90, 0.79, 0.22)`), plus one coherent waveform per group of 64
-contiguous wires (adjacent groups anti-correlated by `beta`, renormalised to
-`rms_adc` 2.5), then `digitize`. The same functions build the simulation corpus
+contiguous wires with the same series spectrum, at `coh_ratio` (0.5) x the plane's median
+intrinsic RMS and a per-group log-normal level (sd of log `coh_group_sigma`, 0.4), then
+`digitize`. The same functions build the simulation corpus
 (`scripts/build_sim.py`) and add fresh noise at load time (`helix.data.transforms.AddNoise`,
 `Digitize`; recipe `configs/jaxtpc/sensor_dense_gpu.py`). Realisations come from
-per-event torch generators: reproducible on one device type, statistically (not
-bit-) equal to JAXTPC's numpy; `tests/_noise_reference.py` is the numpy port the tests
-compare against.
+per-event torch generators: reproducible on one device type; `tests/_noise_reference.py`
+is the numpy reference the tests compare against (incoherent part bit-equal to JAXTPC's).
 
 Readers: `helix.tpc.io` reads a JAXTPC wire production campaign (format 2,
 `doraemon_2026_1M_lartpc`; `sensor_layout`, `event_ids`, `entry`, `read_event_coo`,

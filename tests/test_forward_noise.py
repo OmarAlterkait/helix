@@ -79,7 +79,7 @@ def test_incoherent_length_mismatch_raises():
 def test_coherent_shared_within_group():
     rng = np.random.default_rng(3)
     gs = 64
-    noise = coherent_noise(256, 512, rng, group_size=gs)
+    noise = coherent_noise(256, 512, rng, rms_adc=1.0, group_size=gs)
     # every channel in a group carries the identical waveform
     for g0 in range(0, 256, gs):
         block = noise[g0:g0 + gs]
@@ -95,9 +95,8 @@ def test_coherent_rms_independent_of_group_size(group_size):
     rng = np.random.default_rng(4)
     rms_adc = 2.5
     noise = coherent_noise(512, 8192, rng, group_size=group_size,
-                           rms_adc=rms_adc)
+                           rms_adc=rms_adc, group_sigma=0.0)
     per_channel_rms = noise.std(axis=1).mean()
-    # within ~25% of the per-group target (neighbor coupling adds a little);
     # the 1/sqrt(N) bug would give 2.5/4=0.6 .. 2.5/sqrt(128)=0.22 — far below.
     assert 0.75 * rms_adc < per_channel_rms < 1.5 * rms_adc
 

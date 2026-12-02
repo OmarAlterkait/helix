@@ -170,15 +170,15 @@ def test_f0_on_a_real_built_shard(tmp_path):
     loss to charge the DSP with. The projection alone keeps 0.989-0.995 of the clean
     signal on this event.
 
-    Floors from the chain on wire_test_00_00_02 run_0027575715 shard 0 (events 0-3 x 6 planes,
-    this noise); they hold on the campaign task j000085-000089, which this now reads:
+    Measured with the chain (coherent_gate.DEFAULTS) and the noise model (coherent ratio 0.5) of
+    2026-12-01 on the campaign task j000085-000089, event 0:
 
-        per plane   F0 min 0.871        per-event mean F0 0.910-0.917
-        off-support RMS(recon - truth) per-event mean 0.43-0.52, max 0.692 ADC
+        per plane   F0 0.906-0.962, mean 0.933
+        off-support RMS(recon - truth) 0.40-0.44 ADC, mean 0.421
 
-    The earlier simulation path (since retired: gate, D1 kept) on the same event-0 input gave
-    the same F0 to 0.001 per plane, against the raw clean image. The floors below are
-    the ones that path used.
+    For scale, with no gate and no coherent noise: F0 min 0.916, mean 0.939, off-support mean 0.401.
+    This test caught the gate's burst rule counting dense signal as a burst (F0 min 0.823 before
+    ``burst_occ``); synthetic bands did not reproduce it.
 
     F0 is measured ON the signal support, so it is structurally blind to junk left
     OFF it — a less aggressive gate keeps more residual coherent noise while F0

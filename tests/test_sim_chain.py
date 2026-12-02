@@ -34,18 +34,15 @@ def test_layout_readout():
     lab = ro.labels("block", rows[0]); assert (np.diff(lab) >= 0).all() and len(np.unique(lab)) == 3
 
 
-#: The chain's output on ``_planes()`` with D1 kept (numpy), pinned when the chain was
-#: validated against the earlier simulation path (the retired per-plane pipeline with
-#: the gate: equal to rtol 1e-5 / atol 1e-4 on every band). That path is gone;
-#: these numbers keep the parity it established.
-_PINNED_KEPT = [[389, 394, 397, 420, 316], [407, 416, 420, 403, 315], [408, 390, 381, 442, 332]]
-_PINNED_ABS_SUM = [30274.419497966766, 30496.596704006195, 30297.72803211212]
-_PINNED_POSITIONS = "1fd2b2f6f05f3f2eb512a353311c86311c0801a56046c167eb3e511a17b0eed6"
+#: The chain's output on ``_planes()`` with D1 kept (numpy), pinned on 2026-12-01 when the gate
+#: became the per-group gate (helix.tpc.coherent_gate.DEFAULTS); helix-train image, CPU.
+_PINNED_KEPT = [[389, 454, 442, 422, 332], [407, 471, 426, 399, 320], [408, 495, 435, 437, 335]]
+_PINNED_ABS_SUM = [31563.948245048523, 31074.06572151184, 31648.165487766266]
+_PINNED_POSITIONS = "0444eee3397488c11e9f719496ae901836f39051f803a1a938b23a3363e15945"
 
 
 def test_chain_output_is_pinned_on_the_synthetic_planes():
-    """Same gate, threshold and basis as the earlier simulation path: kept count per
-    band, a hash of the kept positions, and the kept magnitude are unchanged (numpy)."""
+    """Kept count per band, a hash of the kept positions, and the kept magnitude are unchanged (numpy)."""
     import hashlib
     clean, noisy = _planes()
     ch = TPCChain(sim_config([[len(x) for x in noisy]], {"threshold": {"drop_finest": 0}}))

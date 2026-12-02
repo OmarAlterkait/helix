@@ -24,9 +24,8 @@ from pimm_data.batch_transforms import content_seed, _seeds_for
 from helix.tpc import noise
 from helix.tpc.noise import (DEFAULT_ENC,
                              DEFAULT_SERIES_SPECTRUM, DEFAULT_SAMPLING_RATE_HZ,
-                             DEFAULT_GROUP_SIZE, DEFAULT_COH_RMS_ADC,
-                             DEFAULT_COH_CORNER_FREQ_HZ, DEFAULT_COH_SLOPE,
-                             DEFAULT_COH_BETA)
+                             DEFAULT_GROUP_SIZE, DEFAULT_COH_RATIO,
+                             DEFAULT_COH_GROUP_SIGMA)
 
 
 @TRANSFORMS.register_module()
@@ -41,27 +40,20 @@ class AddNoise:
 
     Default tags are ``incoherent=False, coherent=True``: JAXTPC output already
     carries incoherent noise, so the common load-time use is adding the coherent
-    component it omits. Set ``incoherent=True`` (with ``wire_lengths_m``) to add
-    incoherent noise to noise-free input.
+    component it omits. Set ``incoherent=True`` to add incoherent noise to noise-free
+    input. Both components need wire lengths (``wire_lengths_m``, or the batch ``geom``):
+    the coherent level is a ratio of the intrinsic RMS.
     """
 
     scope = 'sample'  # per-event independent; placeable pre- OR post-collate
 
     # The defaults come FROM helix.tpc.noise, not from literals repeating it.
-    # This signature imported all five of these constants and then re-typed their
-    # values inline (group_size=64, coh_rms=2.5, 20000.0, 1.5, beta=0.15). They
-    # agreed, so nothing failed -- but retuning the forward model in noise.py
-    # would have left the registered transform silently on the old values. (The
-    # retired detector-config class carried a third copy of the ENC triple and
-    # allowed the same drift.)
     def __init__(self, incoherent=False, coherent=True,
                  group_size=DEFAULT_GROUP_SIZE,
                  wire_lengths_m=None, enc=DEFAULT_ENC,
                  series_spectrum=DEFAULT_SERIES_SPECTRUM,
                  sampling_rate_hz=DEFAULT_SAMPLING_RATE_HZ,
-                 coh_rms=DEFAULT_COH_RMS_ADC,
-                 coh_corner_freq_hz=DEFAULT_COH_CORNER_FREQ_HZ,
-                 coh_spectral_slope=DEFAULT_COH_SLOPE, beta=DEFAULT_COH_BETA,
+                 coh_ratio=DEFAULT_COH_RATIO, coh_group_sigma=DEFAULT_COH_GROUP_SIGMA,
                  base_seed=0, dense_key='dense', planes=None, name_key='name',
                  geom=None, modality=None, offset_key='offset'):
         self.incoherent = bool(incoherent)
@@ -75,10 +67,8 @@ class AddNoise:
         self.enc = tuple(enc)
         self.series_spectrum = series_spectrum
         self.sampling_rate_hz = float(sampling_rate_hz)
-        self.coh_rms = float(coh_rms)
-        self.coh_corner_freq_hz = float(coh_corner_freq_hz)
-        self.coh_spectral_slope = float(coh_spectral_slope)
-        self.beta = float(beta)
+        self.coh_ratio = float(coh_ratio)
+        self.coh_group_sigma = float(coh_group_sigma)
         self.base_seed = int(base_seed)
         self.dense_key = dense_key
         self.planes = planes
@@ -90,9 +80,8 @@ class AddNoise:
 
     def _kw(self):
         return dict(enc=self.enc, coherent=self.coherent, incoherent=self.incoherent,
-                    sampling_rate_hz=self.sampling_rate_hz, group_size=self.group_size, coh_rms=self.coh_rms,
-                    coh_corner_freq_hz=self.coh_corner_freq_hz, coh_spectral_slope=self.coh_spectral_slope,
-                    beta=self.beta, series_spectrum=self.series_spectrum)
+                    sampling_rate_hz=self.sampling_rate_hz, group_size=self.group_size, coh_ratio=self.coh_ratio,
+                    coh_group_sigma=self.coh_group_sigma, series_spectrum=self.series_spectrum)
 
     def __call__(self, data):
         # DISPATCH: a collated batch carries the flat <mod>_offset key (torch grids
@@ -108,8 +97,8 @@ class AddNoise:
             raise KeyError(
                 f"AddNoise: no {self.dense_key!r} in the sensor modality — run "
                 "Densify before AddNoise.")
-        if self.incoherent and self.wire_lengths_m is None:
-            raise ValueError("AddNoise: incoherent=True needs wire_lengths_m (scalar or per channel, meters)")
+        if (self.incoherent or self.coherent) and self.wire_lengths_m is None:
+            raise ValueError("AddNoise: noise needs wire_lengths_m (scalar or per channel, meters)")
         labels = [lb for lb in (self.planes if self.planes is not None else list(dense)) if lb in dense]
         grids = {i: torch.as_tensor(np.asarray(dense[lb], np.float32))[None].clone() for i, lb in enumerate(labels)}
         geom = {i: dict(wire_lengths=self.wire_lengths_m) for i in grids}

@@ -61,7 +61,7 @@ def _sensor_sample(root, **kw):
 def _densify_addnoise(sub, **addnoise_kw):
     pipe = Compose([dict(type='Apply', on='sensor', transforms=[
         dict(type='Densify'),
-        dict(type='AddNoise', **addnoise_kw),
+        dict(type='AddNoise', **{'wire_lengths_m': 2.33, **addnoise_kw}),
     ])])
     return pipe(deepcopy({'sensor': sub}))['sensor']
 
@@ -249,7 +249,7 @@ def test_pipeline_end_to_end(jaxtpc_data_root):
         transform=[dict(type='Apply', on='sensor', transforms=[
             dict(type='Densify'),
             dict(type='AddNoise', coherent=True, incoherent=False,
-                 group_size=64),
+                 group_size=64, wire_lengths_m=2.33),
         ])])
     sample = ds[0]
     assert 'dense' in sample['sensor']
@@ -279,7 +279,7 @@ def test_full_forward_pipeline_densify_addnoise_digitize(jaxtpc_data_root):
         modalities=('sensor',), max_len=2,
         transform=[dict(type='Apply', on='sensor', transforms=[
             dict(type='Densify'),
-            dict(type='AddNoise', coherent=True, incoherent=False),
+            dict(type='AddNoise', coherent=True, incoherent=False, wire_lengths_m=2.33),
             dict(type='Digitize', pedestal=ped, n_bits=12),
         ])])
     sample = ds[0]
@@ -371,16 +371,13 @@ def test_digitize_matches_numpy():
 
 
 # --- further tests that touch helix-owned forward-model symbols ---
-def test_coherent_adjacent_group_anticorrelation():
+def test_coherent_group_levels_spread_lognormal():
+    """Each group's level is the target times exp(sigma N(0,1)): sd of log level ~ sigma."""
     rng = np.random.default_rng(5)
-    gs = 32
-    noise = coherent_noise(8 * gs, 8192, rng, group_size=gs, beta=0.15)
-    # one representative channel per group
-    reps = noise[::gs]
-    cc = np.corrcoef(reps)
-    # adjacent groups are anti-correlated (beta>0); non-adjacent ~0
-    adj = np.array([cc[i, i + 1] for i in range(len(reps) - 1)])
-    assert adj.mean() < -0.05
+    gs, sig = 8, 0.4
+    noise = coherent_noise(2000 * gs, 2048, rng, rms_adc=1.0, group_size=gs, group_sigma=sig)
+    lv = np.log(noise[::gs].std(axis=1))
+    assert abs(lv.std() - sig) < 0.05
 
 
 # --------------------------------------------------------------------------
@@ -401,45 +398,32 @@ def test_reconcile_enc_params_with_npz():
         f"pimm-data DEFAULT_ENC {DEFAULT_ENC} != JAXTPC npz ({x}, {y}, {z})"
 
 
-def test_reconcile_coherent_bitexact_with_jaxtpc():
-    """Identical params + identical Generator -> bit-identical coherent noise.
-
-    pimm-data.coherent_noise is a faithful numpy port of JAXTPC
-    generate_coherent_noise, so with the same np.random.Generator they must
-    agree exactly (the grouping + spectrum + beta coupling are shared)."""
-    jx = _import_jaxtpc()
-    if jx is None:
-        pytest.skip("JAXTPC repo not importable")
-    cn, _, _ = jx
-    n_wires, n_ticks, gs = 200, 2048, 64
-    ours = coherent_noise(n_wires, n_ticks, np.random.default_rng(123),
-                          group_size=gs, rms_adc=2.5, corner_freq_hz=20000.0,
-                          spectral_slope=1.5, beta=0.15,
-                          sampling_rate_hz=DEFAULT_SAMPLING_RATE_HZ)
-    theirs = cn.generate_coherent_noise(
-        n_wires, n_ticks, group_size=gs, beta=0.15, rms_adc=2.5,
-        corner_freq_hz=20000.0, spectral_slope=1.5, sampling_rate_hz=2e6,
-        rng=np.random.default_rng(123))
-    assert np.allclose(ours, theirs, atol=1e-5)
-
-
 def test_coherent_torch_default_statistical():
-    """Default (on-device torch) coherent: not bit-exact to numpy, but matches the
-    forward model's structure — within-group identical, per-group RMS == coh_rms,
-    adjacent-group anti-correlation ~ -2β/(1+2β²)."""
-    W, T, gid, gs, rms, beta = 256, 4096, 0, 64, 2.5, 0.15
-    geom = {gid: {'n_wires': W, 'n_ticks': T}}
+    """Default (on-device torch) coherent: within-group identical; the median group's RMS = coh_ratio x
+    the median intrinsic RMS; log group level sd ~ coh_group_sigma; spectrum = the series spectrum."""
+    W, T, gid, gs = 64 * 400, 2048, 0, 64
+    L = np.full(W, 4.0, np.float32)
+    geom = {gid: {'n_wires': W, 'n_ticks': T, 'wire_lengths': L}}
     grids = {gid: torch.zeros(1, W, T)}
-    helix_noise.add_intrinsic_noise(grids, geom, seeds=[3], coherent=True,
-                                  incoherent=False, group_size=gs, coh_rms=rms,
-                                  beta=beta)
+    helix_noise.add_intrinsic_noise(grids, geom, seeds=[3], coherent=True, incoherent=False)
     x = grids[gid][0].numpy()
-    g0 = x[:gs]                                      # within-group identical (common mode)
+    g0 = x[:gs]
     assert np.abs(g0 - g0[0]).max() < 1e-5
-    reps = x[::gs]                                   # one wire per group
-    assert abs(reps.std(axis=1).mean() - rms) < 0.2  # per-group RMS ~ coh_rms
-    lag1 = np.corrcoef(reps[:-1].ravel(), reps[1:].ravel())[0, 1]
-    assert abs(lag1 - (-2 * beta / (1 + 2 * beta ** 2))) < 0.05
+    reps = x[::gs].astype(np.float64)
+    target = helix_noise.DEFAULT_COH_RATIO * helix_noise.intrinsic_rms(L)
+    assert abs(np.median(reps.std(axis=1)) / target - 1) < 0.1        # the median group sits at the ratio
+    assert abs(np.log(reps.std(axis=1)).std() - helix_noise.DEFAULT_COH_GROUP_SIGMA) < 0.06
+    p = (np.abs(np.fft.rfft(reps, axis=1)) ** 2).mean(0)
+    s = helix_noise._series_spectrum_shape(T, helix_noise.DEFAULT_SERIES_SPECTRUM, 2e6) ** 2
+    k = s > 0.05 * s.max()
+    assert np.corrcoef(p[k], s[k])[0, 1] > 0.95
+
+
+def test_coherent_requires_wire_lengths():
+    geom = {0: {'n_wires': 8, 'n_ticks': 64}}
+    with pytest.raises(ValueError):
+        helix_noise.add_intrinsic_noise({0: torch.zeros(1, 8, 64)}, geom, seeds=[0], coherent=True,
+                                        incoherent=False)
 
 
 def test_incoherent_rms_matches_enc_statistical():
@@ -514,7 +498,7 @@ def test_incoherent_rms_at_odd_and_even_T(T):
 
 def test_within_batch_events_differ_by_seed():
     W, T, gid = 32, 512, 0
-    geom = {gid: {'n_wires': W, 'n_ticks': T}}
+    geom = {gid: {'n_wires': W, 'n_ticks': T, 'wire_lengths': np.full(W, 2.33)}}
     g = {gid: torch.zeros(2, W, T)}
     helix_noise.add_intrinsic_noise(g, geom, seeds=[11, 22], coherent=True, incoherent=False)
     assert not torch.equal(g[gid][0], g[gid][1])          # distinct seeds -> distinct noise
@@ -558,6 +542,7 @@ def test_jaxtpc_sensor_dense_gpu_recipe(jaxtpc_data_root):
     _, tail = ShardEventDataset._split_at_collect(ns['transform'])
     assert [t['type'] for t in tail] == ['ToDevice', 'Densify', 'AddNoise', 'Digitize']
     tail = copy.deepcopy(tail)
+    geom = {g: dict(e, wire_lengths=e.get('wire_lengths', np.full(e['n_wires'], 2.33))) for g, e in geom.items()}
     for t in tail:
         if 'geom' in t:
             t['geom'] = geom
