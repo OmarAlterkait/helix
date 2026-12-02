@@ -1,5 +1,11 @@
 """``python -m helix.eval DENOISER_RUN --out e.json`` (see helix.eval).
 
+    python -m helix.eval --probe FM_RUN [--metrics uprobe,motif,pid,presence] --out p.json
+
+runs the frozen probes of a pretrained FM run (helix.eval.probe; ``--uprobe`` is ``--probe
+--metrics uprobe``): ``metrics.<metric>.<arm>`` for the arms geo / trained / untrained / raw, and
+``metrics.<metric>.d_over_<ref>`` the paired differences.
+
 The per-window scores go beside it, ``e.windows.npz``: the fine-tuned ``presence`` (log-odds)
 and the fit-free ``amplitude``, on the same windows. Two runs scored on the same events and seed
 share their windows (truth and ``[seed, event]`` place them), so their difference is paired:
@@ -218,8 +224,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m helix.eval", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", help="a fine-tuned denoiser run (save_path) or one checkpoint inside it; "
-                    "with --uprobe, a pretrained FM run")
-    ap.add_argument("--uprobe", action="store_true", help="score the frozen along-wire probe of an FM run instead")
+                    "with --probe / --uprobe, a pretrained FM run")
+    ap.add_argument("--probe", action="store_true", help="score the frozen probes of an FM run instead (--metrics)")
+    ap.add_argument("--metrics", default=None, help="--probe: a comma list of uprobe,motif,pid,presence (default all)")
+    ap.add_argument("--uprobe", action="store_true", help="the frozen along-wire probe alone: --probe --metrics uprobe")
     ap.add_argument("--out", required=True, help="results JSON (written whole)")
     ap.add_argument("--weights", default=None, choices=("ema", "last", "best"),
                     help="for a run directory (default: last; ema and best read runs from before 2026-11-09)")
@@ -240,14 +248,21 @@ def main(argv=None):
     ap.add_argument("--model-grid", default=None, metavar="WxT",
                     help="the grid the denoiser was trained on, when the evaluated truth (--corpus) is coarser: "
                     "each truth cell is scored on its sub-cells' aggregated predictions")
-    ap.add_argument("--probe-seeds", type=int, default=2, help="--uprobe: fits per arm (seeds seed+k, same rows)")
+    ap.add_argument("--probe-seeds", type=int, default=2, help="--probe: fits per arm (seeds seed+k, same rows)")
     a = ap.parse_args(argv)
 
     common = dict(corpus=a.corpus, max_events=a.max_events, seed=a.seed, n_boot=a.boot)
-    if a.uprobe:
-        if a.fm or a.model_grid:
-            raise SystemExit("--fm and --model-grid are a denoiser's; --uprobe reads an FM run")
-        res = E.evaluate_uprobe(a.run, weights=a.weights or "last", probe_seeds=a.probe_seeds, **common)
+    if a.uprobe and a.metrics:
+        raise SystemExit("--uprobe is --probe --metrics uprobe; give one")
+    if a.metrics and not a.probe:
+        raise SystemExit("--metrics chooses the frozen probes: add --probe")
+    if a.probe or a.uprobe:
+        if a.fm or a.model_grid or a.dump_cells:
+            raise SystemExit("--fm, --model-grid and --dump-cells are a denoiser's; --probe reads an FM run")
+        metrics = ("uprobe",) if a.uprobe else (tuple(x.strip() for x in a.metrics.split(",") if x.strip())
+                                               if a.metrics else None)
+        res = E.evaluate_probe(a.run, metrics=metrics, weights=a.weights or "last", probe_seeds=a.probe_seeds,
+                               presence_q=a.presence_q, empty_frac=a.empty_frac, **common)
     else:
         res = E.evaluate(a.run, weights=a.weights or "last", fm=a.fm, presence_q=a.presence_q,
                          empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells,

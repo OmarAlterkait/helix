@@ -262,10 +262,14 @@ its corpus (`helix.eval.denoise`):
   number over shared event resamples; several files per side are training seeds, paired seed by
   seed; `views` shows whether a pooled difference is carried by one view. It refuses dumps whose
   windows differ.
-- **`uprobe`** (`--uprobe FM_RUN`, `helix.eval.probe`), the one frozen-feature key kept: an
-  MLP on the frozen encoder's features (`FMModel.encode`) predicts the along-wire coordinate,
-  the 3D information one plane lacks. It fits on the first two thirds of the probe events
-  (<= 1M rows) and reports within-(event, plane) R^2 against geometry and raw-input references.
+- **The frozen probes** (`--probe FM_RUN [--metrics ...]`, `helix.eval.probe`): an MLP on the
+  frozen encoder's features (`FMModel.encode`), one implementation, four metrics on one pass --
+  `uprobe` (the along-wire coordinate, the 3D information one plane lacks; within-(event,
+  plane) R^2), `motif` / `pid` (a signal cell's particle class; balanced accuracy) and
+  `presence` (charge in a covered cell; per-cell AP and window LAUC on the denoiser's cells and
+  windows). Each fits on the first two thirds of the probe events (<= 1M rows) and reports the
+  trained encoder against the same architecture untrained, the raw tokenizer inputs and the
+  layout alone, paired. `--uprobe` is `--probe --metrics uprobe`.
 - A run trained at another site is found through `verify.resolve_corpus` and
   `helix.eval.resolve_exp` (or `--corpus` / `--fm`).
 

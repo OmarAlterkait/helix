@@ -1,7 +1,8 @@
 """Evaluating a trained run: one library, one entry point.
 
     python -m helix.eval DENOISER_RUN --out e.json          # the evaluation
-    python -m helix.eval --uprobe FM_RUN --out u.json       # the frozen along-wire probe
+    python -m helix.eval --probe FM_RUN [--metrics uprobe,motif,pid,presence] --out p.json   # frozen probes
+    python -m helix.eval --uprobe FM_RUN --out u.json       # = --probe --metrics uprobe
     python -m helix.eval compare --a A.windows.npz [A2 ...] [--b B.windows.npz ...] --out d.json
     python -m helix.eval FINE_RUN --corpus COARSE_ROOT --model-grid 1x4 --out e.json   # aggregated
     python -m helix.eval subcell --fine FINE_RUN --coarse COARSE_RUN --out s.json      # sub-cell charge
@@ -27,9 +28,14 @@ event is scored, since nothing is fitted here, except one the dataset rejects (i
 planes; recorded under ``rejected``) -- tokenized as its FM run tokenizes
 (:mod:`helix.eval.events`).
 
-``uprobe`` (:mod:`helix.eval.probe`) is the one frozen-feature key kept: the along-wire
-coordinate from a pretrained FM run's encoder, the 3D information a single plane cannot give. It
-fits on the first two thirds of the probe events and scores the rest.
+The frozen probes (:mod:`helix.eval.probe`) read a pretrained FM run's encoder without training
+it: ``uprobe`` (the along-wire coordinate, the 3D information a single plane cannot give),
+``motif`` and ``pid`` (the particle class of a signal cell) and ``presence`` (charge in a covered
+cell, on the denoiser's cells and windows), each beside the same probe on an untrained encoder of
+the same architecture, the raw tokenizer inputs and the layout alone. They fit on the first two
+thirds of the probe events and score the rest. They are back beside the fine-tune because the
+fine-tune cannot see masking (STATUS 11c: every masking arm 0.555-0.561; the along-wire probe
+0.525-0.573).
 
 A run records absolute paths -- its corpus, a denoiser's FM run -- and a run trained at another
 site names paths this one does not have. Both are found here (:func:`helix.data.verify.
@@ -45,7 +51,7 @@ from __future__ import annotations
 import os
 from dataclasses import asdict, dataclass
 
-__all__ = ["Context", "evaluate", "evaluate_subcell", "evaluate_uprobe", "resolve_exp"]
+__all__ = ["Context", "evaluate", "evaluate_probe", "evaluate_subcell", "resolve_exp"]
 
 
 @dataclass
@@ -112,13 +118,14 @@ def _score(run, ds, metric, max_events, log):
     n = len(ds) if not max_events else min(int(max_events), len(ds))
     if not n:
         raise ValueError(f"{run.provenance['run']}: the probe split of the run's corpus is empty")
+    import time
     dev = next(run.model.parameters()).device
-    rejected, k = [], 0
+    rejected, k, t0 = [], 0, time.time()
     for ev in events(ds, run.tokenizer, dev, n, rejected=rejected):
         metric.add(ev)
         k += 1
         if ev.index % 100 == 0 or ev.index + 1 == n:
-            log(f"  event {ev.index + 1}/{n}")
+            log(f"  event {ev.index + 1}/{n} ({time.time() - t0:.0f} s)")
     if rejected:
         log(f"  rejected (truth off its planes, not scored): positions {rejected}")
     return k, rejected, identity(ds)
@@ -200,24 +207,28 @@ def evaluate_subcell(fine, coarse, *, coarse_grid="2x16", weights="last", corpus
     return out
 
 
-def evaluate_uprobe(path, *, weights="last", corpus=None, max_events=None, seed=0, n_boot=200, probe_seeds=2,
-                    device=None, log=print):
-    """The along-wire probe (:class:`helix.eval.probe.UProbe`) of the FM run at ``path``."""
-    from helix.eval.probe import ProbeContext, UProbe, split_events
+def evaluate_probe(path, *, metrics=None, weights="last", corpus=None, max_events=None, seed=0, n_boot=200,
+                   probe_seeds=2, presence_q=25.0, empty_frac=0.05, device=None, log=print):
+    """The frozen probes ``metrics`` (default all, :data:`helix.eval.probe.METRICS`) of the FM run
+    at ``path`` on one pass over its probe events (:class:`helix.eval.probe.Suite`); the untrained
+    arm's encoder is drawn under ``seed``."""
+    from helix.eval.probe import METRICS, ProbeContext, Suite, split_events, untrained_model
     from helix.model.checkpoint import load_run
 
     if int(probe_seeds) < 1:
         raise ValueError(f"probe_seeds={probe_seeds}: a probe arm needs at least one fit")
     run = load_run(path, weights, device=device)
     if run.config["model"].get("type") == "Coeff-Denoise":
-        raise ValueError(f"{path}: a denoiser run; the along-wire probe reads a pretrained FM's encoder")
+        raise ValueError(f"{path}: a denoiser run; the frozen probes read a pretrained FM's encoder")
     ds, cinfo = _corpus(run, corpus)
     n = len(ds) if not max_events else min(int(max_events), len(ds))
-    ctx = ProbeContext(run, run.model, split_events(n), seed, n_boot, int(probe_seeds))
-    log(f"[helix.eval] uprobe {run.provenance['run']} weights={run.provenance['weights']} "
+    ctx = ProbeContext(run, run.model, untrained_model(run, seed), split_events(n), seed, n_boot, int(probe_seeds),
+                       float(presence_q), float(empty_frac))
+    m = Suite(ctx, metrics or METRICS)
+    log(f"[helix.eval] probes {','.join(m.names)} {run.provenance['run']} weights={run.provenance['weights']} "
         f"step={run.provenance['step']} events={n} (fit on {ctx.n_train}) corpus={cinfo['resolved']} ({cinfo['check']})")
-    m = UProbe(ctx)
     n, rejected, ident = _score(run, ds, m, n, log)
     out = _record(run, n, rejected, ident, cinfo, seed, n_boot)
-    out.update(probe_seeds=int(probe_seeds), metrics={"uprobe": m.result()})
+    out.update(probe_seeds=int(probe_seeds), untrained=dict(seed=int(seed), note="the run's architecture, "
+               "random initial weights drawn under this seed"), metrics=m.result())
     return out

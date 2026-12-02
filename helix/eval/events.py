@@ -1,7 +1,7 @@
 """The evaluated events: a run's held-out split, tokenized once, with its cells truth.
 
 Every metric reads the same :class:`Event` objects, so an event is read, tokenized and moved to
-the device once, and its windows (and, for the along-wire probe, the encoder's frozen features)
+the device once, and its windows (and, for the probes, each encoder's frozen features)
 are computed once per event however many metrics use them.
 
 WINDOWS
@@ -77,7 +77,7 @@ class Event:
     band_lengths: np.ndarray
     cell_key: np.ndarray       # per token, the tokenizer's cell key (numpy)
     batch: dict                # the FM's batch (torch, on the device)
-    _feats: object = field(default=None, repr=False)
+    _feats: dict = field(default_factory=dict, repr=False)   # encoder -> its features
     _raw: object = field(default=None, repr=False)
     _truth: tuple = field(default=None, repr=False)         # (seed, truth)
 
@@ -88,7 +88,7 @@ class Event:
 
     def raw_inputs(self):
         """Per token, the tokenizer's own input to the encoder -- ``inp`` and ``occ``
-        (``n_slot`` each), concatenated, float32, cached: what the along-wire probe's ``raw``
+        (``n_slot`` each), concatenated, float32, cached: what the probes' ``raw``
         arm reads in place of encoder features."""
         if self._raw is None:
             import torch
@@ -96,14 +96,15 @@ class Event:
         return self._raw
 
     def features(self, model):
-        """``model.encode(batch)`` (all tokens visible), float32, cached for THAT model: asked
-        for another model's features, the event encodes again rather than return the first's."""
-        if self._feats is None or self._feats[0] is not model:
+        """``model.encode(batch)`` (all tokens visible), float32, cached per model: each encoder
+        (the probes' trained and untrained arms) encodes the event once, and never reads
+        another's features."""
+        if model not in self._feats:
             import torch
             from helix.eval.recon import autocast
             with torch.no_grad(), autocast(self.batch["plane_id"].device):
-                self._feats = (model, model.encode(self.batch).float())
-        return self._feats[1]
+                self._feats[model] = model.encode(self.batch).float()
+        return self._feats[model]
 
     def truth(self, seed):
         """:func:`event_truth` of the event, drawn with ``[seed, index]``, cached."""

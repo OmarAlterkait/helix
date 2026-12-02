@@ -220,15 +220,19 @@ Compare two encoders on identical windows, paired, seed by seed:
 Without `--b`, `--arm presence --arm-b amplitude` gives what the fine-tune adds over the corpus
 gate. Read `views`: a difference carried by one view is not a win.
 
-## 8. uprobe
+## 8. The frozen probes
 
-The frozen along-wire probe of a pretrained FM run (the second key):
+The frozen probe suite of a pretrained FM run (`uprobe`, `motif`, `pid`, `presence`, each with
+the arms geo / trained / untrained / raw; `helix.eval.probe`):
 
     sbatch $EVAL --wrap="HELIX_INTERACTIVE=0 $HELIX_ROOT/scripts/helix_run.sh python -m helix.eval \
-        --uprobe $HELIX_EXP/fm_cooldown --out $HELIX_EXP/fm_cooldown/uprobe.json"
+        --probe $HELIX_EXP/fm_cooldown --out $HELIX_EXP/fm_cooldown/probes.json"
 
-It holds up to 1M rows of features per fit in host memory (~6 GB each, `--probe-seeds` fits per
-arm), so run one evaluation per job.
+`--metrics uprobe,motif` runs a subset; `--uprobe` is `--probe --metrics uprobe`. Measured on
+r2_loc_cool (one A100, 60 events): ~2 s per event (two encoders, four probes) plus ~2 min of
+fits, so ~2.5 h for the 4,113 probe events (uprobe alone took ~35 min). The fit rows of every
+probe are held in host memory until the first scored event (~36 GB at 60 events, ~45 GB expected
+at 4,113, process peak), so run one evaluation per job.
 
 ## 9. Where things are
 

@@ -246,6 +246,75 @@ def activity_class(keys, pos_keys, grid, near=None):
     return out
 
 
+def view_of(keys):
+    """The view (0 U, 1 V, 2 Y) of each cell key."""
+    return (unkey(np.asarray(keys, np.int64))[0] % 3).astype(np.int64)
+
+
+def natural_cells(ev, cfg, seed, presence_q=PRESENCE_Q, empty_frac=EMPTY_FRAC):
+    """The natural covered cells of an event as the per-cell numbers sample them (module
+    docstring): ``(K, ck, cq, cov, sk, scls)`` -- every covered cell (:func:`covered_cells`), the
+    charged cells (``q > presence_q``) and their charge, which of those are covered, the uniform
+    sample of ``empty_frac`` of the uncharged covered cells (drawn with ``[seed, event, 1]``) and
+    its distance strata (:func:`activity_class`). The fine-tuned denoiser and the frozen presence
+    probe (:class:`helix.eval.probe.Presence`) score the same cells."""
+    K = covered_cells(ev, cfg)
+    keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
+    pos = q > presence_q
+    ck, cq = keys[pos], q[pos]
+    ek = K[~np.isin(K, ck)]
+    sk = ek[np.random.default_rng([seed, ev.index, 1]).random(len(ek)) < empty_frac]
+    return K, ck, cq, np.isin(ck, K), sk, activity_class(sk, ck, ev.grid)
+
+
+def detection_hist(cview, clg, sview, scls, slg, empty_frac):
+    """One event's log-odds histograms, ``(3 views, 1 + len(STRATA), bins)`` float32: row 0 the
+    covered charged cells (log-odds ``clg``, views ``cview``, weight 1), then each distance stratum
+    of the sampled uncharged ones (``slg``, ``sview``, ``scls``; weight ``1 / empty_frac``)."""
+    nb, ns = len(LOGIT_CENTERS), 1 + len(STRATA)
+    H = np.bincount((np.asarray(cview) * ns) * nb + np.searchsorted(LOGIT_EDGES, clg, side="right"),
+                    minlength=3 * ns * nb).astype(np.float64)
+    H += np.bincount((np.asarray(sview) * ns + scls) * nb + np.searchsorted(LOGIT_EDGES, slg, side="right"),
+                     minlength=3 * ns * nb) / empty_frac
+    return H.reshape(3, ns, nb).astype(np.float32)
+
+
+#: The per-cell numbers' groups: pooled over views, then each view; and their key suffix.
+GROUPS = (("all", None),) + tuple((VIEWS[v], v) for v in range(3))
+
+
+def _sfx(name):
+    return "" if name == "all" else f"_{name}"
+
+
+def _pick(a, v):
+    return a.sum(0) if v is None else a[v]
+
+
+def detection_ap(h):
+    """The per-cell average precisions of summed histograms ``h`` (:func:`detection_hist`):
+    ``ap`` (against every uncharged cell) and ``ap_<stratum>``, pooled and per view."""
+    r = {}
+    for name, v in GROUPS:
+        hv, t = _pick(h, v), _sfx(name)
+        r[f"ap{t}"] = average_precision(hv[0], hv[1:].sum(0))
+        for j, st in enumerate(STRATA):
+            r[f"ap_{st}{t}"] = average_precision(hv[0], hv[1 + j])
+    return r
+
+
+def prevalence(h):
+    """The AP of an uninformative score for each :func:`detection_ap` key, ``prevalence...``."""
+    r = {}
+    for name, v in GROUPS:
+        hv, t = _pick(h, v), _sfx(name)
+        P = hv[0].sum()
+        r[f"prevalence{t}"] = _ratio(P, P + hv[1:].sum())
+        for j, st in enumerate(STRATA):
+            r[f"prevalence_{st}{t}"] = _ratio(P, P + hv[1 + j].sum())
+    return r
+
+
 def wsummary(x, w=None):
     """``n`` (rows), ``n_w`` (their weight), ``bias`` (the weighted median) and ``resolution``
     ((p84 - p16) / 2) of ``x``; a weighted percentile is the smallest value whose cumulative
@@ -494,11 +563,9 @@ class Denoise:
         win = self._predict(ev, tr["wkey"])
         self.scored.add(ev, tr, {"presence": win[1], "amplitude": amplitude(ev, tr["wkey"])})
 
-        K = covered_cells(ev, cfg)
+        K, ck, cq, cov, sk, scls = natural_cells(ev, cfg, c.seed, pq, f)
         keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
-        pos = q > pq
-        ck, cq = keys[pos], q[pos]
-        cov, kept = np.isin(ck, K), np.isin(ck, ev.coeff_cells)
+        kept = np.isin(ck, ev.coeff_cells)
         y, lg = np.zeros(len(ck), np.float32), np.full(len(ck), UNCOVERED_LOGIT, np.float32)
         qm, sd = np.zeros(len(ck)), np.full(len(ck), np.nan)
         if cov.any():
@@ -507,23 +574,13 @@ class Denoise:
         qp = np.where(cov, Q0 * np.expm1(np.maximum(y.astype(np.float64), 0)), 0.0)
         qm = np.where(cov, qm, 0.0)
         called = cov & (p > CALL_P)
-        cview = (unkey(ck)[0] % 3).astype(np.int64)
+        cview = view_of(ck)
 
-        # a uniform sample of the covered cells without charge
-        ek = K[~np.isin(K, ck)]
-        sk = ek[np.random.default_rng([c.seed, ev.index, 1]).random(len(ek)) < f]
         sy, sl, sqm, ssd = self._predict(ev, sk)
         sq, sp = cell_charge(ev.cells, sk), sigmoid(sl)
-        scls = activity_class(sk, ck, ev.grid)
-        sview = (unkey(sk)[0] % 3).astype(np.int64)
+        sview = view_of(sk)
         sqp = Q0 * np.expm1(np.maximum(sy.astype(np.float64), 0))
-
-        nb, ns = len(LOGIT_CENTERS), 1 + len(STRATA)
-        H = np.bincount((cview[cov] * ns) * nb + np.searchsorted(LOGIT_EDGES, lg[cov], side="right"),
-                        minlength=3 * ns * nb).astype(np.float64)
-        H += np.bincount((sview * ns + scls) * nb + np.searchsorted(LOGIT_EDGES, sl, side="right"),
-                         minlength=3 * ns * nb) / f
-        self.hist.append(H.reshape(3, ns, nb).astype(np.float32))
+        self.hist.append(detection_hist(cview[cov], lg[cov], sview, scls, sl, f))
 
         bc = lambda v, x: np.bincount(v, x, 3)                                    # noqa: E731
         self.sums.append(np.stack([bc(unkey(keys)[0] % 3, q), bc(cview, p * qm), bc(sview, sp * sqm) / f], 1))
@@ -585,19 +642,13 @@ class Denoise:
         out["_windows"] = self.scored.windows()          # popped by the CLI into <out>.windows.npz
         H = np.stack(self.hist).astype(np.float64)       # (events, 3, 1 + strata, bins)
         S = np.stack(self.sums)                          # (events, 3, 3)
-        groups = [("all", None)] + [(VIEWS[v], v) for v in range(3)]
-        sfx = lambda name: "" if name == "all" else f"_{name}"                   # noqa: E731
-        pick = lambda a, v: a.sum(0) if v is None else a[v]                       # noqa: E731
 
         def stat(m):
             m = np.asarray(m, np.float64)
             h, s = np.tensordot(m, H, 1), np.tensordot(m, S, 1)
-            r = {}
-            for name, v in groups:
-                hv, sv, t = pick(h, v), pick(s, v), sfx(name)
-                r[f"ap{t}"] = average_precision(hv[0], hv[1:].sum(0))
-                for j, st in enumerate(STRATA):
-                    r[f"ap_{st}{t}"] = average_precision(hv[0], hv[1 + j])
+            r = detection_ap(h)
+            for name, v in GROUPS:
+                hv, sv, t = _pick(h, v), _pick(s, v), _sfx(name)
                 r[f"ece{t}"] = hist_calibration(hv[0], hv[1:].sum(0))["ece"]
                 r[f"closure{t}"] = _ratio(sv[1] + sv[2], sv[0])
                 r[f"closure_on_empty{t}"] = _ratio(sv[2], sv[0])
@@ -605,23 +656,17 @@ class Denoise:
 
         b = bootstrap(stat, len(H), c.n_boot, c.seed, level=level)
         tot = H.sum(0)
-        det = {k: v for k, v in b.items() if k.startswith("ap")}
-        for name, v in groups:
-            hv, t = pick(tot, v), sfx(name)
-            P = hv[0].sum()
-            det[f"prevalence{t}"] = _ratio(P, P + hv[1:].sum())
-            for j, st in enumerate(STRATA):
-                det[f"prevalence_{st}{t}"] = _ratio(P, P + hv[1 + j].sum())
+        det = dict({k: v for k, v in b.items() if k.startswith("ap")}, **prevalence(tot))
 
         calib = dict(population="natural covered cells, importance-weighted",
-                     raw={name: hist_calibration(pick(tot, v)[0], pick(tot, v)[1:].sum(0)) for name, v in groups},
-                     ece={name: b[f"ece{sfx(name)}"] for name, _ in groups})
+                     raw={name: hist_calibration(_pick(tot, v)[0], _pick(tot, v)[1:].sum(0)) for name, v in GROUPS},
+                     ece={name: b[f"ece{_sfx(name)}"] for name, _ in GROUPS})
 
         chg = {k: np.concatenate(v) for k, v in self.chg.items()}
         emp = {k: np.concatenate(v) for k, v in self.emp.items()}
         charge = charge_tables(chg, emp, 1.0 / self.empty_frac, self.presence_q)
-        for name, _ in groups:
-            t = sfx(name)
+        for name, _ in GROUPS:
+            t = _sfx(name)
             charge[name]["closure"] = dict(pooled=b[f"closure{t}"], on_empty=b[f"closure_on_empty{t}"])
         out["cells"] = dict(n_events=len(H), n_charged=int(len(chg["q"])), presence_q=self.presence_q,
                             q_floor=self.presence_q, call_p=CALL_P, empty_frac=self.empty_frac,

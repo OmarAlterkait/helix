@@ -3,7 +3,8 @@
 Where HELIX stands (2026-11-16): what exists, the decisions in force, what is open. History
 is in git (`docs/DECISIONS.md` and `TODO.md` up to a550748) and in the tags `archive-2026-11`
 (design notes and study records, `git show archive-2026-11:docs/archive/<NAME>.md`) and
-`eval-probes-final` (the frozen floor / labels probes, removed).
+`eval-probes-final` (the frozen floor / labels probes; labels and a frozen presence probe are back
+in the probe suite, row 21).
 
 ## Current state
 
@@ -66,9 +67,9 @@ uprobe (frozen, along-wire R^2): `fm_cooldown` 0.534; NERSC arms 0.445 (2.2e-3) 
 | 16 | No in-training evaluation, no `model_best`, no EMA; the weight is `model/last` | val loss ranks representations at 0.15; EMA and cooldown `last` fine-tune the same (0.530 +- 0.003) | a task where val loss agrees with the fine-tune |
 | 17 | Configs are world-size-free; batch = rank count, one event per rank | the FM has no event separation | multi-event batching |
 | 18 | Event cap 1.2M coefficients, a guard not a filter | the largest d1m event needs 13.9 GB in a d768 step | a busier corpus |
-| 19 | The primary encoder evaluation is the ft_eval fine-tune, keyed on LAUC (efficiency averaged over log FPR 1e-3..1e-1, view-mean) for clear and crowded@near at 0.1-0.2 MeV; per-view curves and eff@1% always reported | an MAE is pretrained to be fine-tuned; frozen probes measured their own extrapolation | the from-scratch arm landing close (then 256 / 64 labels) |
+| 19 | The primary encoder evaluation is the ft_eval fine-tune, keyed on LAUC (efficiency averaged over log FPR 1e-3..1e-1, view-mean) for clear and crowded@near at 0.1-0.2 MeV; per-view curves and eff@1% always reported. It is not the only key: it cannot see masking (11c: all four masking arms 0.555-0.561), so recipes are also judged on the frozen probe suite (21) | an MAE is pretrained to be fine-tuned; frozen probes measured their own extrapolation | the from-scratch arm landing close (then 256 / 64 labels) |
 | 20 | Backgrounds uniform in area with >= 1 kept coefficient; thresholds per view | kept-weighted far windows biased every arm; pooled thresholds ran Y at 2-3% | none |
-| 21 | uprobe stays as the second, frozen key | the only frozen key that ordered pretraining arms; it measures 3D information | the fine-tune key validated against it |
+| 21 | The frozen probe suite is back beside the fine-tune (2026-12-02, `python -m helix.eval --probe FM_RUN`): uprobe, motif, pid (balanced accuracy) and presence (per-cell AP and window LAUC on the denoiser's cells and windows), each with arms trained / untrained (same architecture, random init) / raw / geo and paired `d_over_<ref>`. `--uprobe` = `--probe --metrics uprobe`, its numbers unchanged | the fine-tune cannot see masking (11c: 0.555-0.561 for all four arms) while the frozen along-wire probe separated them 0.525-0.573; motif / pid had separated layout / raw / trained on fm_cooldown (0.29 / 0.50 / 0.80, 0.24 / 0.43 / 0.65) before they were removed in 8946ba3 for one key, not for being wrong. The untrained arm, never measured before, separates what pretraining learned from what architecture + probe give | a probe whose trained - untrained difference does not order arms the fine-tune or another probe orders |
 | 22 | Comparisons are paired (`compare`), seed-averaged, read per view | a pooled gain carried by one view is not a win | none |
 | 23 | Presence is q > 25 e- everywhere | it is the truth's own cut | a truth with a lower cut |
 | 24 | Train and score on cells-3 `q` as built, recording `q_cut` (user decision) | re-simulating is expensive | r1: complete truth gave +0.035-0.05 detection; re-simulate if that matters |
