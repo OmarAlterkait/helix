@@ -33,6 +33,7 @@ class Head:
         self.occ_head = torch.nn.Linear(D, NS).double()
         self.val_head = torch.nn.Linear(D, NS * K).double()
         self.bin_edges = torch.tensor([[-1e18, 0.0, 1e18]]).double()
+        self.slot_band = torch.zeros(NS, dtype=torch.long)       # band tokens (FMModel.slot_band)
 
 
 def _outcomes():

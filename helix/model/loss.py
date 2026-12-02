@@ -59,7 +59,7 @@ def bucketize_bins(tgt, band_id, edges, K):
     return binid.clamp(0, K - 1)
 
 
-def losses_cat(occ, logits, B, tok_mask, edges):
+def losses_cat(occ, logits, B, tok_mask, edges, slot_band=None):
     """The masked slots' negative log-likelihood, over the dense grid: ``(occ_nats, val_nats, n)``.
 
     A slot's outcome is "empty" or (occupied, bin k), so its likelihood is ``1 - p`` or ``p * q_k``
@@ -69,12 +69,18 @@ def losses_cat(occ, logits, B, tok_mask, edges):
     (Dividing each term by its own count -- all slots, occupied slots -- before adding is the
     likelihood of nothing: it weights occupancy by the occupancy rate, ~0.1.)
 
-    logits (n_cells, n_slot, K); edges (n_band, K+1) per-band bin boundaries in tgt (asinh) space."""
+    logits (n_cells, n_slot, K); edges (n_band, K+1) per-band bin boundaries in tgt (asinh) space;
+    ``slot_band`` (n_slot,) the model's (:attr:`helix.model.tokenize.PatchConfig.slot_band`), None
+    for band tokens. A slot's value is binned with the edges of band ``band_id + slot_band``: the
+    token's band in a band token, the slot's own in a merged one (whose ``band_id`` is 0) --
+    binning a merged token by ``band_id`` alone bins every slot with A4's edges and trains
+    without failing."""
     valid, occ_t, tgt = B["valid"], B["occ"], B["tgt"]         # dense (n_cells, n_slot)
     mrow = tok_mask[:, None]
     bce_e = F.binary_cross_entropy_with_logits(occ, occ_t, reduction="none")
     K = logits.shape[-1]
-    binid = bucketize_bins(tgt, B["band_id"], edges, K)        # (n_cells, n_slot)
+    band = B["band_id"][:, None] + (0 if slot_band is None else slot_band[None, :])
+    binid = bucketize_bins(tgt, band, edges, K)                # (n_cells, n_slot)
     ce_e = F.cross_entropy(logits.reshape(-1, K), binid.reshape(-1), reduction="none").view_as(tgt)
     act = occ_t.bool() & valid & mrow
     return (bce_e * (mrow & valid)).sum(), (ce_e * act).sum(), act.sum()
@@ -96,8 +102,8 @@ def cat_head_sparse(model, feat, B, rows):
     if ci.numel() == 0:
         return bce, feat.sum() * 0, n
 
-    binid = bucketize_bins(tgt[ci, si][:, None], B["band_id"][rows][ci],
-                           model.bin_edges, K).squeeze(1)
+    band = B["band_id"][rows][ci] + model.slot_band[si]        # each pair's band (losses_cat)
+    binid = bucketize_bins(tgt[ci, si][:, None], band, model.bin_edges, K).squeeze(1)
     # Group by slot so one GEMM covers every pair sharing a val_head row block.
     o = torch.argsort(si)
     ci_s, bin_s = ci[o], binid[o]

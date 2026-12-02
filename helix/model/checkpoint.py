@@ -171,6 +171,8 @@ def load_run(path, weights="last", *, device=None, fm=None):
 
     model = build_model(config)
     model.load_state_dict(sd, strict=True)
+    tokenizer = tokenizer_config(config)
+    getattr(model, "fm", model).check_tokenizer(tokenizer)          # a denoiser's encoder is an FM
     if hasattr(model, "bin_edges") and not torch.isfinite(model.bin_edges).all():
         raise ValueError(f"{wfile}: its bin_edges are unset -- these weights cannot be scored")
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -187,7 +189,7 @@ def load_run(path, weights="last", *, device=None, fm=None):
                             dataset_name=train.get("dataset_name"), holdout=train.get("holdout"),
                             identity=last.get("corpus")),
                 code={k: last.get(k) for k in ("helix", "pimm", "pimm_data")}, links=len(links))
-    return Run(model=_frozen(model, dev), tokenizer=tokenizer_config(config), config=config, provenance=prov)
+    return Run(model=_frozen(model, dev), tokenizer=tokenizer, config=config, provenance=prov)
 
 
 def _frozen(model, device):

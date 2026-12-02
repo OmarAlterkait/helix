@@ -419,6 +419,35 @@ def test_init_warm_starts_from_a_runs_last_and_is_not_reread(tmp_path):
     assert model_config(cool) == model_config(_config())
 
 
+@pimm_required
+@pytest.mark.parametrize("arm", ("fm_merged", "fm_pw8"))
+def test_a_pilot_arm_and_its_cooldown_read_one_tokenizer(arm):
+    """A pilot arm states its tokenizer in its stable config and again in its cooldown's (a list
+    entry, which neither a base nor a key=value override can change), and its model's slot count
+    and per-slot band from it. All agree -- as FMTrainer (``check_tokenizers``) and Coeff-FM's
+    ``init`` check at run time -- and the cooldown starts from the arm's own stable run."""
+    from pimm.utils.config import Config
+
+    from helix.integrations.pimm.trainer import check_tokenizers
+    from helix.model import build_fm
+    from helix.paths import SiteError
+
+    d = pathlib.Path(CONFIG).parent
+    try:
+        stable, cool = (Config.fromfile(str(d / f"{n}.py")) for n in (arm, f"{arm}_cooldown"))
+    except (SiteError, FileNotFoundError) as exc:
+        pytest.skip(f"config needs a root this site does not configure: {exc}")
+    toks = [[t["cfg"] for t in c.data["train"]["transform"] if t["type"] == "CoeffTokenize"]
+            for c in (stable, cool)]
+    assert len(toks[0]) == 1 and toks[0] == toks[1]
+    assert pathlib.Path(cool.model["init"]).name == arm and cool.data["train"]["max_len"]
+    for c in (stable, cool):
+        m = build_fm(dict(n_slot=c.model["n_slot"], slot_band=c.model["slot_band"],
+                          n_band=c.model["n_band"], n_plane=6, n_bins=8, d=32, blocks=1,
+                          dec_blocks=1, heads=2))
+        check_tokenizers(c.data, m)
+
+
 def test_training_runs_a_pinned_pimm():
     """A site that pins pimm names a full commit, and scripts/submit.sh refuses any other HEAD or a
     dirty checkout at HELIX_PIMM_ROOT. Where that checkout is reachable, it IS at the pin."""

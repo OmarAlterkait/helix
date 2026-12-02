@@ -71,8 +71,10 @@ class FMTrainer(Trainer):
         """
         check_world(self.cfg, comm.get_world_size())
         # Before the loader is built (the only one: evaluate=False builds no val/test loader).
-        if resolve_tokenizer(self.cfg.data, getattr(unwrap_model(self.model), "tokenizer", None)):
-            self.logger.info(f"tokenizer from the model's FM run: {unwrap_model(self.model).tokenizer}")
+        core = unwrap_model(self.model)
+        if resolve_tokenizer(self.cfg.data, getattr(core, "tokenizer", None)):
+            self.logger.info(f"tokenizer from the model's FM run: {core.tokenizer}")
+        check_tokenizers(self.cfg.data, getattr(core, "fm", core))      # the denoiser's encoder is an FM
         return super().build_train_loader()
 
     def build_optimizer(self):
@@ -179,6 +181,17 @@ def resolve_tokenizer(data, tokenizer):
                 t["cfg"] = asdict(tokenizer)
                 hit = True
     return hit
+
+
+def check_tokenizers(data, fm):
+    """``fm.check_tokenizer`` for every ``CoeffTokenize`` of ``data`` (every split): a model and a
+    tokenizer are stated separately in a config, and a merged tokenizer under a band-token model
+    would bin every value with A4's edges without failing."""
+    from helix.model.tokenize import patch_config
+    for split in (data or {}).values():
+        for t in (split.get("transform") or []) if isinstance(split, dict) else []:
+            if isinstance(t, dict) and t.get("type") == "CoeffTokenize":
+                fm.check_tokenizer(patch_config(t.get("cfg")))
 
 
 @SCHEDULERS.register_module()

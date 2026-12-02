@@ -105,7 +105,7 @@ def cell_inputs(keys, cell_key, band_lengths, cfg, grid):
     (:mod:`helix.eval`) and the trainable denoising head (:mod:`helix.model.denoise`) both read
     exactly this, so a frozen and a fine-tuned number differ only in what was trained.
     """
-    nb, pw, pt = cfg.n_bands, cfg.pw, cfg.pt
+    nb, pw = cfg.n_bands, cfg.pw
     xp, keys, g, w, t, pc = _place(keys, band_lengths, cfg, grid)
     idx = _rows(xp, cell_key)(pc)
     dec = [float(1 << int(v)) for v in cfg.lev]
@@ -115,7 +115,7 @@ def cell_inputs(keys, cell_key, band_lengths, cfg, grid):
     offs = []
     for b in range(nb):
         tau = tf / dec[b] - cfg.delta[b]
-        offs += [wo, (tau / pt) % 1.0]
+        offs += [wo, ((tau + cfg.shift[b]) / cfg.n_tau[b]) % 1.0]
     aux = xp.concat([xp.astype(idx >= 0, xp.float32), _fourier(xp.astype(xp.stack(offs, 1), xp.float32), xp)], 1)
     return idx, aux
 

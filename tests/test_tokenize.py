@@ -1,4 +1,4 @@
-"""helix.model.tokenize: rows to tokens and back, and the cell key and event-name hash it packs
+"""helix.model.tokenize: rows to tokens, and the cell key and event-name hash it packs
 (regressions that once produced a wrong number without failing)."""
 import os
 import hashlib
@@ -8,9 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from helix.model.tokenize import assemble, PatchConfig
-from helix.model.tokenize import (assemble, detokenize,
-                            PatchConfig, sigma_for_rows)
+from helix.model.tokenize import (assemble, PatchConfig, sigma_for_rows, tick_of_tau,
+                                  unpack_cell_key)
 
 
 # ---- rows to tokens ----------------------------------------------------------------------
@@ -301,26 +300,17 @@ def test_to_fm_supplies_every_key_the_model_gathers():
     np.testing.assert_allclose(B2["wirefeat"][:, 0], tok["cell_wire"] / 512.0, rtol=1e-6)
 
 
-# ---- tokens back to rows -----------------------------------------------------------------
-
-# The tokenizer must be invertible.
-#
-# `assemble` maps coefficient rows to a (cell, slot) grid. Until now there was no
-# way back, so nothing could turn model output into coefficients — which is the
-# first step of every reconstruction metric (tokens -> rows -> iDWT -> charge).
-# helix owns both directions: splitting a transform from its inverse across repos
-# would put half the representation in pimm.
-#
-# `detokenize` is the exact inverse (occupancy known); a round trip through it pins
-# `assemble`'s geometry from the other side.
+# ---- every coefficient in exactly one (token, slot) ------------------------------------------
 
 GIDS = np.array([0, 1, 2, 4, 5], np.int32)          # deliberately NON-contiguous
-# Deliberately NOT multiples of pw=16 / pt=8: partial blocks at the edges are
-# what make `valid` non-trivial. With round dimensions every slot is valid and
-# the respect_valid test silently proves nothing.
+# Deliberately NOT multiples of pw / pt / tt: partial blocks at the edges are what make `valid`
+# non-trivial. With round dimensions every slot is valid and the validity check proves nothing.
 N_WIRES = np.array([70, 65, 50, 63, 45], np.int32)
 BAND_LENGTHS = np.array([20, 18, 33, 70, 130], np.int64)
 CFG = PatchConfig()   # what every helix config trains
+MERGED = PatchConfig(pw=8, tt=32)
+#: band tokens (today's and the 8-wire control) and merged tokens
+GEOMETRIES = (CFG, PatchConfig(pw=8), MERGED)
 
 
 def _inv_rows(seed=0, n=400):
@@ -346,74 +336,42 @@ def _norm_sigma():
     return np.linspace(1.0, 4.0, len(GIDS) * 5, dtype=np.float32).reshape(len(GIDS), 5)
 
 
-def _sorted(d):
-    k = np.stack([d["band"], d["plane_gid"], d["wire"], d["tau"]]).astype(np.int64)
-    return np.lexsort(k[::-1])
-
-
-def test_round_trip_recovers_every_coordinate():
-    band, gid, wire, tau, val = _inv_rows()
-    ns = _norm_sigma()
+@pytest.mark.parametrize("cfg", GEOMETRIES, ids=("band16", "band8", "merged8x32"))
+def test_every_coefficient_lands_in_exactly_one_token_slot(cfg):
+    """Each coefficient's (cell, slot) is distinct (assemble's duplicate check), valid, holds its
+    value, and gives back its (gid, band, wire, tau) through the geometry stated here from the
+    cell key and the slot -- band and merged tokens alike. A merged token's coefficients of every
+    band lie within its tick range (to the shift's rounding): without the per-band shift A4 and D4
+    at the same tau sit 48 ticks apart, and the token would mix places."""
+    band, gid, wire, tau, val = _inv_rows(n=2000)
     tok = assemble(band, gid, wire, tau, val, gids=GIDS, n_wires=N_WIRES,
-                   band_lengths=BAND_LENGTHS, norm_sigma=ns, cfg=CFG)
-    back = detokenize(tok, gids=GIDS, norm_sigma=ns, cfg=CFG)
+                   band_lengths=BAND_LENGTHS, norm_sigma=_norm_sigma(), cfg=cfg)
+    cell, slot = tok["cell"], tok["slot"]
+    assert tok["occ"].shape == (tok["n_cells"], cfg.n_slot) and slot.max() < cfg.n_slot
+    assert int(tok["occ"].sum()) == len(band)                         # one slot each, no two shared
+    assert tok["valid"][cell, slot].all()
+    np.testing.assert_array_equal(tok["inp"][cell, slot], tok["val"])
 
-    assert len(back["band"]) == len(band)
-    o = np.lexsort(np.stack([band, gid, wire, tau])[::-1])
-    g = _sorted(back)
-    np.testing.assert_array_equal(back["band"][g], band[o].astype(np.uint8))
-    np.testing.assert_array_equal(back["plane_gid"][g], gid[o].astype(np.int32))
-    np.testing.assert_array_equal(back["wire"][g], wire[o].astype(np.int32))
-    np.testing.assert_array_equal(back["tau"][g], tau[o].astype(np.int32))
+    g, bf, wb, tb = (np.asarray(a) for a in unpack_cell_key(tok["cell_key"][cell]))
+    S = cfg.wire_slots
+    b = bf + np.asarray(cfg.slot_band)[slot]
+    i = slot % S - np.asarray(cfg.slot_off)[b]
+    n_tau = np.asarray(cfg.n_tau)[b]
+    assert ((i >= 0) & (i < n_tau)).all()
+    np.testing.assert_array_equal(g, gid)
+    np.testing.assert_array_equal(b, band)
+    np.testing.assert_array_equal(wb * cfg.pw + slot // S, wire)
+    np.testing.assert_array_equal(tb * n_tau + i - np.asarray(cfg.shift)[b], tau)
 
-
-def test_round_trip_recovers_values():
-    """arcsinh/sinh in float32 — exact to rounding, not bit-identical."""
-    band, gid, wire, tau, val = _inv_rows(seed=3)
-    ns = _norm_sigma()
-    tok = assemble(band, gid, wire, tau, val, gids=GIDS, n_wires=N_WIRES,
-                   band_lengths=BAND_LENGTHS, norm_sigma=ns, cfg=CFG)
-    back = detokenize(tok, gids=GIDS, norm_sigma=ns, cfg=CFG)
-    o = np.lexsort(np.stack([band, gid, wire, tau])[::-1])
-    np.testing.assert_allclose(back["value"][_sorted(back)], val[o], rtol=1e-5, atol=1e-4)
-
-
-def test_non_contiguous_gids_survive_the_round_trip():
-    """gid 3 is absent. norm_sigma is row-indexed by POSITION in gids, so a
-    naive norm_sigma[gid] would denormalise against the wrong plane."""
-    band, gid, wire, tau, val = _inv_rows(seed=5)
-    assert 3 not in set(gid.tolist())
-    ns = _norm_sigma()
-    tok = assemble(band, gid, wire, tau, val, gids=GIDS, n_wires=N_WIRES,
-                   band_lengths=BAND_LENGTHS, norm_sigma=ns, cfg=CFG)
-    back = detokenize(tok, gids=GIDS, norm_sigma=ns, cfg=CFG)
-    assert set(back["plane_gid"].tolist()) <= set(GIDS.tolist())
-    o = np.lexsort(np.stack([band, gid, wire, tau])[::-1])
-    np.testing.assert_allclose(back["value"][_sorted(back)], val[o], rtol=1e-5, atol=1e-4)
-
-
-def test_dropped_bands_are_not_resurrected():
-    """assemble keeps band < n_bands; the inverse must not invent the rest."""
-    band, gid, wire, tau, val = _inv_rows(seed=7)
-    band = band.copy(); band[:50] = CFG.n_bands          # D1: dropped
-    ns = _norm_sigma()
-    tok = assemble(band, gid, wire, tau, val, gids=GIDS, n_wires=N_WIRES,
-                   band_lengths=BAND_LENGTHS, norm_sigma=ns, cfg=CFG)
-    back = detokenize(tok, gids=GIDS, norm_sigma=ns, cfg=CFG)
-    assert int(back["band"].max()) < CFG.n_bands
-    assert len(back["band"]) == int((band < CFG.n_bands).sum())
-
-
-def test_dead_wire_augmentation_is_not_invertible():
-    """dead_frac deliberately destroys input; the inverse must not pretend
-    otherwise. Documented rather than silently lossy."""
-    band, gid, wire, tau, val = _inv_rows(seed=17)
-    ns = _norm_sigma()
-    tok = assemble(band, gid, wire, tau, val, gids=GIDS, n_wires=N_WIRES,
-                   band_lengths=BAND_LENGTHS, norm_sigma=ns, cfg=CFG,
-                   dead_frac=0.5, rng=np.random.default_rng(0))
-    back = detokenize(tok, gids=GIDS, norm_sigma=ns, cfg=CFG)
-    assert len(back["band"]) < len(band)
+    # every coefficient lies in its token's tick range: half the band-0 span around cell_t, plus
+    # (merged) the 4 ticks between the bands' rounded shifts (A4/D4 -6.1, D3/D2 -2 ticks)
+    tick = tick_of_tau(tau, gid, band, cfg)
+    b0 = tok["cell_band"][cell]
+    half = np.asarray(cfg.n_tau)[b0] * (1 << np.asarray(cfg.lev))[b0] / 2
+    slack = 4.1 if cfg.tt else 0.0
+    assert (np.abs(tick - tok["cell_t"][cell]) <= half + slack + 1e-3).all()
+    if cfg.tt:
+        assert (tok["cell_band"] == 0).all()
 
 
 def test_pixel_cells_agrees_with_assemble():

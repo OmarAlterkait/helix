@@ -198,11 +198,15 @@ def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
     FW, FT = grid.fw, grid.ft
     nwc = -(-cfg.pw // FW)
     cand = []
+    # A merged token's key names band 0: its span is band 0's, which the others' match to the
+    # few ticks of the shift's rounding, well inside the +-1 cell margin.
     for band in xp.numpy(xp.unique(b)).tolist():
         s = b == band
         gg = g[s]
-        lo = tick_of_tau(xp.astype(tb[s] * cfg.pt, xp.float64) - 0.5, gg, xp.full(tuple(gg.shape), band, xp.int64), cfg)
-        nt = int(np.ceil(cfg.pt * (1 << int(cfg.lev[band])) / FT)) + 3      # the span, +-1 cell
+        n = cfg.n_tau[band]
+        lo = tick_of_tau(xp.astype(tb[s] * n - cfg.shift[band], xp.float64) - 0.5, gg,
+                         xp.full(tuple(gg.shape), band, xp.int64), cfg)
+        nt = int(np.ceil(n * (1 << int(cfg.lev[band])) / FT)) + 3      # the span, +-1 cell
         ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
         fw0 = wb[s] * cfg.pw // FW
         cand.append(fkey(gg[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],

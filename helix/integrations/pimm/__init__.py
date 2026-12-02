@@ -74,7 +74,9 @@ class CoeffFM:
         model = build_coeff_fm(bins=bins, **cfg)
         if init:
             from helix.model.checkpoint import load_run
-            model.load_state_dict(load_run(init, device="cpu").model.state_dict(), strict=True)
+            run = load_run(init, device="cpu")
+            model.check_tokenizer(run.tokenizer)    # a cooldown reads tokens as its stable run did
+            model.load_state_dict(run.model.state_dict(), strict=True)
         return model
 
 

@@ -229,6 +229,71 @@ def test_losses_cat_uses_this_function():
         "losses_cat did not route through bucketize_bins; the test pins a copy"
 
 
+# ---- merged tokens: each slot binned with its own band's edges ---------------------------
+
+def _tokens(cfg):
+    """The same coefficient rows (every band, two planes) tokenized under ``cfg``, as a batch."""
+    from helix.model.tokenize import assemble
+    rng = np.random.default_rng(4)
+    lens = np.array([40, 40, 80, 160])
+    rows = {(int(b), int(g), int(w), int(rng.integers(0, lens[b])))
+            for b, g, w in zip(rng.integers(0, 4, 3000), rng.integers(0, 2, 3000), rng.integers(0, 40, 3000))}
+    band, gid, wire, tau = (np.array(c, np.int64) for c in zip(*sorted(rows)))
+    raw = (rng.standard_normal(len(band)) * 8).astype(np.float32)
+    tok = assemble(band, gid, wire, tau, raw, gids=np.array([0, 1]), n_wires=np.array([40, 40]),
+                   band_lengths=lens, norm_sigma=np.ones((2, 4), np.float32), cfg=cfg)
+    B = {k: torch.as_tensor(tok[k]) for k in ("occ", "tgt", "valid", "cell", "slot", "band", "val")}
+    B["band_id"] = torch.as_tensor(tok["cell_band"])
+    return B
+
+
+def _perfect_logits(B, e):
+    """Logits that put all the mass on each coefficient's true bin under its OWN band's edges."""
+    n_cells, n_slot = B["occ"].shape
+    want = torch.stack([torch.bucketize(v, e[b, 1:-1].contiguous(), right=True)
+                        for v, b in zip(B["val"], B["band"])]).clamp(0, K - 1)
+    L = torch.full((n_cells, n_slot, K), -30.0)
+    L[B["cell"], B["slot"], want] = 30.0
+    return L
+
+
+@pytest.mark.parametrize("merged", (False, True), ids=("band", "merged"))
+def test_every_coefficients_bin_is_its_own_bands_under_band_and_merged_tokens(merged):
+    """Under band tokens and merged ones alike, every coefficient is binned with its own band's
+    edges, through both shipped losses (the dense ``losses_cat`` and the training path
+    ``cat_head_sparse``): logits that are certain of each coefficient's own-band bin cost ~0 nats.
+    Binning a merged token by ``band_id`` alone (``slot_band`` dropped) bins every slot with A4's
+    edges, which this would see -- the control at the end."""
+    from types import SimpleNamespace
+    from helix.model.loss import cat_head_sparse
+    from helix.model.tokenize import PatchConfig
+    cfg = PatchConfig(pw=8, tt=32) if merged else PatchConfig()
+    B = _tokens(cfg)
+    e = _edges()
+    L = _perfect_logits(B, e)
+    n_cells, n_slot = B["occ"].shape
+    sb = torch.as_tensor(cfg.slot_band)
+    all_rows = torch.ones(n_cells, dtype=torch.bool)
+
+    _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e, slot_band=sb)
+    assert int(n) == len(B["val"]) and float(val) < 1e-6 * int(n)
+
+    # cat_head_sparse reads its logits off val_head: one-hot features, one row per cell
+    head = torch.nn.Linear(n_cells, n_slot * K)
+    with torch.no_grad():
+        head.weight.copy_(L.reshape(n_cells, -1).T)
+        head.bias.zero_()
+    occ_head = torch.nn.Linear(n_cells, n_slot)
+    model = SimpleNamespace(n_slot=n_slot, n_bins=K, readout_mult=1.0, bin_edges=e, slot_band=sb,
+                            occ_head=occ_head, val_head=head)
+    _, val, n = cat_head_sparse(model, torch.eye(n_cells), B, torch.arange(n_cells))
+    assert int(n) == len(B["val"]) and float(val) < 1e-6 * int(n)
+
+    if merged:                                     # the control: band_id alone is wrong here
+        _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e)
+        assert float(val) > 1.0 * int(n)
+
+
 # ---- the categorical head's bin centroids ------------------------------------------------
 
 # ``bin_centroids_ratio``: per bin, E[raw/sigma | bin] in LINEAR space -- an expectation of sinh,

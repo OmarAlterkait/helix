@@ -161,12 +161,18 @@ class FMModel(nn.Module):
     ``sinh(inp) / S`` (``inp`` is ``asinh(v / sigma)``, so this is the coefficient in noise units,
     uncompressed) beside ``inp`` and ``occ``. Its ``n_slot`` input columns start at zero and every
     other weight is drawn as at S = 0, so a new model computes what the S = 0 model of the same
-    seed does until training moves them. 0 (the default) is the model without it."""
+    seed does until training moves them. 0 (the default) is the model without it.
+
+    ``slot_band`` (n_slot,): the tokenizer's :attr:`~helix.model.tokenize.PatchConfig.slot_band`,
+    the band whose bin edges each slot's value is binned with on top of its token's ``band_id``
+    (:func:`helix.model.loss.losses_cat`); None (all zeros) is band tokens. A model config states
+    it, so a run reads back with it; :meth:`check_tokenizer` refuses a tokenizer it does not
+    match."""
 
     def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
                  heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
                  mup=False, d_base=128, wire_rope=True, qk_norm=False,
-                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0):
+                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0, slot_band=None):
         super().__init__()
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
@@ -177,6 +183,11 @@ class FMModel(nn.Module):
         # attention pairs (the triangulation pairs). Wire identity still enters via FiLM.
         self.wire_rope = wire_rope
         self.rope_split, self.gp, self.gd = rope_split, gp, gd
+        # Not persistent: the model config states it (a checkpoint from before it existed loads).
+        sb = torch.zeros(n_slot, dtype=torch.long) if slot_band is None else torch.as_tensor(slot_band, dtype=torch.long)
+        if sb.shape != (n_slot,) or int(sb.min()) < 0 or int(sb.max()) >= n_band:
+            raise ValueError(f"slot_band {tuple(sb.shape)} must be (n_slot={n_slot},) bands in [0, {n_band})")
+        self.register_buffer("slot_band", sb, persistent=False)
         # PERSISTENT. These are training-set statistics that inference is
         # WRONG without — the BatchNorm running_mean/running_var case, not
         # the causal-mask case. `persistent=False` is for tensors __init__
@@ -500,6 +511,16 @@ class FMModel(nn.Module):
             assert v.shape == (self.bin_edges.shape[0], self.n_bins), \
                 f"{nm} {tuple(v.shape)} != {(self.bin_edges.shape[0], self.n_bins)}"
             getattr(self, nm).copy_(v.to(self.bin_edges.device))
+        return self
+
+    def check_tokenizer(self, cfg):
+        """Refuse a tokenizer (a ``PatchConfig``) whose tokens this model does not read: another
+        slot count, or another band per slot. The second would not fail by itself -- every value
+        would be binned with another band's edges."""
+        if self.n_slot != cfg.n_slot or self.slot_band.tolist() != list(cfg.slot_band):
+            raise ValueError(f"the tokenizer {cfg} does not match this model (n_slot {self.n_slot}, "
+                             f"slot_band {self.slot_band.tolist()[:16]}...): build the model with "
+                             f"n_slot=cfg.n_slot, slot_band=cfg.slot_band")
         return self
 
     def make_mask(self, B, ratio=None, mode=None, n_planes=None, gen=None):
