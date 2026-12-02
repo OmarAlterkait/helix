@@ -13,7 +13,7 @@ helix.build: event loop -> TPCChain (gate, DWT, threshold) / OpticalChain -> Sha
 scripts/corpus.sh: plan -> calibrate norm_sigma -> build, as Slurm arrays
         v
 corpus root  <run>/sim_wire_coeff_NNNN.h5   noisy coefficients        helix-coeff-2
-             <run>/sim_wire_cells_NNNN.h5   simulation truth          helix-cells-3  (scripts/build_truth.py)
+             <run>/sim_wire_cells_NNNN.h5   simulation truth          helix-cells-4  (scripts/build_truth.py)
              <run>/<ds>_optical_NNNN.h5     optical streams           helix-optical-2
              _calib/ CHUNKS.txt RUNS.txt <run>.npy norm_sigma_global.npy
         v
@@ -138,15 +138,18 @@ rows following the POSITION of a gid in `gids`. `sigma_threshold` (per event, de
 set) and `norm_sigma` (per corpus, normalises) are different tables. `provenance_json` records
 the helix `git` commit and `git_dirty`.
 
-**`helix-cells-3`** (`helix/data/cells.py`): simulation truth on a cell grid the file records
-(`/config` `grid_fw`, `grid_ft`; the d1m truth is 2 wires x 16 ticks, a finer one sums to it
+**`helix-cells-4`** (`helix/data/cells.py`): simulation truth on a cell grid the file records
+(`/config` `grid_fw`, `grid_ft`; 2 wires x 16 ticks by default, a finer one sums to it
 exactly), one `{name}_cells_<k>.h5` per coeff shard (same events and order, `/ident` copied),
-built by `scripts/build_truth.py` from the campaign's `hits`, `step` and pysupera `labl`.
+built by `scripts/build_truth.py` from the campaign's format-3 truth chain: hits sample ->
+JAXTPC group -> its edep-sim steps (`step_deposit`) and its pysupera fragment (label file).
 Four per-event CSR tables: `/cells` (charge `q`, the dominant hits group's share and (y, z)),
-`/cell_track`, `/plane_track` (per-track charge centroids), `/tracks` (energy, motif, pid).
-`q` is the hits file's electrons after JAXTPC's 25 e- per-sample cut; the cut is recorded
-(`label_json` `hits_threshold`) and reported by `helix.eval` as `truth.q_cut`. `Q0` (the charge
-scale of every `log1p(q / Q0)`) is defined here once. ~197 MB per 200-event shard.
+`/cell_track`, `/plane_track` (per-track charge centroids), `/tracks` (one row per (volume,
+Geant4 track, fragment): energy, motif, pid; a track's groups can lie in different fragments,
+so each row's class is exactly pysupera's). `q` is the hits file's electrons after JAXTPC's
+per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_json`
+`hits_threshold`) and reported by `helix.eval` as `truth.q_cut`. `Q0` (the charge scale of every
+`log1p(q / Q0)`) is defined here once.
 
 ## 6. Reading the corpus (`helix/data`)
 

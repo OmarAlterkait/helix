@@ -2,9 +2,10 @@
 shard (the join from a cell to the tokens covering it is :mod:`helix.model.cells_join`).
 
 The label every downstream task scores against -- the denoiser's target, the detection floor,
-the along-wire probe and the particle labels -- built once from the simulation's ``hits`` (and
-``step``, for deposited energy and 3D position, and pysupera's ``labl``, for each track's class),
-separately from the corpus build: labels change more often than the corpus. Same events, same order as ``{name}_coeff_<k>.h5``; joined to it by identity
+the along-wire probe and the particle labels -- built once from the simulation's ``hits`` (with
+``step_deposit`` and edep-sim's steps, for deposited energy and 3D position, and pysupera's label
+file, for each track's class; the files: :mod:`helix.tpc.io`), separately from the corpus build:
+labels change more often than the corpus. Same events, same order as ``{name}_coeff_<k>.h5``; joined to it by identity
 (``/ident``) as the dataset modality ``cells`` (``CoeffTPCDataset(modalities=("coeff",
 "cells"))``). Pretraining never opens it (tests/test_boundary.py).
 
@@ -21,7 +22,7 @@ group's 3D centroid (the along-wire probe's label).
 
 Layout (four tables, each a per-event CSR with its own ``event_offset``)::
 
-    /config       attrs: format ("helix-cells-3"), n_events, grid_fw, grid_ft, key,
+    /config       attrs: format ("helix-cells-4"), n_events, grid_fw, grid_ft, key,
                          label_json, provenance_json
     /cells        key int64 (fkey), q float32,                one row per cell, sorted by key
                   dom_frac float32, dom_y float32,            the cell's largest hits group:
@@ -32,16 +33,20 @@ Layout (four tables, each a per-event CSR with its own ``event_offset``)::
                                                               (rows of /cells, /tracks)
     /plane_track  plane_gid int32, track int32,               per (plane, track): its PIXEL
                   wire float64, tick float64                  charge-weighted centroid
-    /tracks       volume int16, track_id int32, energy f32,   hits group_to_track ids, per volume;
-                  motif int8, pid int8                        energy = step de summed, MeV; the
-                                                              track's classes (MOTIF_NAMES,
-                                                              PID_NAMES; -1 none) from labl
+    /tracks       volume int16, track_id int32,               one row per (volume, Geant4 track,
+                  fragment int32, energy f32,                 pysupera fragment) the event's groups
+                  motif int8, pid int8                        carry; energy = edep-sim de summed,
+                                                              MeV; the fragment's classes
+                                                              (MOTIF_NAMES, PID_NAMES; -1 none)
     /ident        run, source_file, event                     copied from the coeff shard
 
 A per-track label is a column of ``/tracks``; a cell takes its dominant track's
-(:func:`cell_class`). The classes follow pimm-data's walk (``segment_motif`` = group -> fragment
--> motif, ``segment_pid`` = group -> fragment -> instance -> pid) at the track: a track lies in
-one fragment for all but ~1 in 10^6 (labl lists those groups as overrides, not read here).
+(:func:`cell_class`). The JAXTPC group is the unit of truth: every group is one Geant4 track, and
+pysupera gives each group its fragment. A track's groups can lie in different fragments (~1% of
+tracks), so a ``/tracks`` row is a (track, fragment) pair and its classes are exactly pysupera's
+for its groups, by pimm-data's walk (``pimm_data._resolve.add_vocabulary``): motif = le for a
+low-energy fragment, else the semantic type of the fragment's instance; pid = the instance's
+sign-blind PDG class, le for a low-energy instance or fragment.
 
 ``Q0`` is the charge scale every per-cell charge target and prediction is expressed in,
 ``log1p(q / Q0)``; this is its one definition.
@@ -60,7 +65,7 @@ import numpy as np
 
 from helix.core.xp import namespace
 
-FORMAT = "helix-cells-3"
+FORMAT = "helix-cells-4"
 
 _TOFF = 4096                         # fine-tick offset inside the packed key
 
@@ -89,6 +94,7 @@ SCHEMA = (
     ("plane_track", "tick", "pt_tick", np.float64),
     ("tracks", "volume", "trk_volume", np.int16),
     ("tracks", "track_id", "trk_id", np.int32),
+    ("tracks", "fragment", "trk_fragment", np.int32),
     ("tracks", "energy", "trk_energy", np.float32),
     ("tracks", "motif", "trk_motif", np.int8),
     ("tracks", "pid", "trk_pid", np.int8),
@@ -96,16 +102,17 @@ SCHEMA = (
 GROUPS = tuple(dict.fromkeys(g for g, *_ in SCHEMA))
 
 LABEL = dict(
-    source="hits",
-    charge="hits charges_u16 / 65535 * peak_charges, summed over every sample of every group in the cell (e-)",
-    track="hits group_to_track[group], numbered per volume",
-    energy="step de summed over the track's deposits (hits deposit_to_group), MeV",
+    source="hits (JAXTPC format 3)",
+    charge="hits charge * scale_factor, summed over every sample of every group in the cell (e-)",
+    track="per volume, one row per (edep-sim track_id of the group's steps, label fragment_id of the group)",
+    energy="edep-sim step de summed over the steps of the row's groups (step_deposit group_runs, step_index), MeV",
     centroid="per (plane, track): charge-weighted pixel wire and tick",
     dominant="per cell: the hits group carrying most of its charge; dom_frac its share, (dom_y, dom_z) "
-             "its deposits' step-charge-weighted position (mm: step positions * pos_step_mm + pos_origin)",
-    motif="per track: labl track.fragment -> particle.fragment_sem_type, as MOTIF_NAMES; -1 unowned",
-    pid="per track: labl track.fragment -> particle.fragment_instance -> (pdg, instance_sem_type), "
-        "as PID_NAMES; -1 unowned or another PDG",
+             "its steps' step_deposit-charge-weighted edep-sim position (mm)",
+    motif="per row: le if the fragment's frag_sem_type is le, else the instance's (frag_inst_id) "
+          "inst_sem_type, as MOTIF_NAMES; -1 no fragment",
+    pid="per row: the instance's (frag_inst_id) sign-blind pdg as PID_NAMES, le if the instance's "
+        "inst_sem_type or the fragment's frag_sem_type is le; -1 no fragment or another PDG",
 )
 
 #: The label classes, pimm-data's PILArNet vocabulary (pimm_data/_resolve.py, docs/LABELS.md):
@@ -182,35 +189,30 @@ def unkey(k):
 
 # ------------------------------------------------------------------------------------------ truth
 def decode_hits_plane(grp):
-    """One ``hits`` plane group -> flat per-sample ``(wire, tick, q, group)``.
+    """One ``hits`` plane group -> flat per-sample ``(wire, tick, q, group)``; ``group`` 0-based,
+    volume-local (the stored ``group_ids`` are 1-based).
 
-    CSR-style: each group owns ``group_sizes[i]`` consecutive samples, stored as offsets from its
-    centre. ``charges_u16`` is quantised against the group's own peak, so it dequantises as
-    ``q / 65535 * peak_charges[group]``.
+    CSR-style: each block owns ``group_sizes[i]`` consecutive samples, stored as offsets from its
+    centre; ``charge`` is in units of its attr ``scale_factor`` (electrons).
     """
-    cw = grp["center_wires"][:].astype(np.int64)
-    ct = grp["center_times"][:].astype(np.int64)
-    dw = grp["delta_wires"][:].astype(np.int64)
-    dt = grp["delta_times"][:].astype(np.int64)
-    qs = grp["charges_u16"][:].astype(np.float64)
-    gid = grp["group_ids"][:].astype(np.int64)
     sz = grp["group_sizes"][:].astype(np.int64)
-    pk = grp["peak_charges"][:].astype(np.float64)
-    if sz.sum() != qs.shape[0]:
-        raise ValueError(f"hits plane is inconsistent: sum(group_sizes)={sz.sum()} but "
-                         f"{qs.shape[0]} charge samples")
-    rep = np.repeat(np.arange(len(sz)), sz)          # sample -> its group's row
-    return dict(wire=cw[rep] + dw, tick=ct[rep] + dt, q=qs / 65535.0 * pk[rep], group=gid[rep])
+    ch = grp["charge"]
+    q = ch[:].astype(np.float64) * float(ch.attrs["scale_factor"]) if len(ch) else np.zeros(0)
+    if sz.sum() != q.shape[0]:
+        raise ValueError(f"{grp.name}: sum(group_sizes)={sz.sum()} but {q.shape[0]} charge samples")
+    rep = np.repeat(np.arange(len(sz)), sz)          # sample -> its block's row
+    return dict(wire=grp["group_center_wire"][:].astype(np.int64)[rep] + grp["offset_wire"][:].astype(np.int64),
+                tick=grp["group_center_time"][:].astype(np.int64)[rep] + grp["offset_time"][:].astype(np.int64),
+                q=q, group=grp["group_ids"][:].astype(np.int64)[rep] - 1)
 
 
-def group_centroids(pos, q, deposit_to_group, n_groups):
-    """``(n_groups, 3)`` charge-weighted deposit position per group, NaN for a group with no
+def group_centroids(pos, q, group, n_groups):
+    """``(n_groups, 3)`` charge-weighted step position per group (``group``: each step's), NaN for a group with no
     deposit; a group whose deposits carry no charge falls back to their unweighted mean."""
     pos, q = np.asarray(pos, np.float64), np.asarray(q, np.float64)
-    d2g = np.asarray(deposit_to_group, np.int64)
+    d2g = np.asarray(group, np.int64)
     if d2g.shape[0] != pos.shape[0]:
-        raise ValueError(f"deposit count mismatch: deposit_to_group has {d2g.shape[0]} entries, "
-                         f"step has {pos.shape[0]} positions")
+        raise ValueError(f"deposit count mismatch: {d2g.shape[0]} group ids, {pos.shape[0]} positions")
     w = np.bincount(d2g, weights=q, minlength=n_groups)
     n = np.bincount(d2g, minlength=n_groups).astype(np.float64)
     out = np.full((n_groups, 3), np.nan)
@@ -279,32 +281,33 @@ def cell_truth(g, w, t, q, trk, grp, grp_yz, grid):
                 pt_tick=np.bincount(pinv.ravel(), weights=Q * T) / np.maximum(pq, 1e-12))
 
 
-def track_classes(labl_ev, track_id):
-    """Per Geant4 ``track_id``: its ``(motif, pid)`` class from a labl entry (pimm-data
-    ``supera_labl``: ``track/{id, fragment}``, ``particle/...``); -1 for a track the entry does
-    not list or that no fragment owns."""
-    tid, frag = labl_ev["track"]["id"][:].astype(np.int64), labl_ev["track"]["fragment"][:].astype(np.int64)
-    part = labl_ev["particle"]
-    sem = part["fragment_sem_type"][:].astype(np.int64)
-    inst = part["fragment_instance"][:].astype(np.int64)
-    pdg, isem = np.abs(part["pdg"][:].astype(np.int64)), part["instance_sem_type"][:].astype(np.int64)
-    track_id = np.asarray(track_id, np.int64)
-    f = np.full(len(track_id), -1, np.int64)
-    if len(tid):
-        p = np.clip(np.searchsorted(tid, track_id), 0, len(tid) - 1)
-        f = np.where(tid[p] == track_id, frag[p], -1)
+def fragment_classes(particles, fragment):
+    """Per fragment row (``-1``: none) of a label entry's ``particles``: its ``(motif, pid)``,
+    pimm-data's vocabulary (``pimm_data._resolve.add_vocabulary``): motif = le for a low-energy
+    fragment, else the semantic type of the fragment's instance; pid = the instance's sign-blind
+    PDG class, le for a low-energy instance; a point of a low-energy fragment is le in both. -1
+    where there is no fragment, no instance, or another PDG."""
+    fsem = particles["frag_sem_type"][:].astype(np.int64)
+    finst = particles["frag_inst_id"][:].astype(np.int64)
+    isem = particles["inst_sem_type"][:].astype(np.int64)
+    apdg = np.abs(particles["pdg"][:].astype(np.int64))
+    f = np.asarray(fragment, np.int64)
+    if len(fsem) and f.max(initial=-1) >= len(fsem):
+        raise ValueError(f"fragment row {int(f.max())} outside the {len(fsem)} particle rows")
 
     def take(col, rows):                                       # col[rows], -1 where rows is -1
         return np.where(rows >= 0, col[np.maximum(rows, 0)], -1) if len(col) else np.full(len(rows), -1)
 
-    s_ = take(sem, f)
+    le = take(fsem, f) == _SEM_LE
+    i = take(finst, f)
+    s_ = take(isem, i)
     motif = np.where((s_ >= 0) & (s_ < len(_MOTIF_OF_SEM)), _MOTIF_OF_SEM[np.clip(s_, 0, len(_MOTIF_OF_SEM) - 1)], -1)
-    i = take(inst, f)
-    pid = np.full(len(track_id), -1, np.int64)
-    ap, ise = take(pdg, i), take(isem, i)
+    motif[le] = MOTIF_NAMES.index("le")
+    pid = np.full(len(f), -1, np.int64)
+    ap = take(apdg, i)
     for code, cls in _PID_OF_PDG.items():
         pid[ap == code] = cls
-    pid[(i >= 0) & (ise == _SEM_LE)] = PID_NAMES.index("le")
+    pid[((i >= 0) & (s_ == _SEM_LE)) | le] = PID_NAMES.index("le")
     return motif, pid
 
 
@@ -403,53 +406,79 @@ def cells_path(coeff_shard, out_dir=None):
 
 
 # ------------------------------------------------------------------------------------------ build
-def step_positions(sv):
-    """A ``step`` volume's deposit positions (mm): ``positions`` (uint16) * ``pos_step_mm`` +
-    ``pos_origin_{x,y,z}``, as JAXTPC writes them (``production/save.py``, ``load_event_step``)."""
-    origin = np.array([sv.attrs[f"pos_origin_{a}"] for a in "xyz"], np.float64)
-    return sv["positions"][:].astype(np.float64) * float(sv.attrs["pos_step_mm"]) + origin
+def volume_groups(dep_v, label_v, steps):
+    """One volume's groups: per group its Geant4 track, fragment, (y, z) centroid and energy.
 
-
-def event_record(hits_ev, step_ev, labl_ev, grid):
-    """One simulation event (its ``hits``, ``step`` and ``labl`` entry groups) -> a record on
-    ``grid`` (:data:`SCHEMA` names, plus ``grid``).
-
-    Samples are concatenated volume by volume (sorted by name), plane by plane, in stored order,
-    so each cell's charge is summed in that order.
+    ``dep_v``: the ``step_deposit`` volume (``step_index`` diff-coded edep-sim rows, ``group_runs``,
+    ``charge``); ``label_v``: the label volume (``fragment_id`` per group); ``steps``: the event's
+    edep-sim step arrays (``track_id``, ``de``, ``positions``). Every group is one track (checked).
     """
-    G, W, T, Q, TRK, GRP, YZ, vol, tid, energy = [], [], [], [], [], [], [], [], [], []
+    runs = dep_v["group_runs"][:].astype(np.int64)
+    ng = len(runs)
+    frag = label_v["fragment_id"][:].astype(np.int64)
+    if len(frag) != ng:
+        raise ValueError(f"{dep_v.name}: {ng} groups, the label {len(frag)}")
+    if not ng:
+        return dict(n=0, track=np.zeros(0, np.int64), fragment=frag, yz=np.zeros((0, 2)), de=np.zeros(0))
+    rows = np.cumsum(dep_v["step_index"][:].astype(np.int64))
+    if int(runs.sum()) != len(rows):
+        raise ValueError(f"{dep_v.name}: group_runs cover {int(runs.sum())} rows, the volume has {len(rows)}")
+    grp = np.repeat(np.arange(ng), runs)
+    tid = steps["track_id"][rows]
+    start = np.concatenate([[0], np.cumsum(runs)[:-1]])
+    if (tid != tid[start][grp]).any():
+        raise ValueError(f"{dep_v.name}: a group spans more than one Geant4 track")
+    yz = group_centroids(steps["positions"][rows], dep_v["charge"][:], grp, ng)[:, 1:]
+    return dict(n=ng, track=tid[start], fragment=frag, yz=yz,
+                de=np.bincount(grp, weights=steps["de"][rows], minlength=ng))
+
+
+def event_record(hits_ev, dep_ev, label_ev, steps, grid):
+    """One simulation event -> a record on ``grid`` (:data:`SCHEMA` names, plus ``grid``).
+
+    ``hits_ev``, ``dep_ev``, ``label_ev``: the event's ``hits``, ``step_deposit`` and label entry
+    groups; ``steps``: its edep-sim step arrays (:func:`read_steps`). Samples are concatenated
+    volume by volume (sorted by name), plane by plane, in stored order, so each cell's charge is
+    summed in that order.
+    """
+    G, W, T, Q, TRK, GRP, YZ, vol, tid, frag, energy = [], [], [], [], [], [], [], [], [], [], []
     base, gbase = 0, 0
     for vk in sorted(x for x in hits_ev if x.startswith("volume_")):
-        vi, hv, sv = int(vk.split("_")[1]), hits_ev[vk], step_ev[vk]
-        if int(hv.attrs["n_actual"]) == 0:
-            # Nothing deposited in this volume: the simulator writes its planes with no entries
-            # and no per-deposit arrays (deposit_to_group, step de, ...). It adds no cell, no track.
-            if int(sv.attrs["n_actual"]) != 0 or any(int(hv[pl].attrs["n_entries"]) for pl in PLANES if pl in hv):
-                raise ValueError(f"{vk}: hits n_actual is 0 but step or a plane has entries")
-            gbase += len(hv["group_to_track"])
-            continue
-        d2g = hv["deposit_to_group"][:].astype(np.int64)
-        g2t = hv["group_to_track"][:].astype(np.int64)
-        de = sv["de"][:].astype(np.float64)
-        if len(de) != len(d2g):
-            raise ValueError(f"{vk}: step has {len(de)} deposits, hits deposit_to_group {len(d2g)}")
-        cen = group_centroids(step_positions(sv), sv["charge"][:], d2g, len(g2t))[:, 1:]          # (y, z)
-        planes = [(pi, decode_hits_plane(hv[pl])) for pi, pl in enumerate(PLANES) if pl in hv]
-        tv = np.unique(np.concatenate([g2t[d2g]] + [g2t[s["group"]] for _, s in planes]))
-        energy.append(np.bincount(np.searchsorted(tv, g2t[d2g]), weights=de, minlength=len(tv)))
-        vol.append(np.full(len(tv), vi)); tid.append(tv)
+        vi = int(vk.split("_")[1])
+        g = volume_groups(dep_ev[vk], label_ev[vk], steps)
+        planes = [(pi, decode_hits_plane(hits_ev[vk][pl])) for pi, pl in enumerate(PLANES) if pl in hits_ev[vk]]
+        for _, s in planes:
+            if len(s["group"]) and (s["group"].min() < 0 or s["group"].max() >= g["n"]):
+                raise ValueError(f"{vk}: hits name group {int(s['group'].max()) + 1} of {g['n']}")
+        # a row per (track, fragment); groups map to rows
+        pairs, row = np.unique(np.stack([g["track"], g["fragment"]], 1), axis=0, return_inverse=True) \
+            if g["n"] else (np.zeros((0, 2), np.int64), np.zeros(0, np.int64))
+        row = row.ravel()
+        vol.append(np.full(len(pairs), vi)); tid.append(pairs[:, 0]); frag.append(pairs[:, 1])
+        energy.append(np.bincount(row, weights=g["de"], minlength=len(pairs)))
         for pi, s in planes:
             G.append(np.full(len(s["q"]), vi * 3 + pi)); W.append(s["wire"]); T.append(s["tick"])
-            Q.append(np.asarray(s["q"], np.float64)); TRK.append(base + np.searchsorted(tv, g2t[s["group"]]))
-            GRP.append(gbase + s["group"]); YZ.append(cen[s["group"]])
-        base += len(tv)
-        gbase += len(g2t)
+            Q.append(s["q"]); TRK.append(base + row[s["group"]])
+            GRP.append(gbase + s["group"]); YZ.append(g["yz"][s["group"]])
+        base += len(pairs)
+        gbase += g["n"]
     cat = lambda xs: np.concatenate(xs) if xs else np.zeros(0, np.int64)
     rec = cell_truth(cat(G), cat(W), cat(T), cat(Q), cat(TRK), cat(GRP),
                      np.concatenate(YZ) if YZ else np.zeros((0, 2)), grid)
-    motif, pid = track_classes(labl_ev, cat(tid))
-    rec.update(trk_volume=cat(vol), trk_id=cat(tid), trk_energy=cat(energy), trk_motif=motif, trk_pid=pid)
+    motif, pid = fragment_classes(label_ev["particles"], cat(frag))
+    rec.update(trk_volume=cat(vol), trk_id=cat(tid), trk_fragment=cat(frag), trk_energy=cat(energy),
+               trk_motif=motif, trk_pid=pid)
     return as_stored(rec)
+
+
+def read_steps(f, job_event, event_id):
+    """An edep-sim step file's entry ``job_event`` (checked to be campaign event ``event_id``):
+    ``track_id``, ``de``, ``positions`` (mm)."""
+    e = f[f"entry_{int(job_event):06d}"]
+    if int(e.attrs["event_id"]) != int(event_id):
+        raise ValueError(f"{f.filename}: entry {int(job_event)} is event {int(e.attrs['event_id'])}, not {int(event_id)}")
+    return dict(track_id=e["track_id"][:].astype(np.int64), de=e["de"][:].astype(np.float64),
+                positions=e["positions"][:].astype(np.float64))
 
 
 def as_stored(rec):
@@ -503,24 +532,17 @@ def read_ident(f):
                 event=f["ident"]["event"][:].astype(np.int64))
 
 
-def labl_path(hits_file):
-    """The pysupera ``labl`` file (pimm-data ``supera_labl``) of a task, beside its ``hits``:
-    ``<task>/labl/{name}_labl_<task>.h5``."""
-    p = os.path.abspath(str(hits_file))
-    task = os.path.dirname(os.path.dirname(p))
-    return os.path.join(task, "labl", os.path.basename(p).replace("_hits_", "_labl_"))
-
-
 def build_shard(coeff_shard, source_root, out_dir=None, *, grid):
     """Write the cells shard of ``coeff_shard`` on ``grid``; ``(path, message)``. An existing one
     on that grid is kept (one on another grid is refused: it is a different truth).
 
     Events come from the coeff shard's ``/ident`` (any number of source files): ``source_file`` of
-    run (campaign group) ``run`` under the campaign root ``source_root``
-    (:func:`helix.tpc.io.sensor_path`), whose task's ``hits``, ``step`` and ``labl``
-    (:func:`labl_path`) files hold campaign event ``event``.
+    run (campaign group) ``run`` under the campaign's ``data/`` directory ``source_root``
+    (:func:`helix.tpc.io.sensor_path`), whose task's ``hits``, ``step_deposit`` and label files
+    and its jobs' edep-sim step files (:func:`helix.tpc.io.task_files`, ``step_file``) hold
+    campaign event ``event``.
     """
-    import hdf5plugin  # noqa: F401  (hits / step use a plugin filter)
+    import hdf5plugin  # noqa: F401  (the production files use a plugin filter)
     from helix.core.coeff_event import code_version
     from helix.tpc import io
 
@@ -536,33 +558,39 @@ def build_shard(coeff_shard, source_root, out_dir=None, *, grid):
         return out, "exists"
     with h5py.File(coeff_shard, "r") as f:
         ident = read_ident(f)
-    records, threshold, sim, files = [], set(), {}, {}
+    records, threshold, sim, files, step_files = [], set(), {}, {}, {}
     try:
         for run, sf, ev in zip(ident["run"], ident["source_file"], ident["event"].tolist()):
             if (run, sf) not in files:
-                paths = io.task_files(io.sensor_path(source_root, run, sf))
-                fh, fs = (h5py.File(paths[kind], "r") for kind in ("hits", "step"))
-                fl = h5py.File(labl_path(paths["hits"]), "r")
-                files[(run, sf)] = fh, fs, fl
-                for x in (fh, fs):
+                sensor = io.sensor_path(source_root, run, sf)
+                paths = io.task_files(sensor)
+                handles = [h5py.File(paths[k], "r") for k in ("hits", "step_deposit", "label")]
+                files[(run, sf)] = handles
+                for x in handles[:2]:
                     io.require_format(x)
-                ids = io.event_ids(fh)
-                if not (np.array_equal(ids, io.event_ids(fs)) and np.array_equal(ids, io.event_ids(fl))):
-                    raise ValueError(f"{paths['hits']} and its step / labl files hold different events")
-                files[(run, sf)] = fh, fs, fl, {int(e): i for i, e in enumerate(ids)}
-                c = fh["config"].attrs
+                ids = io.event_ids(handles[0])
+                if not all(np.array_equal(ids, io.event_ids(x)) for x in handles[1:]):
+                    raise ValueError(f"{paths['hits']} and its step_deposit / label files hold different events")
+                files[(run, sf)] = handles + [{int(e): i for i, e in enumerate(ids)}, sensor]
+                c = handles[0]["config"].attrs
                 sim[f"{run}/{sf}"] = {k: (c[k].item() if hasattr(c[k], "item") else str(c[k]))
                                       for k in ("production_version", "git_commit", "git_dirty") if k in c}
-            fh, fs, fl, pos = files[(run, sf)]
+            fh, fd, fl, pos, sensor = files[(run, sf)]
             if ev not in pos:
                 raise KeyError(f"{run}/{sf}: no event {ev}")
             hits_ev = io.entry(fh, pos[ev], ev)
+            job = int(hits_ev.attrs["job_id"])
+            if job not in step_files:
+                step_files[job] = h5py.File(io.step_file(sensor, job), "r")
             threshold.add(float(hits_ev.attrs["threshold"]))
-            records.append(event_record(hits_ev, io.entry(fs, pos[ev], ev), io.entry(fl, pos[ev], ev), grid))
+            records.append(event_record(hits_ev, io.entry(fd, pos[ev], ev), io.entry(fl, pos[ev], ev),
+                                        read_steps(step_files[job], hits_ev.attrs["job_event"], ev), grid))
     finally:
         for handles in files.values():
             for x in handles[:3]:
                 x.close()
+        for x in step_files.values():
+            x.close()
     if len(threshold) > 1:
         raise ValueError(f"{coeff_shard}: hits written with different sample thresholds {sorted(threshold)}")
     label = dict(LABEL, hits_threshold=threshold.pop() if threshold else None)

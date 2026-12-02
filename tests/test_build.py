@@ -221,12 +221,14 @@ REAL = sim_file("sensor")
 
 @pytest.mark.skipif(not os.path.exists(REAL), reason="campaign task not reachable")
 def test_f0_on_a_real_built_shard(tmp_path):
-    """F0 = 1 - sum|recon - truth| / sum|truth| over the true-signal support: band/tau mapping,
+    """F0 = 1 - sum|recon - truth| / sum|truth| over the true-signal support (|signal| >= 2 ADC: the
+    campaign stores pixels down to 1 ADC, which no chain keeps under noise): band/tau mapping,
     padding, sigma, gate, threshold and codec in one number. ``truth`` is the noise-free image
     projected onto the bands the chain keeps (D1 is dropped by design). F0 is blind to junk left
-    OFF the support, so the off-support RMS pins that axis. Measured on wire_test run_0027575715
-    and on this task: per-plane F0 >= 0.871, per-event mean 0.910-0.917; off-support RMS per-event
-    mean 0.43-0.52, max 0.692 ADC."""
+    OFF the support, so the off-support RMS pins that axis. Measured on events 0-3 of this task
+    (doraemon_2026_f3_10k, 2026-12-02): per-plane F0 >= 0.886, per-event mean 0.932-0.934;
+    off-support RMS per-event mean 0.37-0.44, max 0.462 ADC (with no gate: F0 >= 0.896, mean
+    0.929-0.933; off-support RMS mean 0.47-0.52)."""
     from helix.tpc.readout import load_plane_registry
     from _noise_reference import generate_noise, digitize
     from helix.tpc.io import read_event, sensor_layout
@@ -262,7 +264,7 @@ def test_f0_on_a_real_built_shard(tmp_path):
         c = np.asarray(made[0][gid])
         truth = chain._rec(chain.dwt_rows(c), d["wavelet"], d["level"], nt).cpu().numpy()[:, :nt]
         rr = np.asarray(r)[:, :nt]
-        sig = np.abs(c) > 0
+        sig = np.abs(c) >= 2
         if sig.any():
             f0s.append(1.0 - np.abs(rr[sig] - truth[sig]).sum() / np.abs(truth[sig]).sum())
         if (~sig).any():

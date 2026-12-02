@@ -17,7 +17,7 @@ it sums back to it exactly (helix.data.cells.aggregate). Beside the shards there
 truth only: a different grid goes to ``--out``, e.g. ``<root>/cells`` next to ``<root>/coeff`` ->
 the corpus run, which the dataset reads as its two modalities.
 
-The events are each shard's own ``/ident``; their ``hits``, ``step`` and ``labl`` are read from
+The events are each shard's own ``/ident``; their ``hits``, ``step_deposit``, labels and edep-sim steps are read from
 the campaign at HELIX_SIM_ROOT (helix/tpc/io.py). A shard whose cells file exists on the same
 grid is skipped (on another grid, refused), and a file is renamed into place only once complete,
 so an interrupted build resumes.

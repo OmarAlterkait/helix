@@ -1,12 +1,11 @@
 #!/bin/bash
 # The cells truth of a whole corpus run on a cell grid (scripts/build_truth.py), as a CPU job array.
 #
-#   scripts/truth.sh submit GRID OUT [CORPUS]     e.g.  scripts/truth.sh submit 1x4 /sdf/data/neutrino/omara/truth_1x4_d1m/cells
+#   scripts/truth.sh submit GRID OUT [CORPUS]     e.g.  scripts/truth.sh submit 2x16 OUT
 #   scripts/truth.sh task   GRID OUT CORPUS       (inside an array task: its block of shards)
 #
-# It reads the campaign's hits / step / labl at HELIX_SIM_ROOT, so it runs only at a site that
-# has them: S3DF (/sdf/data/neutrino/omara/doraemon_2026_1M_lartpc/data/jaxtpc_wire) and NERSC
-# (j000000 only, $SCRATCH/sim_d1m; helix/sites/nersc.yaml). CORPUS defaults to HELIX_CORPUS (the coeff shards whose
+# It reads the campaign's hits / step_deposit / labels / edep-sim steps at HELIX_SIM_ROOT, so it
+# runs only at a site that has them (S3DF; helix/sites/*.yaml). CORPUS defaults to HELIX_CORPUS (the coeff shards whose
 # /ident names the events). The build is numpy only: no GPU.
 #
 # Each task builds SHARDS_PER_TASK shards with WORKERS processes (one shard each); a shard whose
@@ -17,7 +16,7 @@
 #   <root>/coeff -> the corpus run,  <root>/cells = OUT     (CoeffTPCDataset(data_root=<root>))
 #
 # Environment: SBATCH_ARGS (the CPU partition's account / partition / qos -- required, since the
-# site profiles declare GPU job kinds only; at S3DF the 1 x 1 finetruth ran on milano),
+# site profiles declare GPU job kinds only; at S3DF: milano),
 # SHARDS_PER_TASK (20), WORKERS (8), MEM (64G), TIME (04:00:00), CONC (20 tasks at once),
 # LOGS (OUT/../_logs).
 set -euo pipefail

@@ -1,31 +1,37 @@
-"""Readers for a JAXTPC wire production campaign (format 2), e.g. ``doraemon_2026_1M_lartpc``.
+"""Readers for a JAXTPC wire production campaign (format 3), e.g. ``doraemon_2026_f3_10k``.
 
-A campaign's wire stage writes one task per ``merge`` consecutive generator jobs, each task one
-sensor, one step and one hits file::
+The campaign's ``data/`` directory (``HELIX_SIM_ROOT``) holds one directory per stage::
 
-    <root>/<group>/<task>/{sensor,step,hits}/sim_wire_{kind}_<task>.h5
-        root   the stage's data directory (``.../<campaign>/data/jaxtpc_wire``)
-        group  ``j00X000``, the tasks of 1000 consecutive jobs
-        task   ``jaxtpc_wire_jAAAAAA-BBBBBB`` (jobs AAAAAA..BBBBBB)
+    jaxtpc_wire/<group>/<task>/{sensor,hits,step_deposit}/sim_wire_{kind}_<task>.h5
+    supera_wire/<group>/supera_wire_<jobs>/supera_wire_<jobs>.h5      pysupera's labels
+    edepsim/<group>/edepsim_j<job>-<job>_step.h5                       edep-sim's steps, per job
 
-Every file::
+        group  ``j00X000``, the tasks of 1000 consecutive generator jobs
+        task   ``jaxtpc_wire_<jobs>``, jobs = ``jAAAAAA-BBBBBB`` (``merge`` consecutive jobs)
 
-    /config         attrs: format_version (2), production_version (the campaign), git_commit,
-                    num_time_steps, readout_type, ... ; tables num_wires, pedestals (n_volumes, 3)
+Every wire-stage file::
+
+    /config         attrs: format_version (3), production_version (the campaign), git_commit,
+                    num_time_steps, readout_type, detector_config_yaml, ... ; tables num_wires,
+                    pedestals (n_volumes, 3)
     /dprod/events   event_id, job_id, job_event (n_entries,): entry i's identity, in entry order
     entry_NNNNNN/   one event; attrs event_id (unique in the campaign), job_id, job_event, ...
 
-and a sensor entry holds per ``volume_V/<P>`` (P = U, V, Y) the digitized readout as
-delta-encoded sparse COO: ``delta_wire``, ``delta_time`` (int16), ``values`` (uint16 raw ADC =
-pedestal + signal) with attrs ``wire_start``, ``time_start``, ``pedestal``, ``n_pixels``. A volume
-with nothing deposited is written as plane groups with no datasets and no attrs: zero hits.
+A sensor entry holds per ``volume_V/<P>`` (P = U, V, Y) the digitized readout as delta-encoded
+sparse COO: ``delta_wire``, ``delta_time`` (int16), ``values`` (uint16 raw ADC = pedestal +
+signal) with attrs ``wire_start``, ``time_start``, ``pedestal``, ``n_pixels``. A volume with
+nothing deposited is written as plane groups with no datasets and no attrs: zero hits. The
+label file has ``/dprod/events`` and the same entries, no ``/config``; an edep-sim step file
+holds its job's events, ``entry_<job_event>``.
+
+The truth chain (:mod:`helix.data.cells`): a hits sample's group (``group_ids``, 1-based) ->
+``step_deposit`` group (run ``g-1`` of ``group_runs``) -> its edep-sim step rows
+(``step_index``, diff-coded) and pysupera's fragment (label ``volume_V/fragment_id[g-1]``).
 
 Plane labels are ``volume_{V}_{P}``; the plane id is ``V * 3 + {U: 0, V: 1, Y: 2}``. Everything
-here reads the file itself: no external configuration. The production files are compressed with
-an HDF5 plugin filter (blosc-lz4), so ``hdf5plugin`` must be importable to read values.
-
-This is JAXTPC's own ``production/entries.py`` + ``load.py`` contract (``find_entry``,
-``load_event_sensor``) at its format 2; format 1 (``event_NNN``) files are not read.
+here reads the files themselves: no external configuration. The production files are compressed
+with an HDF5 plugin filter (blosc), so ``hdf5plugin`` must be importable to read values. Other
+formats are not read.
 """
 from __future__ import annotations
 
@@ -42,9 +48,10 @@ except ImportError:        # synthetic/uncompressed files still work without it
 
 from helix.tpc.readout import canonical_plane_gid
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 PLANES = ("U", "V", "Y")
-KINDS = ("sensor", "step", "hits")
+STAGE = "jaxtpc_wire"
+KINDS = ("sensor", "hits", "step_deposit")
 
 
 def entry_key(pos: int) -> str:
@@ -53,7 +60,7 @@ def entry_key(pos: int) -> str:
 
 
 def require_format(f: h5py.File):
-    """Refuse a file that is not a format-2 wire production file of a campaign."""
+    """Refuse a file that is not a format-3 wire production file of a campaign."""
     cfg = f.get("config")
     version = None if cfg is None else cfg.attrs.get("format_version")
     if version is None or int(version) != FORMAT_VERSION:
@@ -81,16 +88,28 @@ def entry(f: h5py.File, pos: int, event_id: int) -> h5py.Group:
 
 
 def task_files(sensor_file) -> dict:
-    """``{sensor, step, hits}``: the paths of the task a sensor file belongs to."""
+    """``{sensor, hits, step_deposit, label}``: the files of the task a sensor file belongs to
+    (``label``: pysupera's, under the campaign's ``supera_wire`` stage)."""
     p = Path(sensor_file)
     task = p.parent.parent
-    return {k: str(task / k / p.name.replace("_sensor_", f"_{k}_")) for k in KINDS}
+    out = {k: str(task / k / p.name.replace("_sensor_", f"_{k}_")) for k in KINDS}
+    jobs = task.name.split("_", 2)[2]                            # jaxtpc_wire_<jobs>
+    data, group = task.parents[2], task.parent.name
+    out["label"] = str(data / "supera_wire" / group / f"supera_wire_{jobs}" / f"supera_wire_{jobs}.h5")
+    return out
+
+
+def step_file(sensor_file, job_id: int) -> str:
+    """The edep-sim step file of generator job ``job_id``, in the campaign of ``sensor_file``."""
+    task = Path(sensor_file).parent.parent
+    return str(task.parents[2] / "edepsim" / task.parent.name / f"edepsim_j{int(job_id):06d}-{int(job_id):06d}_step.h5")
 
 
 def sensor_path(root, group, source_file) -> str:
-    """The sensor file ``source_file`` (a file name) of group ``group`` under ``root``."""
+    """The sensor file ``source_file`` (a file name) of group ``group`` under the campaign's
+    ``data/`` directory ``root``."""
     task = Path(source_file).stem.split("_sensor_", 1)[1]
-    return str(Path(root) / group / task / "sensor" / source_file)
+    return str(Path(root) / STAGE / group / task / "sensor" / source_file)
 
 
 @dataclass(frozen=True, eq=False)

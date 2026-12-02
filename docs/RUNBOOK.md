@@ -60,11 +60,11 @@ tree instead of the image's copy:
     scripts/corpus.sh build     SOURCE OUT              # job arrays over CHUNKS.txt
     scripts/corpus.sh all       SOURCE OUT RUN_DIR...   # the three; build waits on calibrate (afterok)
 
-    scripts/corpus.sh all sim $HELIX_CORPUS_ROOT/coeff_tpc_new $HELIX_SIM_ROOT/j00*
+    scripts/corpus.sh all sim $HELIX_CORPUS_ROOT/coeff_tpc_new $HELIX_SIM_ROOT/jaxtpc_wire/j00*
 
 `SOURCE` is `sim`, `sbnd`, `module:Class` or a build script ending in `helix.build.main(Source)`.
-For `sim`, a `RUN_DIR` is a campaign group (200 tasks, 200k events); a task is one sensor file
-(1000 events, 5 shards of 200). Environment: `EVENTS_PER_TASK` (500), `EVENTS_PER_SHARD` (sim
+For `sim`, a `RUN_DIR` is a campaign group (`doraemon_2026_f3_10k`: one group, 100 tasks); a
+task is one sensor file (1000 events, 5 shards of 200). Environment: `EVENTS_PER_TASK` (500), `EVENTS_PER_SHARD` (sim
 200, must divide 1000; else 100), `CAL_EVENTS` (100 per run), `CONFIG` (chain overrides; the same
 for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRAY_MAX` (100),
 `LOGS` (`OUT/_logs`). One task on a 2080 Ti: ~13 min, ~226 MB per shard.
@@ -82,7 +82,7 @@ for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRA
 
 One shard by hand on a GPU node:
 
-    T=$HELIX_SIM_ROOT/j000000/jaxtpc_wire_j000085-000089
+    T=$HELIX_SIM_ROOT/jaxtpc_wire/j000000/jaxtpc_wire_j000085-000089
     scripts/helix_run.sh python -m helix.build sim --input $T/sensor/sim_wire_sensor_${T##*/}.h5 \
         --output OUT/j000000/sim_wire --device cuda --count 200 --events-per-shard 200 --shard-start 85
 
@@ -102,8 +102,8 @@ as distinct identities, not by summing `n_events`.
 ## 4. Truth
 
 `scripts/build_truth.py --grid WxT` writes `{name}_cells_<k>.h5` for each coeff shard from the
-campaign's `hits` / `step` / `labl` at `HELIX_SIM_ROOT`, on a cell grid of W wires x T ticks
-that the file records (d1m: `2x16`, beside the shards; any other grid with `--out`). Existing
+campaign's `hits` / `step_deposit` / labels / edep-sim steps at `HELIX_SIM_ROOT`, on a cell grid
+of W wires x T ticks that the file records (`2x16` beside the shards; any other grid with `--out`). Existing
 files are skipped, so a rerun resumes. CPU work, one process per shard. **S3DF only** (NERSC
 has no campaign; copy the cells shards with the corpus):
 
@@ -238,7 +238,7 @@ arm), so run one evaluation per job.
 | the training run dir | `HELIX_CORPUS` | `$SCRATCH/coeff_tpc_d1m/j000000` | `.../coeff_tpc_d1m/j000000` |
 | runs | `HELIX_EXP` | `$CFS/m5238/users/oalter/exp/helix` (S3DF runs: `.../exp_s3df`) | `/sdf/data/neutrino/omara/exp/helix` |
 | bin tables | `HELIX_ARCHIVE` | `$CFS/m5238/users/oalter/archive` | `/sdf/data/neutrino/omara/archive` |
-| campaign | `HELIX_SIM_ROOT` | none | `.../doraemon_2026_1M_lartpc/data/jaxtpc_wire` |
+| campaign | `HELIX_SIM_ROOT` | none | `.../doraemon_campaigns/doraemon_2026_f3_10k/data` |
 | pimm | `HELIX_PIMM_ROOT` | `$HOME/nu/pimm-pin2` (pinned) | `/sdf/group/neutrino/omara/pimm-fm` |
 | transient | `HELIX_SCRATCH` | `$SCRATCH/helix`: `launcher-venv/`, `trees/`, `cache/` (XDG_CACHE_HOME) | not set |
 

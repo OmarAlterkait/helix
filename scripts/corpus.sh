@@ -4,7 +4,7 @@
 # scheduler.corpus) and in its container (scripts/helix_run.sh).
 #
 #   scripts/corpus.sh plan SOURCE OUT RUN_DIR...  -> OUT/_calib/CHUNKS.txt (one task per line) and RUNS.txt;
-#                                                 sim: RUN_DIR is a campaign group, e.g. $HELIX_SIM_ROOT/j00*
+#                                                 sim: RUN_DIR is a campaign group, e.g. $HELIX_SIM_ROOT/jaxtpc_wire/j00*
 #   scripts/corpus.sh calibrate SOURCE OUT        one job: a norm_sigma table per run (CAL_EVENTS spread over
 #                                                 the run), their mean -> OUT/_calib/norm_sigma_global.npy
 #   scripts/corpus.sh build SOURCE OUT            job arrays over CHUNKS.txt, after the calibration job when one
