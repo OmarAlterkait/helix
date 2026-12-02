@@ -2,22 +2,22 @@
 """Simulation truth for every shard of a coeff corpus run, on a cell grid: one
 ``{name}_cells_<k>.h5`` per ``{name}_coeff_<k>.h5`` (format and label: helix/data/cells.py).
 
-    python scripts/build_truth.py --corpus <run dir> --grid 2x16                 beside each shard
-    python scripts/build_truth.py --corpus <run dir> --grid 1x4 --out <dir>      elsewhere
+    python scripts/build_truth.py --corpus <run dir>                             1 x 1, beside each shard
+    python scripts/build_truth.py --corpus <run dir> --grid 2x16 --out <dir>     another grid, elsewhere
         [--shards 0-99] [--workers N]
-    python scripts/build_truth.py --from <dir of a finer truth> --grid 1x4 --out <dir>
+    python scripts/build_truth.py --from <dir of a finer truth> --grid 2x16 --out <dir>
 
-``--from`` needs no simulation: it sums an existing finer truth (``{name}_cells_<k>.h5`` or the
-1 x 1 ``{name}_pixels_<k>.h5``) onto ``--grid`` (helix.data.cells.derive_shard), e.g. the 1 x 1
-finetruth's 2,000 d1m events to 1 x 4.
+``--from`` needs no simulation: it sums an existing finer truth (``{name}_cells_<k>.h5``) onto
+``--grid`` (helix.data.cells.derive_shard).
 
 The grid (wires x raw ticks per cell) is written into each file's /config and read back with
-every record; 2x16 is the d1m truth everything has been scored on, and a finer grid that nests in
-it sums back to it exactly (helix.data.cells.aggregate). Beside the shards there is room for one
-truth only: a different grid goes to ``--out``, e.g. ``<root>/cells`` next to ``<root>/coeff`` ->
-the corpus run, which the dataset reads as its two modalities.
+every record. The truth of record is 1 x 1 (one cell per pixel, the default): every coarser grid
+sums from it exactly (helix.data.cells.aggregate), so a coarser truth is derived with ``--from``,
+never rebuilt from the simulation. Beside the shards there is room for one truth only (the
+1 x 1); a derived grid goes to ``--out``, e.g. ``<root>/cells`` next to ``<root>/coeff`` -> the
+corpus run, which the dataset reads as its two modalities.
 
-The events are each shard's own ``/ident``; their ``hits``, ``step`` and ``labl`` are read from
+The events are each shard's own ``/ident``; their ``hits``, ``step_deposit``, labels and edep-sim steps are read from
 the campaign at HELIX_SIM_ROOT (helix/tpc/io.py). A shard whose cells file exists on the same
 grid is skipped (on another grid, refused), and a file is renamed into place only once complete,
 so an interrupted build resumes.
@@ -79,7 +79,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--corpus", help="one corpus run directory")
     ap.add_argument("--from", dest="src", help="a finer truth's directory, summed onto --grid (needs --out)")
-    ap.add_argument("--grid", required=True, type=parse_grid, help="cell size, WIRESxTICKS (d1m: 2x16)")
+    ap.add_argument("--grid", default="1x1", type=parse_grid, help="cell size, WIRESxTICKS (default 1x1, the truth of record)")
     ap.add_argument("--out", default=None, help="output directory (default: beside the coeff shards)")
     ap.add_argument("--shards", default="", help="shard indices, 'a-b' or 'a,b,c' (default: all)")
     ap.add_argument("--workers", type=int, default=0, help="processes (default: one per CPU)")

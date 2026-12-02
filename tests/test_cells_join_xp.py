@@ -102,6 +102,9 @@ def _real_event():
     shards = sorted(glob.glob(os.path.join(CORPUS, "*_coeff_[0-9]*.h5")))
     if not shards or not os.path.exists(C.cells_path(shards[0])):
         pytest.skip(f"{CORPUS}: no coeff shard with its cells truth")
+    with h5py.File(C.cells_path(shards[0]), "r") as fc:
+        if fc["config"].attrs.get("format") != C.FORMAT:
+            pytest.skip(f"{CORPUS}: its cells truth is not {C.FORMAT}")
     with h5py.File(shards[0], "r") as f, h5py.File(C.cells_path(shards[0]), "r") as fc:
         cfg = f["config"]
         meta = dict(gids=cfg["gids"][:], n_wires=cfg["n_wires"][:], band_lengths=cfg["band_lengths"][:].astype(np.int64))

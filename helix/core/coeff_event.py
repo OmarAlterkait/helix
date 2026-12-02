@@ -95,7 +95,7 @@ class BasisDescriptor:
     n_ticks_raw: int = 4321
     pad: int = 15                                   # padded length = n_ticks_raw + pad
     band_lengths: tuple[int, ...] = ()              # PADDED per-band lengths (load-bearing)
-    removal: dict = field(default_factory=dict)     # kind, kgate, ksig, npass, group_size
+    removal: dict = field(default_factory=dict)     # the chain's coherent settings, readout, status
     threshold: dict = field(default_factory=dict)   # method, func, scale, per_band_sigma, ...
     sigma_norm: float = 2.6                          # SIGMA (tokenize normalization)
 

@@ -27,6 +27,9 @@ def _first_shard():
     cells = C.cells_path(shards[0])
     if not os.path.exists(cells):
         pytest.skip(f"{cells}: no cells truth beside the corpus (scripts/build_truth.py)")
+    with h5py.File(cells, "r") as fc:
+        if fc["config"].attrs.get("format") != C.FORMAT:
+            pytest.skip(f"{cells}: not {C.FORMAT} (a corpus of an earlier simulation)")
     return shards[0], cells
 
 

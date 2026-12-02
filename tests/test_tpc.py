@@ -52,8 +52,8 @@ def test_config_defaults_overrides_and_digest():
 
 @pytest.mark.parametrize("overrides", [None, {"threshold": {"floor": None, "kappa": 1.1}},
                                        {"coherent": {"groups": None}, "threshold": {"floor": None}},
-                                       {"coherent": {"cross_plane": False}, "threshold": {"drop_finest": 0}},
-                                       {"coherent": {"groups": "asic", "tau": 0.05, "sigc_scope": "global"}}])
+                                       {"coherent": {"guard": None, "burst_window": None}, "threshold": {"drop_finest": 0}},
+                                       {"coherent": {"groups": "asic", "khi": {"U": 4.0, "V": 4.0, "Y": 5.0}}}])
 def test_chain_runs_and_excludes_dead_rows(overrides):
     adc, ped, present = _event()
     chain = tpc_chain.TPCChain(overrides)
@@ -159,13 +159,11 @@ def test_layout_readout():
     lab = ro.labels("block", rows[0]); assert (np.diff(lab) >= 0).all() and len(np.unique(lab)) == 3
 
 
-#: The chain's output on ``_planes()`` with D1 kept (numpy), pinned when the chain was
-#: validated against the earlier simulation path (the retired per-plane pipeline with
-#: the gate: equal to rtol 1e-5 / atol 1e-4 on every band). That path is gone;
-#: these numbers keep the parity it established.
-_PINNED_KEPT = [[389, 394, 397, 420, 316], [407, 416, 420, 403, 315], [408, 390, 381, 442, 332]]
-_PINNED_ABS_SUM = [30274.419497966766, 30496.596704006195, 30297.72803211212]
-_PINNED_POSITIONS = "1fd2b2f6f05f3f2eb512a353311c86311c0801a56046c167eb3e511a17b0eed6"
+#: The chain's output on ``_planes()`` with D1 kept (numpy), pinned on 2026-12-01 when the gate
+#: became the per-group gate (helix.tpc.coherent_gate.DEFAULTS); helix-train image, CPU.
+_PINNED_KEPT = [[389, 454, 442, 422, 332], [407, 471, 426, 399, 320], [408, 495, 435, 437, 335]]
+_PINNED_ABS_SUM = [31563.948245048523, 31074.06572151184, 31648.165487766266]
+_PINNED_POSITIONS = "0444eee3397488c11e9f719496ae901836f39051f803a1a938b23a3363e15945"
 
 
 def test_chain_output_is_pinned_on_the_synthetic_planes():
@@ -351,7 +349,7 @@ def test_threshold_planes_rows_matches_per_plane(dev):
 
 # helix.tpc.io and the simulation source (helix.build.SimSource) on a JAXTPC wire campaign.
 #
-# Synthetic tasks in the campaign's layout and format (tests/_fixtures.py, format 2: entry_NNNNNN,
+# Synthetic tasks in the campaign's layout and format (tests/_fixtures.py, format 3: entry_NNNNNN,
 # /dprod/events, campaign event ids), written uncompressed; production files additionally need
 # hdf5plugin, which io imports best-effort. Then the real campaign task, site-gated.
 
@@ -397,13 +395,18 @@ def test_entries_are_checked_against_the_campaign_identity(tmp_path):
             io.entry(f, 2, 17001)
 
 
-def test_format_1_and_pixel_files_are_refused(tmp_path):
+def test_other_formats_and_pixel_files_are_refused(tmp_path):
     p = tmp_path / "old.h5"
     with h5py.File(p, "w") as f:
         f.create_group("config").attrs["num_time_steps"] = 4321
         f.create_group("event_000")
-    with pytest.raises(ValueError, match="format-2"):
+    with pytest.raises(ValueError, match="format-3"):
         io.sensor_layout(p)
+    t = write_task(str(tmp_path))
+    with h5py.File(t["sensor"], "a") as f:
+        f["config"].attrs["format_version"] = 2
+    with pytest.raises(ValueError, match="format-3"):
+        io.sensor_layout(t["sensor"])
     t = write_task(str(tmp_path))
     with h5py.File(t["sensor"], "a") as f:
         f["config"].attrs["readout_type"] = "pixel"
@@ -413,8 +416,10 @@ def test_format_1_and_pixel_files_are_refused(tmp_path):
 
 def test_task_paths(tmp_path):
     t = write_task(str(tmp_path), group="j001000", first_job=1085)
-    assert io.task_files(t["sensor"]) == {k: t[k] for k in ("sensor", "step", "hits")}
+    assert io.task_files(t["sensor"]) == {k: t[k] for k in ("sensor", "hits", "step_deposit", "label")}
     assert io.sensor_path(str(tmp_path), "j001000", os.path.basename(t["sensor"])) == t["sensor"]
+    assert io.step_file(t["sensor"], 1085) == t["steps"][1085]
+    assert all(os.path.exists(p) for p in io.task_files(t["sensor"]).values())
 
 
 # ------------------------------------------------------------------------------- the build source
@@ -465,7 +470,7 @@ def test_plan_numbers_shards_by_campaign_event(tmp_path):
     root = tmp_path / "sim"
     t0 = write_task(str(root), first_job=0, n_events=1000, n_tracks=1, n_volumes=1)
     t1 = write_task(str(root), first_job=85, n_events=1000, n_tracks=1, n_volumes=1)
-    lines = plan(Sim, "OUT", [str(root / "j000000")], events_per_task=500, events_per_shard=200)
+    lines = plan(Sim, "OUT", [str(root / "jaxtpc_wire" / "j000000")], events_per_task=500, events_per_shard=200)
     assert lines == [f"OUT/j000000/sim_wire 0 1000 200 0 {t0['sensor']}",
                      f"OUT/j000000/sim_wire 0 1000 200 85 {t1['sensor']}"]
     with pytest.raises(ValueError, match="multiple of 300"):
@@ -484,7 +489,7 @@ def test_real_task_reads():
     lay = io.sensor_layout(REAL)
     assert lay.num_time_steps == 4321 and lay.num_wires.tolist() == [[1969, 1969, 1443]] * 2
     assert lay.pedestals == {"U": 1843, "V": 1843, "Y": 410}
-    assert lay.campaign == "doraemon_2026_1M_lartpc"
+    assert lay.campaign == "doraemon_2026_f3_10k"
     with h5py.File(REAL, "r") as f:
         ids = io.event_ids(f)
         assert ids.tolist() == list(range(17000, 18000))
@@ -493,4 +498,4 @@ def test_real_task_reads():
     for p in PLANES:
         w, t, v = coo[f"volume_0_{p}"]
         assert w.size > 1000 and 0 <= w.min() and w.max() < lay.n_wires(f"volume_0_{p}")
-        assert 0 <= t.min() and t.max() < 4321 and np.abs(v).min() >= 1.0     # 2-ADC zero suppression
+        assert 0 <= t.min() and t.max() < 4321 and np.abs(v).min() >= 1.0     # 1-ADC zero suppression

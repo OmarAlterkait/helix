@@ -60,11 +60,11 @@ tree instead of the image's copy:
     scripts/corpus.sh build     SOURCE OUT              # job arrays over CHUNKS.txt
     scripts/corpus.sh all       SOURCE OUT RUN_DIR...   # the three; build waits on calibrate (afterok)
 
-    scripts/corpus.sh all sim $HELIX_CORPUS_ROOT/coeff_tpc_new $HELIX_SIM_ROOT/j00*
+    scripts/corpus.sh all sim $HELIX_CORPUS_ROOT/coeff_tpc_new $HELIX_SIM_ROOT/jaxtpc_wire/j00*
 
 `SOURCE` is `sim`, `sbnd`, `module:Class` or a build script ending in `helix.build.main(Source)`.
-For `sim`, a `RUN_DIR` is a campaign group (200 tasks, 200k events); a task is one sensor file
-(1000 events, 5 shards of 200). Environment: `EVENTS_PER_TASK` (500), `EVENTS_PER_SHARD` (sim
+For `sim`, a `RUN_DIR` is a campaign group (`doraemon_2026_f3_10k`: one group, 100 tasks); a
+task is one sensor file (1000 events, 5 shards of 200). Environment: `EVENTS_PER_TASK` (500), `EVENTS_PER_SHARD` (sim
 200, must divide 1000; else 100), `CAL_EVENTS` (100 per run), `CONFIG` (chain overrides; the same
 for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRAY_MAX` (100),
 `LOGS` (`OUT/_logs`). One task on a 2080 Ti: ~13 min, ~226 MB per shard.
@@ -76,13 +76,13 @@ for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRA
   verifier refuses a dirty tree or mixed commits. Build from a frozen worktree.
 - **One GPU type:** the profile pins `scheduler.corpus` (**S3DF:** turing, `mli:default`,
   preemptable with `--requeue`). **NERSC:** A100s only, so a NERSC build is a different corpus
-  (new digest, grid and truth); `corpus.sh` has not been run there. The campaign is not at NERSC
-  (`HELIX_SIM_ROOT: null`).
+  (new digest, grid and truth); `corpus.sh` has not been run there. The format-3 campaign is at NERSC
+  (`$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data`: wire stage, labels, edep-sim steps).
 - `goop` is optical only: build it with `python -m helix.build goop` directly.
 
 One shard by hand on a GPU node:
 
-    T=$HELIX_SIM_ROOT/j000000/jaxtpc_wire_j000085-000089
+    T=$HELIX_SIM_ROOT/jaxtpc_wire/j000000/jaxtpc_wire_j000085-000089
     scripts/helix_run.sh python -m helix.build sim --input $T/sensor/sim_wire_sensor_${T##*/}.h5 \
         --output OUT/j000000/sim_wire --device cuda --count 200 --events-per-shard 200 --shard-start 85
 
@@ -101,25 +101,22 @@ as distinct identities, not by summing `n_events`.
 
 ## 4. Truth
 
-`scripts/build_truth.py --grid WxT` writes `{name}_cells_<k>.h5` for each coeff shard from the
-campaign's `hits` / `step` / `labl` at `HELIX_SIM_ROOT`, on a cell grid of W wires x T ticks
-that the file records (d1m: `2x16`, beside the shards; any other grid with `--out`). Existing
-files are skipped, so a rerun resumes. CPU work, one process per shard. **S3DF only** (NERSC
-has no campaign; copy the cells shards with the corpus):
+The truth of record is **1 x 1** (one cell per pixel): `scripts/build_truth.py --corpus RUN_DIR`
+writes `{name}_cells_<k>.h5` beside each coeff shard from the campaign's `hits` /
+`step_deposit` / labels / edep-sim steps at `HELIX_SIM_ROOT`. Existing files are skipped, so a
+rerun resumes. CPU work, one process per shard, at any site that has the campaign:
 
     for d in $HELIX_CORPUS_ROOT/coeff_tpc_new/j00*; do
-      sbatch --account=mli:cider-ml --partition=milano -c 16 --mem=64G -t 12:00:00 \
-          --wrap="$HELIX_ROOT/scripts/helix_run.sh python scripts/build_truth.py --corpus $d --grid 2x16"
+      sbatch --account=<cpu account> --partition=<cpu partition> -c 16 --mem=128G -t 12:00:00 \
+          --wrap="$HELIX_ROOT/scripts/helix_run.sh python scripts/build_truth.py --corpus $d"
     done
 
-A finer grid as a job array of shard blocks (`scripts/truth.sh`), read with the corpus as the
-dataset's two modalities:
+Or as a job array of shard blocks: `SBATCH_ARGS=... scripts/truth.sh submit 1x1 OUT`.
 
-    SBATCH_ARGS="--account=mli:cider-ml --partition=milano" scripts/truth.sh submit 1x4 <root>/cells
-    ln -s $HELIX_CORPUS <root>/coeff                   # CoeffTPCDataset(data_root=<root>, ...)
+Any coarser grid is derived from it, exactly (`helix.data.cells.aggregate`), with no simulation:
 
-A finer truth sums exactly to a coarser one (`helix.data.cells.aggregate`; `build_truth.py --from
-<dir> --grid 2x16 --out <dir>` writes the files), so 2x16 numbers stay derivable from it.
+    scripts/helix_run.sh python scripts/build_truth.py --from RUN_DIR --grid 2x16 --out <root>/cells/j000000
+    ln -s RUN_DIR <root>/coeff/j000000             # CoeffTPCDataset(data_root=<root>, ...)
 
 **NERSC:** `$SCRATCH` is purged on inactivity. Re-stage from the durable copy:
 `rsync -a $CFS/m5238/users/oalter/coeff_tpc_d1m/ $SCRATCH/coeff_tpc_d1m/`.
@@ -238,7 +235,7 @@ arm), so run one evaluation per job.
 | the training run dir | `HELIX_CORPUS` | `$SCRATCH/coeff_tpc_d1m/j000000` | `.../coeff_tpc_d1m/j000000` |
 | runs | `HELIX_EXP` | `$CFS/m5238/users/oalter/exp/helix` (S3DF runs: `.../exp_s3df`) | `/sdf/data/neutrino/omara/exp/helix` |
 | bin tables | `HELIX_ARCHIVE` | `$CFS/m5238/users/oalter/archive` | `/sdf/data/neutrino/omara/archive` |
-| campaign | `HELIX_SIM_ROOT` | none | `.../doraemon_2026_1M_lartpc/data/jaxtpc_wire` |
+| campaign | `HELIX_SIM_ROOT` | `$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data` | `.../doraemon_campaigns/doraemon_2026_f3_10k/data` |
 | pimm | `HELIX_PIMM_ROOT` | `$HOME/nu/pimm-pin2` (pinned) | `/sdf/group/neutrino/omara/pimm-fm` |
 | transient | `HELIX_SCRATCH` | `$SCRATCH/helix`: `launcher-venv/`, `trees/`, `cache/` (XDG_CACHE_HOME) | not set |
 

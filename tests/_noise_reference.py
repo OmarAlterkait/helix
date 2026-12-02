@@ -1,11 +1,12 @@
-"""The forward noise model in numpy, bit-exact to JAXTPC (``tools/noise.py`` incoherent +
-``tools/coherent_noise.py`` coherent): the reference :mod:`helix.tpc.noise` (torch, the one the
-package uses) is tested against, statistically (torch's RNG is not numpy's)."""
+"""The forward noise model in numpy (incoherent bit-exact to JAXTPC ``tools/noise.py``; coherent:
+helix's model, the series spectrum per group with a log-normal group level): the reference
+:mod:`helix.tpc.noise` (torch, the one the package uses) is tested against, statistically (torch's
+RNG is not numpy's)."""
 import numpy as np
 
-from helix.tpc.noise import (DEFAULT_COH_BETA, DEFAULT_COH_CORNER_FREQ_HZ, DEFAULT_COH_RMS_ADC,
-                             DEFAULT_COH_SLOPE, DEFAULT_ENC, DEFAULT_GROUP_SIZE, DEFAULT_SAMPLING_RATE_HZ,
-                             DEFAULT_SERIES_SPECTRUM, _series_spectrum_shape)
+from helix.tpc.noise import (DEFAULT_COH_GROUP_SIGMA, DEFAULT_COH_RATIO, DEFAULT_ENC, DEFAULT_GROUP_SIZE,
+                             DEFAULT_SAMPLING_RATE_HZ, DEFAULT_SERIES_SPECTRUM, _series_spectrum_shape,
+                             intrinsic_rms)
 
 
 def incoherent_noise(shape, wire_lengths_m, rng, *, enc=DEFAULT_ENC,
@@ -51,64 +52,35 @@ def incoherent_noise(shape, wire_lengths_m, rng, *, enc=DEFAULT_ENC,
     return (shaped + white).astype(np.float32)
 
 
-def _coherent_spectrum(n_ticks, corner_freq_hz, spectral_slope, sampling_rate_hz):
-    """A(f) = 1 / (1 + f/f_corner)^(slope/2), with A(0) = 0 (no DC)."""
-    freqs = np.fft.rfftfreq(n_ticks, d=1.0 / sampling_rate_hz)
-    spec = 1.0 / (1.0 + freqs / corner_freq_hz) ** (spectral_slope / 2.0)
-    spec[0] = 0.0
-    return spec.astype(np.float64)
-
-
-def coherent_noise(n_channels, n_ticks, rng, *, group_size=DEFAULT_GROUP_SIZE,
-                   rms_adc=DEFAULT_COH_RMS_ADC,
-                   corner_freq_hz=DEFAULT_COH_CORNER_FREQ_HZ,
-                   spectral_slope=DEFAULT_COH_SLOPE, beta=DEFAULT_COH_BETA,
+def coherent_noise(n_channels, n_ticks, rng, *, rms_adc, group_size=DEFAULT_GROUP_SIZE,
+                   group_sigma=DEFAULT_COH_GROUP_SIGMA, series_spectrum=DEFAULT_SERIES_SPECTRUM,
                    sampling_rate_hz=DEFAULT_SAMPLING_RATE_HZ):
-    """Per-group shared waveform broadcast to channels, ``(n_channels, n_ticks)``.
-
-    Faithful numpy port of JAXTPC ``tools.coherent_noise.generate_group_waveforms``
-    + ``broadcast_to_wires``: one waveform per group with adjacent-group
-    anti-correlation (``w'(g) = w(g) - beta*(w(g-1)+w(g+1))``), then per-group RMS
-    renormalised to ``rms_adc`` **after** the coupling by the *measured* realized RMS
-    (JAXTPC 6998d81 — the coupling inflates variance, so analytic/Parseval norm of the
-    pre-coupling spectrum runs ~2% high at the default beta).
-    """
+    """Per-group shared waveform broadcast to channels, ``(n_channels, n_ticks)``: the series
+    spectrum (DC 0), RMS over groups ``rms_adc``, each group scaled by exp(group_sigma N(0,1))."""
     n_groups = (n_channels + group_size - 1) // group_size
-    spec = _coherent_spectrum(n_ticks, corner_freq_hz, spectral_slope,
-                              sampling_rate_hz)
-    n_freq = len(spec)
-
-    base = np.empty((n_groups, n_ticks), dtype=np.float32)
-    for g in range(n_groups):
-        real = rng.standard_normal(n_freq) * spec
-        imag = rng.standard_normal(n_freq) * spec
-        cpx = real + 1j * imag
-        cpx[0] = cpx[0].real
-        if n_ticks % 2 == 0:
-            cpx[-1] = cpx[-1].real
-        base[g] = np.fft.irfft(cpx, n=n_ticks)
-
-    z = np.zeros((1, n_ticks), dtype=np.float32)
-    left = np.concatenate([z, base[:-1]], axis=0)
-    right = np.concatenate([base[1:], z], axis=0)
-    waveforms = base - beta * (left + right)
-
-    # normalize AFTER coupling, by the measured realized RMS (matches JAXTPC).
-    realized = float(np.sqrt(np.mean(waveforms.astype(np.float64) ** 2)))
+    spec = _series_spectrum_shape(n_ticks, series_spectrum, sampling_rate_hz)
+    spec = np.ones(n_ticks // 2 + 1) if spec is None else spec.copy()
+    spec[0] = 0.0
+    real = rng.standard_normal((n_groups, len(spec))) * spec
+    imag = rng.standard_normal((n_groups, len(spec))) * spec
+    imag[:, 0] = 0.0
+    if n_ticks % 2 == 0:
+        imag[:, -1] = 0.0
+    wav = np.fft.irfft(real + 1j * imag, n=n_ticks, axis=1)
+    realized = float(np.sqrt(np.mean(wav ** 2)))
     if realized > 0:
-        waveforms = waveforms * (rms_adc / realized)
-
-    wire_to_group = np.arange(n_channels) // group_size
-    return waveforms[wire_to_group].astype(np.float32)
+        wav = wav * (rms_adc / realized)
+    if group_sigma > 0:
+        wav = wav * np.exp(group_sigma * rng.standard_normal((n_groups, 1)))
+    return wav[np.arange(n_channels) // group_size].astype(np.float32)
 
 
 def generate_noise(shape, *, rng, wire_lengths_m=None, incoherent=True,
                    coherent=False, enc=DEFAULT_ENC,
                    series_spectrum=DEFAULT_SERIES_SPECTRUM,
                    sampling_rate_hz=DEFAULT_SAMPLING_RATE_HZ,
-                   group_size=DEFAULT_GROUP_SIZE, coh_rms=DEFAULT_COH_RMS_ADC,
-                   coh_corner_freq_hz=DEFAULT_COH_CORNER_FREQ_HZ,
-                   coh_spectral_slope=DEFAULT_COH_SLOPE, beta=DEFAULT_COH_BETA):
+                   group_size=DEFAULT_GROUP_SIZE, coh_ratio=DEFAULT_COH_RATIO,
+                   coh_group_sigma=DEFAULT_COH_GROUP_SIGMA):
     """Return a dense ``(n_channels, n_ticks)`` noise array [ADC].
 
     Plain numpy (NOT jitted). Returns the **noise** — the caller adds it to the
@@ -125,27 +97,24 @@ def generate_noise(shape, *, rng, wire_lengths_m=None, incoherent=True,
     JAXTPC production output already carries incoherent noise, so the typical
     load-time use is ``incoherent=False, coherent=True`` (add the component
     JAXTPC omits by default); generate the full model only for noise-free input.
-    ``wire_lengths_m`` (scalar or per-channel, METERS) is required only when
-    ``incoherent=True``.
+    ``wire_lengths_m`` (scalar or per-channel, METERS) is required by both components
+    (the coherent level is ``coh_ratio`` x the median intrinsic RMS).
     """
     if len(shape) != 2:
         raise ValueError(f"generate_noise expects a 2-D (n_channels, n_ticks) "
                          f"shape, got {tuple(shape)}")
     n_ch, n_ticks = int(shape[0]), int(shape[1])
     noise = np.zeros((n_ch, n_ticks), dtype=np.float32)
+    if (incoherent or coherent) and wire_lengths_m is None:
+        raise ValueError("noise requires wire_lengths_m (scalar or per-channel, in meters)")
     if incoherent:
-        if wire_lengths_m is None:
-            raise ValueError("incoherent=True requires wire_lengths_m "
-                             "(scalar or per-channel, in meters)")
         noise += incoherent_noise((n_ch, n_ticks), wire_lengths_m, rng, enc=enc,
                                   series_spectrum=series_spectrum,
                                   sampling_rate_hz=sampling_rate_hz)
     if coherent:
-        noise += coherent_noise(n_ch, n_ticks, rng,
-                                group_size=group_size, rms_adc=coh_rms,
-                                corner_freq_hz=coh_corner_freq_hz,
-                                spectral_slope=coh_spectral_slope, beta=beta,
-                                sampling_rate_hz=sampling_rate_hz)
+        noise += coherent_noise(n_ch, n_ticks, rng, rms_adc=coh_ratio * intrinsic_rms(wire_lengths_m, enc),
+                                group_size=group_size, group_sigma=coh_group_sigma,
+                                series_spectrum=series_spectrum, sampling_rate_hz=sampling_rate_hz)
     return noise
 
 

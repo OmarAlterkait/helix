@@ -37,14 +37,12 @@ ROOTS: dict[str, str] = {
     "HELIX_CORPUS_ROOT":   "parent of built coeff corpora",
     "HELIX_CORPUS":        "ONE corpus run dir, on the fastest filesystem (the corpus is its parent; "
                            "_calib/RUNS.txt lists the runs)",
-    "HELIX_SIM_ROOT":      "JAXTPC wire campaign the corpus is built from (<campaign>/data/jaxtpc_wire)",
+    "HELIX_SIM_ROOT":      "JAXTPC wire campaign the corpus is built from (its data directory, <campaign>/data)",
     "HELIX_ARCHIVE":       "bin tables, converted checkpoints",
     "HELIX_EXP":           "run outputs (save_path, logs, exports)",
     "HELIX_PIMM_ROOT":     "the pimm checkout training runs (the site's pinned worktree)",
     "HELIX_SCRATCH":       "transient, rebuildable state: the launcher venv, frozen code trees, caches",
     "HELIX_JAXTPC_ROOT":   "JAXTPC checkout (noise spectrum, geometry)",
-    "HELIX_FINETRUTH":     "per-pixel (1 x 1) cells truth of some corpus shards ({name}_pixels_<k>.h5): the "
-                           "reference a derived grid is checked against (helix.data.cells.aggregate)",
 }
 
 #: Job kinds :func:`scheduler` knows.
