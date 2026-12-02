@@ -139,8 +139,8 @@ set) and `norm_sigma` (per corpus, normalises) are different tables. `provenance
 the helix `git` commit and `git_dirty`.
 
 **`helix-cells-4`** (`helix/data/cells.py`): simulation truth on a cell grid the file records
-(`/config` `grid_fw`, `grid_ft`; 2 wires x 16 ticks by default, a finer one sums to it
-exactly), one `{name}_cells_<k>.h5` per coeff shard (same events and order, `/ident` copied),
+(`/config` `grid_fw`, `grid_ft`). The truth of record is 1 x 1 (one cell per pixel); every
+coarser grid sums from it exactly (`aggregate`, `build_truth.py --from`). One `{name}_cells_<k>.h5` per coeff shard (same events and order, `/ident` copied),
 built by `scripts/build_truth.py` from the campaign's format-3 truth chain: hits sample ->
 JAXTPC group -> its edep-sim steps (`step_deposit`) and its pysupera fragment (label file).
 Four per-event CSR tables: `/cells` (charge `q`, the dominant hits group's share and (y, z)),

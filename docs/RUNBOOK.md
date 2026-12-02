@@ -101,25 +101,22 @@ as distinct identities, not by summing `n_events`.
 
 ## 4. Truth
 
-`scripts/build_truth.py --grid WxT` writes `{name}_cells_<k>.h5` for each coeff shard from the
-campaign's `hits` / `step_deposit` / labels / edep-sim steps at `HELIX_SIM_ROOT`, on a cell grid
-of W wires x T ticks that the file records (`2x16` beside the shards; any other grid with `--out`). Existing
-files are skipped, so a rerun resumes. CPU work, one process per shard. **S3DF only** (NERSC
-has no campaign; copy the cells shards with the corpus):
+The truth of record is **1 x 1** (one cell per pixel): `scripts/build_truth.py --corpus RUN_DIR`
+writes `{name}_cells_<k>.h5` beside each coeff shard from the campaign's `hits` /
+`step_deposit` / labels / edep-sim steps at `HELIX_SIM_ROOT`. Existing files are skipped, so a
+rerun resumes. CPU work, one process per shard, at any site that has the campaign:
 
     for d in $HELIX_CORPUS_ROOT/coeff_tpc_new/j00*; do
-      sbatch --account=mli:cider-ml --partition=milano -c 16 --mem=64G -t 12:00:00 \
-          --wrap="$HELIX_ROOT/scripts/helix_run.sh python scripts/build_truth.py --corpus $d --grid 2x16"
+      sbatch --account=<cpu account> --partition=<cpu partition> -c 16 --mem=128G -t 12:00:00 \
+          --wrap="$HELIX_ROOT/scripts/helix_run.sh python scripts/build_truth.py --corpus $d"
     done
 
-A finer grid as a job array of shard blocks (`scripts/truth.sh`), read with the corpus as the
-dataset's two modalities:
+Or as a job array of shard blocks: `SBATCH_ARGS=... scripts/truth.sh submit 1x1 OUT`.
 
-    SBATCH_ARGS="--account=mli:cider-ml --partition=milano" scripts/truth.sh submit 1x4 <root>/cells
-    ln -s $HELIX_CORPUS <root>/coeff                   # CoeffTPCDataset(data_root=<root>, ...)
+Any coarser grid is derived from it, exactly (`helix.data.cells.aggregate`), with no simulation:
 
-A finer truth sums exactly to a coarser one (`helix.data.cells.aggregate`; `build_truth.py --from
-<dir> --grid 2x16 --out <dir>` writes the files), so 2x16 numbers stay derivable from it.
+    scripts/helix_run.sh python scripts/build_truth.py --from RUN_DIR --grid 2x16 --out <root>/cells/j000000
+    ln -s RUN_DIR <root>/coeff/j000000             # CoeffTPCDataset(data_root=<root>, ...)
 
 **NERSC:** `$SCRATCH` is purged on inactivity. Re-stage from the durable copy:
 `rsync -a $CFS/m5238/users/oalter/coeff_tpc_d1m/ $SCRATCH/coeff_tpc_d1m/`.
