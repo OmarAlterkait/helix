@@ -72,12 +72,15 @@ shared: per `--events-per-shard` events, shard k is written as `PREFIX_coeff_k.h
 plan to `_calib/CHUNKS.txt` and the runs to `_calib/RUNS.txt`, calibrates one `norm_sigma`
 per run and their mean (`_calib/norm_sigma_global.npy`), then submits arrays over the plan.
 
-**The simulation source** is the JAXTPC wire campaign `doraemon_2026_1M_lartpc` (format 2;
-`helix.tpc.io`), laid out `<group>/<task>/{sensor,step,hits,labl}/`: 5 groups `j00X000` of 200
-tasks x 1000 events. A corpus run is a group, a build task is one task's sensor file, and shard
-k holds campaign events `200k .. 200k+199`. `/ident` is (run = group, source_file = sensor file
-name, event = campaign `event_id`); the noise seed (blake2b of the identity) and the holdout
-split are functions of it, not of helix's sharding. Format-1 productions are not read.
+**The simulation source** is the JAXTPC wire campaign `doraemon_2026_f3_10k` (format 3;
+`helix.tpc.io`). `HELIX_SIM_ROOT` is the campaign's `data/` directory: the wire stage
+`jaxtpc_wire/<group>/<task>/{sensor,hits,step_deposit}/sim_wire_{kind}_<task>.h5`, pysupera's
+labels `supera_wire/<group>/supera_wire_<jobs>/`, and the edep-sim steps
+`edepsim/<group>/edepsim_j<job>-<job>_step.h5`. A task is 5 generator jobs x 200 = 1000 events.
+A corpus run is a group, a build task is one task's sensor file, and shard k holds campaign
+events `200k .. 200k+199`. `/ident` is (run = group, source_file = sensor file name, event =
+campaign `event_id`); the noise seed (blake2b of the identity) and the holdout split are
+functions of it, not of helix's sharding. Other formats are not read.
 
 ## 4. The TPC chain (`helix/tpc`)
 
@@ -85,19 +88,29 @@ split are functions of it, not of helix's sharding. Format-1 productions are not
 
 1. pedestal; channel status (dead, noisy and baseline-step rows excluded);
 2. DWT: **coif3, level 4**, periodization (`helix.core.wavelet`);
-3. **coherent gate** (`helix.tpc.coherent_gate`) on the readout's channel groups: per band and
-   pass, the common mode of each (group, position) over non-signal rows is subtracted where it
-   is small against its MAD scale `sigc`, and with `tau` also where it is large unless more than
-   `tau` of the group's rows were flagged as signal. Simulation (`SIM_BASE`): the noise model's
-   64-wire blocks per plane, kgate = ksig = 3, 2 passes, **tau 0.05**, global `sigc`. SBND
-   (`SBND_DEFAULT`): front-end boards across planes, per-group `sigc`, no `tau`;
+3. **coherent gate** (`helix.tpc.coherent_gate`), per plane on the readout's integer group
+   labels (`ReadoutMap.labels`; -1 = excluded row). Per band and group: the shared waveform M is
+   a clipped mean over non-signal rows; own noise s, shared noise c (MAD of M) and r = shared /
+   own are measured per group (groups under `min_group` rows use the band's pooled values); M is
+   kept (refused) where `|M| >= K c` and subtracted elsewhere, K = `ksig` (3) if r < floor / ksig
+   else `khi` (5), floor = `threshold.floor`. Where the local level of M (window `burst_window`
+   of the band; positions where the pass-1 clip left out more than `burst_occ` of the rows do
+   not count) exceeds `burst_factor` x c, c is the local level. Signal is re-detected between
+   passes; a position refused in pass 1 is released in pass 2 only if at least `guard` of the
+   group's rows there are signal-free. The settings are the same for every detector
+   (`coherent_gate.DEFAULTS`); only `groups` differs: SBND `femb` (a front-end board's segment
+   on each plane), simulation `block` (the noise model's 64-wire blocks). `groups: null`
+   disables removal;
 4. **hysteresis threshold** (`helix.tpc.threshold_rows`): sigma per plane and band, seeds at
    kappa = 1.0 times the universal threshold, grown through floor = 2.0 sigma; the finest band
    **D1 is dropped**; kept values rounded to a power-of-two step <= sigma / 16.
 
-**The noise model** (`helix.tpc.noise`): incoherent ENC with the MicroBooNE series spectrum plus
-one coherent waveform per 64-wire group (neighbours anti-correlated), then `digitize`. It runs
-at build, seeded per event, so the corpus holds exactly one noise realisation per event.
+**The noise model** (`helix.tpc.noise`): incoherent ENC `sqrt(white^2 + (y + z L)^2)` with the
+measured MicroBooNE series spectrum (`DEFAULT_ENC = (0.90, 0.79, 0.22)`), plus one coherent
+waveform per group of 64 contiguous wires with the same spectrum, at `coh_ratio` (0.5) x the
+plane's median intrinsic RMS and a per-group log-normal level (sd of log `coh_group_sigma`,
+0.4), then `digitize`. Both components need the wire lengths. It runs at build, seeded per
+event, so the corpus holds exactly one noise realisation per event.
 
 Float32 reductions depend on the GPU generation, so one GPU type builds a corpus.
 

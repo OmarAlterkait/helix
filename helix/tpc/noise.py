@@ -6,11 +6,13 @@ Two additive components:
 * **incoherent** — per-channel independent noise, ENC = ``sqrt(white^2 + (y + z*L)^2)`` (MicroBooNE
   model, arXiv:1705.07341): a frequency-shaped series component renormalised to ``y + z*L`` per channel
   (the measured spectrum by default, as JAXTPC ``_noise_core``) plus flat white noise;
-* **coherent** — one waveform per GROUP of ``group_size`` contiguous channels, adjacent groups
-  anti-correlated by ``beta``, renormalised to ``rms_adc`` after the coupling (JAXTPC
-  ``tools/coherent_noise.py``). Not divided by sqrt(N): it must survive averaging over the group,
-  which is what the chain's coherent gate (on the readout's groups, the same ``wire // group_size``)
-  removes.
+* **coherent** — one waveform per GROUP of ``group_size`` contiguous channels, with the same shaped
+  spectrum as the series component (it enters before the shaper), DC removed. The median group's
+  RMS is ``coh_ratio`` x the plane's median intrinsic RMS ``sqrt(x^2 + (y + z*L)^2)``, times a per-group
+  log-normal factor (sd of log ``coh_group_sigma``, median 1). Defaults (ratio 0.5, sd 0.4) sit between
+  raw SBND (~0.35, board spread ~0.45) and raw ICARUS (0.45-1.2 by plane, board spread ~0.2). Not
+  divided by sqrt(N): it must survive averaging over the group, which is what the chain's coherent
+  gate (on the readout's groups, the same ``wire // group_size``) removes.
 
 The simulation corpus is built with these functions (``python -m helix.build sim``). Realisations come
 from per-event torch generators (seeded by the caller): reproducible on one device type, not across
@@ -28,11 +30,9 @@ import torch
 # (white_x [ADC], series_y [ADC], series_z [ADC/m]); wire length L is in METERS.
 DEFAULT_ENC = (0.90, 0.79, 0.22)
 DEFAULT_SAMPLING_RATE_HZ = 2.0e6  # 2 MHz (0.5 us / tick)
-# coherent component (JAXTPC tools/coherent_noise.py defaults)
-DEFAULT_COH_RMS_ADC = 2.5
-DEFAULT_COH_CORNER_FREQ_HZ = 20_000.0
-DEFAULT_COH_SLOPE = 1.5
-DEFAULT_COH_BETA = 0.15
+# coherent component: level as a ratio of the intrinsic RMS, per-group log-normal spread
+DEFAULT_COH_RATIO = 0.5
+DEFAULT_COH_GROUP_SIGMA = 0.4
 DEFAULT_GROUP_SIZE = 64
 
 #: Sentinel for the MEASURED series spectrum shipped in ``data/``. It is the
@@ -134,75 +134,50 @@ def _incoherent_torch(shape, wire_lengths_m, *, gen, enc, series_spectrum,
     return (shaped + white).to(torch.float32)
 
 
-def _coherent_spectrum_torch(n_ticks, corner_freq_hz, spectral_slope,
-                             sampling_rate_hz, device):
-    """A(f) = 1/(1 + f/f_corner)^(slope/2), A(0) = 0 (no DC)."""
-    freqs = torch.fft.rfftfreq(n_ticks, d=1.0 / sampling_rate_hz, device=device)
-    spec = 1.0 / (1.0 + freqs / corner_freq_hz) ** (spectral_slope / 2.0)
-    spec[0] = 0.0
-    return spec.to(torch.float32)
-
-
-def _coherent_torch(n_channels, n_ticks, *, gen, group_size, rms_adc,
-                    corner_freq_hz, spectral_slope, beta, sampling_rate_hz, device,
-                    shape='analytic', series_spectrum=DEFAULT_SERIES_SPECTRUM, group_sigma=0.0):
-    """Coherent noise (n_channels, n_ticks): all groups' shaped waveforms at once, adjacent-group
-    anti-correlation ``w - beta*(w_{g-1}+w_{g+1})``, the RMS set to ``rms_adc`` by the MEASURED RMS
-    after the coupling (JAXTPC 6998d81: the analytic pre-coupling norm runs ~2% high at the default
-    beta), broadcast by ``wire // group_size``."""
+def _coherent_torch(n_channels, n_ticks, *, gen, group_size, rms_adc, group_sigma, series_spectrum,
+                    sampling_rate_hz, device):
+    """Coherent noise (n_channels, n_ticks): one waveform per group with the series spectrum (DC 0),
+    normalised to RMS ``rms_adc`` over groups, then each group scaled by exp(group_sigma * N(0,1)) (so
+    ``rms_adc`` is the median group's level), broadcast by ``wire // group_size``."""
     n_groups = (n_channels + group_size - 1) // group_size
-    if shape == 'series':                             # same shaped spectrum as the intrinsic series noise
-        spec = _series_spectrum_torch(n_ticks, series_spectrum, sampling_rate_hz, device)
-        if spec is None:
-            raise ValueError("coherent shape 'series' needs a series spectrum")
-        spec = spec.clone()
-        spec[0] = 0.0
-    elif shape == 'analytic':
-        spec = _coherent_spectrum_torch(n_ticks, corner_freq_hz, spectral_slope,
-                                        sampling_rate_hz, device)        # (n_freq,)
-    else:
-        raise ValueError(f"unknown coherent shape {shape!r}")
+    spec = _series_spectrum_torch(n_ticks, series_spectrum, sampling_rate_hz, device)
+    if spec is None:
+        spec = torch.ones(n_ticks // 2 + 1, dtype=torch.float32, device=device)
+    spec = spec.clone()
+    spec[0] = 0.0
     real = torch.randn(n_groups, spec.numel(), generator=gen, device=device) * spec
     imag = torch.randn(n_groups, spec.numel(), generator=gen, device=device) * spec
     imag[:, 0] = 0.0                                  # DC real (zero imag, alias-free)
     if n_ticks % 2 == 0:
         imag[:, -1] = 0.0                            # Nyquist real (even n)
-    base = torch.fft.irfft(torch.complex(real, imag), n=n_ticks, dim=1)  # (n_groups, n_ticks)
-
-    z = base.new_zeros(1, n_ticks)
-    left = torch.cat([z, base[:-1]], dim=0)
-    right = torch.cat([base[1:], z], dim=0)
-    wav = base - beta * (left + right)
-
+    wav = torch.fft.irfft(torch.complex(real, imag), n=n_ticks, dim=1)  # (n_groups, n_ticks)
     realized = wav.pow(2).mean().sqrt()
     if float(realized) > 0:
         wav = wav * (rms_adc / realized)
-    if group_sigma > 0:                               # per-group level: log-normal, median 1
+    if group_sigma > 0:
         wav = wav * torch.exp(group_sigma * torch.randn(n_groups, 1, generator=gen, device=device))
-
     wire_to_group = torch.arange(n_channels, device=device) // group_size
     return wav[wire_to_group].to(torch.float32)
+
+
+def intrinsic_rms(wire_lengths_m, enc=DEFAULT_ENC):
+    """Median over wires of the intrinsic RMS sqrt(x^2 + (y + z*L)^2) [ADC]."""
+    L = np.asarray(wire_lengths_m, dtype=np.float64).reshape(-1)
+    return float(np.median(np.sqrt(enc[0] ** 2 + (enc[1] + enc[2] * L) ** 2)))
 
 
 def add_intrinsic_noise(grids, geom, *, seeds, enc=DEFAULT_ENC,
                         coherent=True, incoherent=False,
                         sampling_rate_hz=DEFAULT_SAMPLING_RATE_HZ,
-                        group_size=DEFAULT_GROUP_SIZE, coh_rms=DEFAULT_COH_RMS_ADC,
-                        coh_corner_freq_hz=DEFAULT_COH_CORNER_FREQ_HZ,
-                        coh_spectral_slope=DEFAULT_COH_SLOPE, beta=DEFAULT_COH_BETA,
-                        series_spectrum=DEFAULT_SERIES_SPECTRUM,
-                        coh_shape='analytic', coh_ratio=None, coh_group_sigma=0.0):
+                        group_size=DEFAULT_GROUP_SIZE, coh_ratio=DEFAULT_COH_RATIO,
+                        coh_group_sigma=DEFAULT_COH_GROUP_SIGMA,
+                        series_spectrum=DEFAULT_SERIES_SPECTRUM):
     """Add fresh forward noise to per-plane dense grids in place; returns ``grids``.
 
     ``grids`` : ``{plane_id: (B, W, T)}`` on-device. ``geom`` : registry with
-    ``n_wires``/``n_ticks`` (+ ``wire_lengths`` per plane when ``incoherent``).
-    ``seeds`` : ``(B,)`` per-event content-addressed seeds.
-
-    Coherent options (defaults reproduce the original model):
-    ``coh_shape`` 'analytic' (1/(1+f/f_corner)^(slope/2)) or 'series' (the same shaped spectrum as the
-    intrinsic series noise); ``coh_ratio`` if set, the coherent RMS is ``coh_ratio`` x the plane's median
-    intrinsic RMS sqrt(x^2+(y+zL)^2) (needs ``wire_lengths``) instead of ``coh_rms``; ``coh_group_sigma``
-    per-group log-normal level factor (sd of log, median 1).
+    ``n_wires``/``n_ticks`` and ``wire_lengths`` per plane (both components need it: the coherent
+    level is ``coh_ratio`` x the plane's median intrinsic RMS). ``seeds`` : ``(B,)`` per-event
+    content-addressed seeds.
 
     Each component draws from its own per-event torch Generator (seeded by ``seeds[b]``),
     advanced across planes in canonical-id order.
@@ -215,24 +190,24 @@ def add_intrinsic_noise(grids, geom, *, seeds, enc=DEFAULT_ENC,
     # of the canonical plane id (not dict insertion / HDF5 enumeration order).
     gids = sorted(grids.keys())
 
+    def lengths(gid, what):
+        wl = geom[gid].get('wire_lengths')
+        if wl is None:
+            raise ValueError(f"{what} noise needs 'wire_lengths' for plane {gid} "
+                             "(configure wire_lengths_per_plane / the geometry registry)")
+        return wl
+
     if coherent:
         for b in range(B):
             gen = torch.Generator(device=dev)
             gen.manual_seed((int(seeds[b]) ^ _COH_SEED_SALT) & ((1 << 63) - 1))
             for gid in gids:
                 _, W, T = grids[gid].shape
-                rms = coh_rms
-                if coh_ratio is not None:
-                    wl = geom[gid].get('wire_lengths')
-                    if wl is None:
-                        raise ValueError(f"coh_ratio needs 'wire_lengths' for plane {gid}")
-                    L = np.asarray(wl, dtype=np.float64).reshape(-1)
-                    rms = float(coh_ratio) * float(np.median(np.sqrt(enc[0] ** 2 + (enc[1] + enc[2] * L) ** 2)))
                 grids[gid][b] += _coherent_torch(
-                    W, T, gen=gen, group_size=group_size, rms_adc=rms,
-                    corner_freq_hz=coh_corner_freq_hz, spectral_slope=coh_spectral_slope,
-                    beta=beta, sampling_rate_hz=sampling_rate_hz, device=dev,
-                    shape=coh_shape, series_spectrum=series_spectrum, group_sigma=coh_group_sigma)
+                    W, T, gen=gen, group_size=group_size,
+                    rms_adc=float(coh_ratio) * intrinsic_rms(lengths(gid, 'coherent'), enc),
+                    group_sigma=float(coh_group_sigma), series_spectrum=series_spectrum,
+                    sampling_rate_hz=sampling_rate_hz, device=dev)
 
     if incoherent:
         for b in range(B):
@@ -240,13 +215,8 @@ def add_intrinsic_noise(grids, geom, *, seeds, enc=DEFAULT_ENC,
             gen.manual_seed((int(seeds[b]) ^ _INCOH_SEED_SALT) & ((1 << 63) - 1))
             for gid in gids:
                 _, W, T = grids[gid].shape
-                wl = geom[gid].get('wire_lengths')
-                if wl is None:
-                    raise ValueError(
-                        f"incoherent noise needs 'wire_lengths' for plane {gid} "
-                        "(configure wire_lengths_per_plane / the geometry registry)")
                 grids[gid][b] += _incoherent_torch(
-                    (W, T), wl, gen=gen, enc=enc, series_spectrum=series_spectrum,
+                    (W, T), lengths(gid, 'incoherent'), gen=gen, enc=enc, series_spectrum=series_spectrum,
                     sampling_rate_hz=sampling_rate_hz, device=dev)
     return grids
 
