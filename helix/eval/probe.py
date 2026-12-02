@@ -589,7 +589,8 @@ class Labels(CellProbe):
     is what a representation is for. Both tasks fit on the same rows.
 
     Scored with the balanced accuracy (``macro_recall``, the mean per-class recall: the classes
-    run from ~53% of cells (le) to ~0.4% (michel)) with its event-bootstrap interval, and each
+    run from ~53% of cells (le) to ~0.4% (michel) on d1m; on format 3 (helix-cells-4,
+    20 probe events) le 44%, michel 0.8%) with its event-bootstrap interval, and each
     class's recall; ``macro_recall_ev`` the same with every scored event's rows weighing equally;
     ``prior`` the classes' shares of the scored cells. Every covered signal cell of a scored event
     is scored. (Before 8946ba3 these were the ``labels`` metric, on at most 3,000 signal cells per

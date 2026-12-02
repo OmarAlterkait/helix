@@ -25,6 +25,11 @@ from helix.model.loss import cat_head_sparse
 # way every step). block_scales is the largest block of mask_mode="block", in
 # doublings of a location (make_mask).
 #
+# mask_ratio is a number (every random / block step hides that share) or a pair (lo, hi): each
+# random / block step draws its share uniformly from [lo, hi] (make_mask), so the model does not
+# learn to expect one hidden share. Plane steps ignore it. The loss is per occupied hidden slot,
+# so a varying share needs no reweighting.
+#
 # act_ckpt recomputes each block's activations in the backward pass instead of
 # storing them: ~1.3x the step for a fraction of the activation memory, which is
 # what lets d > 1024 fit a 40 GB card.
@@ -82,8 +87,38 @@ def block_mask(B, ratio, scale, offset, gen=None):
     return hide[inv]
 
 
+def mask_ratio_spec(ratio):
+    """``ratio`` as :func:`make_mask` takes it: a float in [0, 1], or a ``(lo, hi)`` pair with
+    ``0 <= lo <= hi <= 1`` (a list, as a config read back from JSON holds it, becomes a tuple)."""
+    if isinstance(ratio, (list, tuple)):
+        if len(ratio) != 2:
+            raise ValueError(f"mask_ratio {ratio!r}: a number or a pair (lo, hi)")
+        lo, hi = float(ratio[0]), float(ratio[1])
+        if not 0.0 <= lo <= hi <= 1.0:
+            raise ValueError(f"mask_ratio {ratio!r}: needs 0 <= lo <= hi <= 1")
+        return lo, hi
+    r = float(ratio)
+    if not 0.0 <= r <= 1.0:
+        raise ValueError(f"mask_ratio {ratio!r}: needs 0 <= ratio <= 1")
+    return r
+
+
+def draw_ratio(ratio, rnd):
+    """One step's hidden share: ``ratio`` itself if a number, else ``lo + (hi - lo) * u`` with
+    ``u`` one draw of ``rnd`` (make_mask's, which honours its generator). A number draws nothing,
+    so a fixed-ratio mask is the same draw sequence as before ranges existed."""
+    r = mask_ratio_spec(ratio)
+    if isinstance(r, float):
+        return r
+    lo, hi = r
+    return lo + (hi - lo) * float(rnd(1)[0])
+
+
 def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
     """mode: random | block | plane.
+
+    ``ratio`` is a number or a ``(lo, hi)`` pair, drawn uniformly once per call for the random
+    and block modes (:func:`draw_ratio`).
 
     * ``random`` -- each token hidden with probability ``ratio``.
     * ``block``  -- ``ratio`` of the tokens, hidden in whole BLOCKS: a view's wire x time region,
@@ -104,11 +139,13 @@ def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
     own = gen is not None and gen.device.type == dev.type
     rnd = (lambda *s: torch.rand(*s, generator=gen, device=dev)) if own else (lambda *s: torch.rand(*s, device=dev))
     if mode == "random":
-        return rnd(n) < ratio
+        r = draw_ratio(ratio, rnd)
+        return rnd(n) < r
     if mode == "block":
+        r = draw_ratio(ratio, rnd)
         sc = int(torch.randint(0, int(block_scales) + 1, (), generator=gen if own else None,
                                device=dev if own else "cpu"))
-        return block_mask(B, ratio, sc, rnd(2).double(), gen if own else None)
+        return block_mask(B, r, sc, rnd(2).double(), gen if own else None)
     if mode != "plane":
         raise ValueError(f"mask mode must be 'random', 'block' or 'plane', got {mode!r}")
     # Cross-plane: hide whole planes. Puncturing EVERY volume, measured on a real
@@ -615,6 +652,8 @@ def build_fm(cfg=None, **kw):
     if unknown:
         raise TypeError(f"unknown FM config key(s) {unknown}; known: {sorted(fm_keys())}")
     train = {k: opts.pop(k) for k in list(opts) if k in _TRAIN_OPTS}
+    if "mask_ratio" in train:
+        train["mask_ratio"] = mask_ratio_spec(train["mask_ratio"])
     model = FMModel(**opts)
     for k, v in train.items():
         setattr(model, k, v)

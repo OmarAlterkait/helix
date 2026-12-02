@@ -563,3 +563,64 @@ def test_pad_input_columns_pads_only_the_embedding():
     k = next(k for k, v in sd.items() if v.dim() == 2 and k != "embed.weight")
     sd[k] = sd[k][:, :-1].clone()                       # as if a checkpoint had a narrower layer
     assert pad_input_columns(new, sd)[k].shape == sd[k].shape
+
+
+# ------------------------------------------------------------ the mask-ratio range
+
+def _drawn(seed, lo, hi):
+    """The share a ``(lo, hi)`` mask draws first from a CPU generator seeded ``seed``."""
+    return lo + (hi - lo) * float(torch.rand(1, generator=torch.Generator().manual_seed(seed))[0])
+
+
+@pytest.mark.parametrize("mode", ["random", "block"])
+def test_a_ratio_range_draws_a_share_per_step_within_it(mode):
+    """``mask_ratio=(lo, hi)``: each step hides a share drawn uniformly from [lo, hi] -- in both
+    random and block modes -- and the share varies from step to step."""
+    lo, hi = 0.5, 0.95
+    B = _loc_batch()
+    model = build_fm(dict(SMALL, mask_mode=mode, mask_ratio=(lo, hi)))
+    shares = []
+    for seed in range(40):
+        r = _drawn(seed, lo, hi)
+        assert lo <= r <= hi
+        share = float(model.make_mask(B, gen=torch.Generator().manual_seed(seed)).float().mean())
+        assert abs(share - r) < (0.03 if mode == "random" else 0.01), (seed, r, share)
+        shares.append(share)
+    assert min(shares) < 0.6 and max(shares) > 0.85, "the share does not span its range"
+    assert len({round(s, 4) for s in shares}) > 30
+
+
+def test_a_ratio_range_is_reproducible_under_a_fixed_generator():
+    B = _loc_batch()
+    for mode in ("random", "block"):
+        draws = {make_mask(B, mode, (0.5, 0.95), 1, torch.Generator().manual_seed(7), block_scales=3)
+                 .numpy().tobytes() for _ in range(5)}
+        assert len(draws) == 1, mode
+
+
+def test_a_fixed_ratio_draws_exactly_as_before():
+    """A number draws nothing extra, so a recorded run's masks (and the evaluator's seeded ones)
+    are unchanged: (r, r) is a different draw sequence, a plain r is the old one."""
+    B = _loc_batch()
+    g = torch.Generator().manual_seed(5)
+    old = torch.rand(B["n_cells"], generator=g) < 0.75
+    assert torch.equal(make_mask(B, "random", 0.75, 1, torch.Generator().manual_seed(5)), old)
+
+
+def test_mask_ratio_accepts_a_pair_from_a_config_and_refuses_nonsense():
+    """A config read back from JSON holds the pair as a list; build_fm makes it a tuple of
+    floats. Anything else is refused at build, not on the first step."""
+    from helix.model.fm import mask_ratio_spec
+    assert build_fm(dict(SMALL, mask_ratio=[0.5, 0.95])).mask_ratio == (0.5, 0.95)
+    assert build_fm(dict(SMALL, mask_ratio=0.75)).mask_ratio == 0.75
+    for bad in ((0.9, 0.5), (0.5,), (0.2, 0.5, 0.9), 1.5, (-0.1, 0.5)):
+        with pytest.raises(ValueError):
+            mask_ratio_spec(bad)
+
+
+def test_plane_steps_ignore_the_ratio_range():
+    """A plane step hides whole views whatever ``mask_ratio`` is."""
+    B = _loc_batch()
+    a = make_mask(B, "plane", (0.5, 0.95), 1, torch.Generator().manual_seed(2))
+    b = make_mask(B, "plane", 0.75, 1, torch.Generator().manual_seed(2))
+    assert torch.equal(a, b)

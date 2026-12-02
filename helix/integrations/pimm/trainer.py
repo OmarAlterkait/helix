@@ -126,29 +126,36 @@ class FMTrainer(Trainer):
         return int(n) * int(self.cfg.epoch)
 
     def _resolve_cadence(self):
-        """Fill every ``"auto"`` cadence from the run's actual step count (:mod:`helix.model.schedule`).
+        """Fill every ``"auto"`` / ``"epoch"`` cadence from the run's actual step count
+        (:mod:`helix.model.schedule`).
 
         A config states intent (epochs, model width), never a step count: that follows from
         the corpus, the split and the GPU count. ``"auto"`` is accepted for the scheduler's
-        ``warmup`` and, in every hook, ``save_freq``; hooks are patched as config and, if pimm
-        has built them already, as objects.
+        ``warmup`` and, in every hook, ``save_freq``; ``save_freq="epoch"`` saves once per epoch
+        (its steps, ``iters_per_epoch``), so with ``save_iter_checkpoints=True`` every epoch keeps
+        an ``iter_N.pth`` that can be probed. Hooks are patched as config and, if pimm has built
+        them already, as objects.
         """
         from helix.model import schedule as cadence
         steps = self._total_steps()
         core = unwrap_model(self.model)
         fm = getattr(core, "fm", core)            # the denoiser's encoder is an FM
-        val = dict(save_freq=cadence.save_every(steps))
+        val = {("save_freq", "auto"): cadence.save_every(steps),
+               ("save_freq", "epoch"): max(1, steps // max(1, int(self.cfg.epoch)))}
         sch = self.cfg.scheduler
         if sch.get("warmup") == "auto":
             sch.warmup = cadence.warmup_steps(steps, fm.d, fm.d_base)
+        saves = set()
         for h in list(self.cfg.hooks) + list(getattr(self, "hooks", None) or []):
-            for k, v in val.items():
-                if isinstance(h, dict) and h.get(k) == "auto":
+            for (k, word), v in val.items():
+                if isinstance(h, dict) and h.get(k) == word:
                     h[k] = v
-                elif not isinstance(h, dict) and getattr(h, k, None) == "auto":
+                    saves.add(v)
+                elif not isinstance(h, dict) and getattr(h, k, None) == word:
                     setattr(h, k, v)
+                    saves.add(v)
         self.logger.info(f"cadence over {steps} steps: warmup {sch.get('warmup')}, "
-                         f"save every {val['save_freq']}")
+                         f"save every {sorted(saves) or None}")
 
 
 def scaled_lr(lr, ref_world, world):

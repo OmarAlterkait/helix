@@ -448,6 +448,119 @@ def test_a_pilot_arm_and_its_cooldown_read_one_tokenizer(arm):
         check_tokenizers(c.data, m)
 
 
+F3_ARMS = ("fm_f3_loc", "fm_f3_ms", "fm_f3_merged_loc", "fm_f3_merged_ms")
+
+
+def _f3_configs(arm, tmp_path=None):
+    """``(stable, cooldown)`` of a format-3 arm through pimm's own loader; with ``tmp_path``, each
+    also dumped as pimm writes ``config.py`` and read back (what a resumed link reads)."""
+    from pimm.utils.config import Config
+
+    from helix.paths import SiteError
+
+    d = pathlib.Path(CONFIG).parent
+    try:
+        cfgs = [Config.fromfile(str(d / f"{n}.py")) for n in (arm, f"{arm}_cooldown")]
+    except (SiteError, FileNotFoundError) as exc:
+        pytest.skip(f"config needs a root or corpus this site does not have: {exc}")
+    if tmp_path is not None:
+        out = []
+        for i, c in enumerate(cfgs):
+            c.dump(str(tmp_path / f"{arm}_{i}.py"))
+            out.append(Config.fromfile(str(tmp_path / f"{arm}_{i}.py")))
+        cfgs = out
+    return cfgs
+
+
+@pimm_required
+@pytest.mark.parametrize("arm", F3_ARMS)
+def test_a_format3_arm_reaches_the_model_with_its_mask_range(arm, tmp_path):
+    """The format-3 arms set ``mask_ratio=(0.5, 0.95)`` in the CONFIG FILE (a ``key=value`` list
+    override is rewritten by the launcher; a config file is not). Through pimm's loader, through
+    its ``config.py`` dump and read-back, and through ``resolved_config.json`` (JSON: a list), the
+    range reaches build_fm as two numbers, in the stable config and its cooldown alike; the
+    cooldown also reads the stable arm's tokenizer, masking and corpus, from its own run."""
+    import json
+
+    from pimm.engines._train_utils import _to_plain_data
+
+    from helix.integrations.pimm.trainer import check_tokenizers
+    from helix.model import build_fm
+    from helix.model.checkpoint import model_config, tokenizer_config
+
+    small = dict(n_plane=6, n_bins=8, d=32, blocks=1, dec_blocks=1, heads=2)
+    for cfgs in (_f3_configs(arm), _f3_configs(arm, tmp_path)):
+        stable, cool = cfgs
+        for c in (stable, cool):
+            assert tuple(c.model["mask_ratio"]) == (0.5, 0.95)
+            plain = json.loads(json.dumps(_to_plain_data(c), default=str))
+            arch = model_config(plain)
+            m = build_fm(dict(arch, **small))
+            assert m.mask_ratio == (0.5, 0.95) and all(isinstance(x, float) for x in m.mask_ratio)
+            assert (m.mask_mode, m.plane_frac) == ("block", 0.1)
+            assert m.block_scales == (3 if arm.endswith("_ms") else 0)
+            check_tokenizers(c.data, m)
+            assert tokenizer_config(plain) == tokenizer_config(json.loads(json.dumps(_to_plain_data(stable),
+                                                                                     default=str)))
+            tr = c.data["train"]
+            assert pathlib.Path(tr["data_root"]).name == "coeff_tpc_f3" and tr["split_role"] == "train"
+            assert dict(tr["holdout"]["fractions"]) == dict(train=0.95, val=0.03, probe=0.02)
+            assert pathlib.Path(c.model["bins"]).name == "coeff_bins_f3_j000000_noisy.pt"
+        assert stable.epoch == 8 and cool.epoch == 1 and cool.data["train"]["max_len"] == 76000
+        assert pathlib.Path(cool.model["init"]).name == arm
+        assert pathlib.Path(stable.save_path).name == arm and pathlib.Path(cool.save_path).name == f"{arm}_cooldown"
+        merged = "merged" in arm
+        assert (tokenizer_config(json.loads(json.dumps(_to_plain_data(stable), default=str))).tt is not None) == merged
+
+
+@pimm_required
+def test_the_format3_hooks_are_fm_pys_but_a_kept_save_per_epoch():
+    """fm_f3_loc.py restates fm.py's hook list (a list is replaced, not merged) to change one
+    thing: the saver keeps ``iter_<N>.pth`` once per epoch. Everything else must stay fm.py's."""
+    from pimm.utils.config import Config
+
+    from helix.paths import SiteError
+
+    d = pathlib.Path(CONFIG).parent
+    try:
+        base, f3 = Config.fromfile(str(d / "fm.py")), Config.fromfile(str(d / "fm_f3_loc.py"))
+    except (SiteError, FileNotFoundError) as exc:
+        pytest.skip(f"config needs a root or corpus this site does not have: {exc}")
+    saver = lambda hs: [dict(h) for h in hs if h["type"] == "CheckpointSaverIteration"]
+    rest = lambda hs: [dict(h) for h in hs if h["type"] != "CheckpointSaverIteration"]
+    assert rest(f3.hooks) == rest(base.hooks)
+    assert [h["type"] for h in f3.hooks] == [h["type"] for h in base.hooks]
+    assert saver(f3.hooks) == [dict(type="CheckpointSaverIteration", save_freq="epoch",
+                                    save_iter_checkpoints=True)]
+    for n in F3_ARMS[1:] + tuple(f"{a}_cooldown" for a in F3_ARMS):
+        assert "hooks" not in _config_names(d / f"{n}.py"), n
+
+
+@pimm_required
+@pytest.mark.parametrize("epochs,per_epoch", [(8, 5937), (1, 4750), (3, 7)])
+def test_save_freq_epoch_saves_once_per_epoch(epochs, per_epoch):
+    """FMTrainer resolves ``save_freq="epoch"`` to one epoch's steps (and ``"auto"`` as before),
+    so CheckpointSaverIteration's ``step % save_freq`` fires exactly at every epoch end."""
+    import logging
+    from types import SimpleNamespace
+
+    from pimm.utils.config import ConfigDict
+
+    from helix.integrations.pimm.trainer import FMTrainer
+    from helix.model import schedule
+
+    hooks = [dict(type="CheckpointSaverIteration", save_freq="epoch", save_iter_checkpoints=True),
+             dict(type="CheckpointSaverIteration", save_freq="auto")]
+    fake = SimpleNamespace(cfg=ConfigDict(dict(epoch=epochs, hooks=hooks, scheduler=dict(warmup=10))),
+                           model=SimpleNamespace(d=64, d_base=64), logger=logging.getLogger("t"),
+                           hooks=None, _total_steps=lambda: per_epoch * epochs)
+    FMTrainer._resolve_cadence(fake)
+    assert fake.cfg.hooks[0]["save_freq"] == per_epoch
+    assert fake.cfg.hooks[1]["save_freq"] == schedule.save_every(per_epoch * epochs)
+    fires = [s for s in range(1, per_epoch * epochs + 1) if s % fake.cfg.hooks[0]["save_freq"] == 0]
+    assert fires == [per_epoch * (k + 1) for k in range(epochs)]
+
+
 def test_training_runs_a_pinned_pimm():
     """A site that pins pimm names a full commit, and scripts/submit.sh refuses any other HEAD or a
     dirty checkout at HELIX_PIMM_ROOT. Where that checkout is reachable, it IS at the pin."""

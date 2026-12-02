@@ -115,13 +115,20 @@ def _real_event():
 
 @pytest.mark.parametrize("grid", GRIDS, ids=str)
 def test_the_joins_agree_on_numpy_and_torch_real(grid):
-    """The production geometry on a real event; the 1 x 4 truth keys are the 2 x 16 truth's
-    sub-cells. Up to 400k cells, sampled."""
+    """The production geometry on a real event; the query keys are the truth's cells on ``grid``:
+    summed up from a finer truth (the 1 x 1 truth of record, helix-cells-4), or the sub-cells of a
+    coarser one. Up to 400k cells, sampled."""
     meta, coeff, rec = _real_event()
     cfg = PatchConfig()
     ck = _tokens(coeff, cfg, meta["band_lengths"], meta["gids"], meta["n_wires"])
     assert len(np.unique(ck)) == len(ck) > 1000
-    truth = rec["key"] if grid == rec["grid"] else sub_cells(rec["key"], rec["grid"], grid).ravel()
+    tg, g = C.Grid(*rec["grid"]), C.Grid(*grid)
+    if g == tg:
+        truth = rec["key"]
+    elif g.fw % tg.fw == 0 and g.ft % tg.ft == 0:
+        truth = C.aggregate(rec, g)["key"]
+    else:
+        truth = sub_cells(rec["key"], tg, g).ravel()
     keys = _query_keys(ck, meta["band_lengths"], cfg, grid, truth, np.random.default_rng(2), n_max=400_000)
     n, covered = _same_everywhere(keys, ck, meta["band_lengths"], cfg, grid)
     assert covered > n // 4
