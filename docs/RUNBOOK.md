@@ -76,8 +76,8 @@ for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRA
   verifier refuses a dirty tree or mixed commits. Build from a frozen worktree.
 - **One GPU type:** the profile pins `scheduler.corpus` (**S3DF:** turing, `mli:default`,
   preemptable with `--requeue`). **NERSC:** A100s only, so a NERSC build is a different corpus
-  (new digest, grid and truth); `corpus.sh` has not been run there. The campaign is not at NERSC
-  (`HELIX_SIM_ROOT: null`).
+  (new digest, grid and truth); `corpus.sh` has not been run there. The format-3 campaign is at NERSC
+  (`$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data`: wire stage, labels, edep-sim steps).
 - `goop` is optical only: build it with `python -m helix.build goop` directly.
 
 One shard by hand on a GPU node:
@@ -235,7 +235,7 @@ arm), so run one evaluation per job.
 | the training run dir | `HELIX_CORPUS` | `$SCRATCH/coeff_tpc_d1m/j000000` | `.../coeff_tpc_d1m/j000000` |
 | runs | `HELIX_EXP` | `$CFS/m5238/users/oalter/exp/helix` (S3DF runs: `.../exp_s3df`) | `/sdf/data/neutrino/omara/exp/helix` |
 | bin tables | `HELIX_ARCHIVE` | `$CFS/m5238/users/oalter/archive` | `/sdf/data/neutrino/omara/archive` |
-| campaign | `HELIX_SIM_ROOT` | none | `.../doraemon_campaigns/doraemon_2026_f3_10k/data` |
+| campaign | `HELIX_SIM_ROOT` | `$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data` | `.../doraemon_campaigns/doraemon_2026_f3_10k/data` |
 | pimm | `HELIX_PIMM_ROOT` | `$HOME/nu/pimm-pin2` (pinned) | `/sdf/group/neutrino/omara/pimm-fm` |
 | transient | `HELIX_SCRATCH` | `$SCRATCH/helix`: `launcher-venv/`, `trees/`, `cache/` (XDG_CACHE_HOME) | not set |
 
