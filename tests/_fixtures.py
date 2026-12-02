@@ -42,8 +42,7 @@ from helix.build import build
 #
 #     HELIX_PIMM_ROOT       the pimm checkout the config/step contracts import
 #     HELIX_CORPUS          a built coeff corpus
-#     HELIX_SIM_ROOT        the JAXTPC wire campaign (<campaign>/data/jaxtpc_wire)
-#     HELIX_FINETRUTH       a 1 x 1 cells truth of some corpus shards
+#     HELIX_SIM_ROOT        the JAXTPC wire campaign's data directory (<campaign>/data)
 #
 
 def _opt(name):
@@ -80,16 +79,15 @@ CORPUS = _opt("HELIX_CORPUS")
 #: it, so this is a ROOT, not one file.
 SIM_ROOT = _opt("HELIX_SIM_ROOT")
 
-#: The 1 x 1 truth of some corpus shards, which a derived grid is checked against.
-FINETRUTH = _opt("HELIX_FINETRUTH")
-
 #: The task the real-data tests read: it holds an event with an empty volume (entry 202).
 SIM_GROUP, SIM_TASK = "j000000", "jaxtpc_wire_j000085-000089"
 
 
 def sim_file(kind="sensor", group=SIM_GROUP, task=SIM_TASK):
-    """One task's ``kind`` (sensor / step / hits / labl) file beneath :data:`SIM_ROOT`."""
-    return os.path.join(SIM_ROOT, group, task, kind, f"sim_wire_{kind}_{task}.h5")
+    """One task's ``kind`` (sensor / hits / step_deposit / label) file beneath :data:`SIM_ROOT`."""
+    from helix.tpc import io
+    sensor = os.path.join(SIM_ROOT, io.STAGE, group, task, "sensor", f"sim_wire_sensor_{task}.h5")
+    return io.task_files(sensor)[kind]
 
 
 def describe():
@@ -101,24 +99,28 @@ def describe():
 
 # ---- a synthetic JAXTPC campaign task ----------------------------------------------------
 
-# A synthetic JAXTPC wire campaign task: ``sensor``, ``step`` and ``hits`` files in the layout and
-# format of ``doraemon_2026_1M_lartpc`` (format 2, helix/tpc/io.py), and the task's pysupera ``labl``
-# (pimm-data ``supera_labl``), small enough for a test.
+# A synthetic JAXTPC wire campaign task in the layout and format of ``doraemon_2026_f3_10k``
+# (format 3, helix/tpc/io.py), small enough for a test. Under the campaign's data directory:
 #
-#     <root>/<group>/<task>/{sensor,step,hits,labl}/sim_wire_{kind}_<task>.h5
+#     jaxtpc_wire/<group>/<task>/{sensor,hits,step_deposit}/sim_wire_{kind}_<task>.h5
+#     supera_wire/<group>/supera_wire_<jobs>/supera_wire_<jobs>.h5     pysupera's labels
+#     edepsim/<group>/edepsim_j<job>-<job>_step.h5                      edep-sim's steps, per job
 #
-# Every file has ``/config`` (format_version 2, production_version, git_commit), ``/dprod/events``
-# and ``entry_NNNNNN`` groups carrying the campaign identity (event_id, job_id, job_event). The sensor
-# holds per volume and plane a sparse digitized readout (delta-encoded COO, raw ADC = pedestal +
-# signal); ``step`` per deposit ``de``, ``charge`` and quantised ``positions`` (uint16 *
-# ``pos_step_mm`` + ``pos_origin_{x,y,z}``); ``hits`` per plane compact particles (tracks) of one to
-# three groups each, scattered over the plane, some placed on top of one another so cells hold charge
-# from several tracks; one group's samples may land on the same pixel more than once.
+# The wire-stage files have ``/config`` (format_version 3, production_version, git_commit), and
+# every file ``/dprod/events`` and ``entry_NNNNNN`` groups carrying the campaign identity
+# (event_id, job_id, job_event); a step file's entries are its job's events. The sensor holds per
+# volume and plane a sparse digitized readout (delta-encoded COO, raw ADC = pedestal + signal).
+# Per volume, tracks of one to three JAXTPC groups each: a group's steps are consecutive edep-sim
+# rows (``step_deposit``: ``step_index`` diff-coded, ``group_runs``, ``charge``), with steps in no
+# volume between them; ``hits`` per plane one block per group, scattered over the plane, some
+# tracks on top of one another so cells hold charge from several tracks, and one group's samples
+# may land on the same pixel more than once. The label gives each group a fragment: a track's own,
+# none (-1) for every 7th track, and one group of every 6th multi-group track another fragment
+# (a track split between fragments); instances, semantic types and PDGs drawn.
 #
-# An (entry, volume) listed in ``empty`` has nothing deposited, written as the simulator writes it:
-# sensor plane groups with no datasets and no attrs; hits ``n_actual = 0``, planes with no entries,
-# ``group_to_track`` holding only the null group, no per-deposit arrays; a step volume with
-# ``n_actual = 0`` and no datasets.
+# An (entry, volume) listed in ``empty`` has nothing deposited, written as the simulator writes
+# it: sensor plane groups with no datasets and no attrs; hits planes, step_deposit and label
+# volume with zero-length datasets.
 #
 
 CAMPAIGN = "test_campaign"
@@ -127,6 +129,11 @@ PLANES = ("U", "V", "Y")
 N_WIRES = {"U": 40, "V": 40, "Y": 30}
 PEDESTAL = {"U": 1843, "V": 1843, "Y": 410}
 EVENTS_PER_JOB = 200
+SCALE = 0.625                          # hits charge unit (e-)
+
+#: pdg codes the fixture's particles draw from: the five PID classes (one sign-flipped) and one
+#: outside them (a kaon -> pid -1)
+PDGS = (22, 11, 13, -13, 211, 2212, 321)
 
 
 def task_name(first_job, n_jobs=5):
@@ -135,25 +142,33 @@ def task_name(first_job, n_jobs=5):
 
 def _config(f, n_volumes, kind):
     cfg = f.create_group("config")
-    cfg.attrs.update(format_version=2, production_version=CAMPAIGN, git_commit="abc", git_dirty=False,
-                     readout_type="wire", n_volumes=n_volumes)
+    cfg.attrs.update(format_version=3, production_version=CAMPAIGN, git_commit="abc", git_dirty=False,
+                     readout_type="wire", n_volumes=n_volumes, role=kind)
     cfg["num_wires"] = np.array([[N_WIRES[p] for p in PLANES]] * n_volumes, np.int32)
+    cfg["pedestals"] = np.array([[PEDESTAL[p] for p in PLANES]] * n_volumes, np.int32)
     if kind == "sensor":
         cfg.attrs["num_time_steps"] = N_TICKS
-        cfg["pedestals"] = np.array([[PEDESTAL[p] for p in PLANES]] * n_volumes, np.int32)
 
 
-def _hits_plane(rng, centres):
-    """One hits plane group's arrays from ``[(group_id, cw, ct)]``."""
-    cw, ct, gid, sz, pk, dw, dt, qs = [], [], [], [], [], [], [], []
+def _ident(f, ids):
+    ev = f.create_group("dprod").create_group("events")
+    ev["event_id"], ev["job_id"], ev["job_event"] = ids, ids // EVENTS_PER_JOB, ids % EVENTS_PER_JOB
+
+
+def _hits_plane(pg, rng, centres):
+    """One hits plane group from ``[(group (0-based), cw, ct)]``."""
+    cw, ct, gid, sz, ow, ot, q = [], [], [], [], [], [], []
     for g, w, t in centres:
         n = int(rng.integers(3, 40))
-        cw.append(w); ct.append(t); gid.append(g); sz.append(n); pk.append(rng.uniform(50, 2000))
-        dw.append(rng.integers(-3, 4, n)); dt.append(rng.integers(-12, 13, n)); qs.append(rng.integers(0, 65536, n))
-    return dict(center_wires=np.array(cw, np.int16), center_times=np.array(ct, np.int16),
-                group_ids=np.array(gid, np.int32), group_sizes=np.array(sz, np.uint16),
-                peak_charges=np.array(pk, np.float32), delta_wires=np.concatenate(dw).astype(np.int8),
-                delta_times=np.concatenate(dt).astype(np.int8), charges_u16=np.concatenate(qs).astype(np.uint16))
+        cw.append(w); ct.append(t); gid.append(g + 1); sz.append(n)
+        ow.append(rng.integers(-3, 4, n)); ot.append(rng.integers(-12, 13, n)); q.append(rng.integers(16, 4000, n))
+    cat = lambda xs, dt: np.concatenate(xs).astype(dt) if xs else np.zeros(0, dt)  # noqa: E731
+    pg["group_center_wire"], pg["group_center_time"] = np.array(cw, np.int16), np.array(ct, np.int16)
+    pg["group_ids"], pg["group_sizes"] = np.array(gid, np.int32), np.array(sz, np.uint16)
+    pg["offset_wire"], pg["offset_time"] = cat(ow, np.int8), cat(ot, np.int8)
+    pg["charge"] = cat(q, np.int32)
+    pg["charge"].attrs.update(scale_factor=SCALE, units="electron")
+    pg.attrs["n_entries"] = int(sum(sz))
 
 
 def _sensor_plane(rng, g, p):
@@ -171,105 +186,122 @@ def _sensor_plane(rng, g, p):
 
 
 def write_task(root, group="j000000", first_job=0, n_events=3, seed=0, n_volumes=2, n_tracks=30, empty=()):
-    """One task of jobs ``first_job ..`` holding campaign events ``first_job * 200 ..``.
+    """One task of jobs ``first_job ..`` holding campaign events ``first_job * 200 ..``, under the
+    campaign data directory ``root``.
 
-    Returns ``dict(sensor=, step=, hits=, truth={(entry, label): dense pedestal-subtracted image})``.
+    Returns ``dict(sensor=, hits=, step_deposit=, label=, steps={job: path},
+    truth={(entry, label): dense pedestal-subtracted image})``.
     """
     rng = np.random.default_rng(seed)
     task = task_name(first_job)
-    paths = {k: os.path.join(root, group, task, k, f"sim_wire_{k}_{task}.h5") for k in ("sensor", "step", "hits")}
+    jobs = task.split("_", 2)[2]
+    paths = {k: os.path.join(root, "jaxtpc_wire", group, task, k, f"sim_wire_{k}_{task}.h5")
+             for k in ("sensor", "hits", "step_deposit")}
+    paths["label"] = os.path.join(root, "supera_wire", group, f"supera_wire_{jobs}", f"supera_wire_{jobs}.h5")
     for p in paths.values():
         os.makedirs(os.path.dirname(p), exist_ok=True)
+    os.makedirs(os.path.join(root, "edepsim", group), exist_ok=True)
     first = first_job * EVENTS_PER_JOB
     ids = np.arange(first, first + n_events, dtype=np.int64)
-    truth = {}
-    with h5py.File(paths["sensor"], "w") as fe, h5py.File(paths["hits"], "w") as fh, \
-            h5py.File(paths["step"], "w") as fs:
-        for kind, f in (("sensor", fe), ("hits", fh), ("step", fs)):
+    truth, steps, sfiles = {}, {}, {}
+    fe, fh, fd, fl = (h5py.File(paths[k], "w") for k in ("sensor", "hits", "step_deposit", "label"))
+    try:
+        for kind, f in (("sensor", fe), ("hits", fh), ("step_deposit", fd)):
             _config(f, n_volumes, kind)
-            ev = f.create_group("dprod").create_group("events")
-            ev.attrs["order"] = "sorted"
-            ev["event_id"], ev["job_id"], ev["job_event"] = ids, ids // EVENTS_PER_JOB, ids % EVENTS_PER_JOB
+        for f in (fe, fh, fd, fl):
+            _ident(f, ids)
+        fl.attrs.update(layout="label", readout_type="wire")
         for pos, eid in enumerate(ids.tolist()):
-            ee, eh, es = (f.create_group(f"entry_{pos:06d}") for f in (fe, fh, fs))
-            for g in (ee, eh, es):
-                g.attrs.update(event_id=eid, job_id=eid // EVENTS_PER_JOB, job_event=eid % EVENTS_PER_JOB,
-                               source_index=(eid - first) // EVENTS_PER_JOB,
-                               source_event_idx=eid % EVENTS_PER_JOB, n_volumes=n_volumes)
-            eh.attrs["threshold"] = 25.0
+            job, jev = eid // EVENTS_PER_JOB, eid % EVENTS_PER_JOB
+            ee, eh, ed, el = (f.create_group(f"entry_{pos:06d}") for f in (fe, fh, fd, fl))
+            for g in (ee, eh, ed, el):
+                g.attrs.update(event_id=eid, job_id=job, job_event=jev)
+            for g in (ee, eh, ed):
+                g.attrs.update(source_index=(eid - first) // EVENTS_PER_JOB, source_event_idx=jev, n_volumes=n_volumes)
+            eh.attrs["threshold"] = 10.0
+            st_tid, st_de, st_pos = [], [], []                       # the event's edep-sim steps
+            n_frag, g_frag_all = 0, []
+
+            def no_volume_steps(k):
+                st_tid.extend(rng.integers(0, 10_000, k).tolist()); st_de.extend(rng.uniform(0, 0.05, k).tolist())
+                st_pos.extend(rng.uniform(-3000, 3000, (k, 3)).tolist())
+
             for v in range(n_volumes):
-                sv_e = ee.create_group(f"volume_{v}")
-                hv, sv = eh.create_group(f"volume_{v}"), es.create_group(f"volume_{v}")
+                se, hv = ee.create_group(f"volume_{v}"), eh.create_group(f"volume_{v}")
+                dv, lv = ed.create_group(f"volume_{v}"), el.create_group(f"volume_{v}")
                 if (pos, v) in empty:
                     for p in PLANES:
-                        sv_e.create_group(p)
+                        se.create_group(p)
                         truth[(pos, f"volume_{v}_{p}")] = np.zeros((N_WIRES[p], N_TICKS), np.float32)
-                    hv.attrs.update(n_actual=0, n_groups=1); sv.attrs["n_actual"] = 0
-                    hv["group_to_track"] = np.zeros(1, np.int32)
-                    for p in PLANES:
-                        hv.create_group(p).attrs.update(n_entries=0, n_groups_plane=0)
+                        _hits_plane(hv.create_group(p), rng, [])
+                    for k, dt in (("step_index", np.uint32), ("group_runs", np.uint16), ("charge", np.float32),
+                                  ("photons", np.float32), ("in_window", np.uint8)):
+                        dv[k] = np.zeros(0, dt)
+                    dv.attrs["n_steps"] = 0
+                    lv["fragment_id"], lv["is_le"] = np.zeros(0, np.int32), np.zeros(0, bool)
                     continue
                 for p in PLANES:
-                    truth[(pos, f"volume_{v}_{p}")] = _sensor_plane(rng, sv_e.create_group(p), p)
+                    truth[(pos, f"volume_{v}_{p}")] = _sensor_plane(rng, se.create_group(p), p)
+                rows, runs, g_frag, centres = [], [], [], {p: [] for p in PLANES}
                 n_groups = 0
-                g2t, centres = [], {p: [] for p in PLANES}
                 for trk in range(n_tracks):
                     tid = int(rng.integers(0, 10_000))
+                    frag = -1 if trk % 7 == 0 else n_frag
+                    n_frag += frag >= 0
                     if trk % 5 == 4 and centres["U"]:                 # on top of the previous track
                         base = {p: centres[p][-1][1:] for p in PLANES}
                     else:
                         base = {p: (int(rng.integers(40, 900)), int(rng.integers(200, 3000))) for p in PLANES}
-                    for _ in range(int(rng.integers(1, 4))):
+                    k_groups = int(rng.integers(1, 4))
+                    for j in range(k_groups):
+                        if rng.random() < 0.3:
+                            no_volume_steps(int(rng.integers(1, 3)))
+                        k = int(rng.integers(1, 7))
+                        rows += list(range(len(st_tid), len(st_tid) + k)); runs.append(k)
+                        st_tid.extend([tid] * k); st_de.extend(rng.uniform(0, 0.05, k).tolist())
+                        st_pos.extend(rng.uniform(-2000, 2000, (k, 3)).tolist())
+                        split = trk % 6 == 5 and j == k_groups - 1 and k_groups > 1 and frag >= 0
+                        g_frag.append(n_frag if split else frag)
+                        n_frag += split
                         for p in PLANES:
                             centres[p].append((n_groups, base[p][0] + int(rng.integers(-2, 3)),
                                                base[p][1] + int(rng.integers(-8, 9))))
-                        g2t.append(tid); n_groups += 1
-                n_dep = 4 * n_groups
-                hv.attrs.update(n_actual=n_dep, n_groups=n_groups)
-                sv.attrs.update(n_actual=n_dep, pos_step_mm=0.3, pos_origin_x=float(rng.uniform(-2000, 0)),
-                                pos_origin_y=float(rng.uniform(-2000, 0)), pos_origin_z=float(rng.uniform(-2000, 0)))
-                hv["group_to_track"] = np.array(g2t, np.int32)
-                hv["deposit_to_group"] = rng.integers(0, n_groups, n_dep).astype(np.int32)
-                sv["de"] = rng.uniform(0, 0.05, n_dep).astype(np.float16)
-                sv["charge"] = rng.uniform(0, 5000, n_dep).astype(np.float32)
-                sv["positions"] = rng.integers(0, 13000, (n_dep, 3)).astype(np.uint16)
+                        n_groups += 1
+                rows = np.array(rows, np.int64)
+                dv["step_index"] = np.diff(rows, prepend=0).astype(np.uint32)
+                dv["group_runs"] = np.array(runs, np.uint16)
+                dv["charge"] = rng.uniform(0, 5000, len(rows)).astype(np.float32)
+                dv["photons"] = rng.uniform(0, 5000, len(rows)).astype(np.float32)
+                dv["in_window"] = np.full(len(rows), 7, np.uint8)
+                dv.attrs["n_steps"] = len(rows)
+                lv["fragment_id"] = np.array(g_frag, np.int32)
+                lv["is_le"] = np.zeros(len(g_frag), bool)
+                g_frag_all += g_frag
                 for p in PLANES:
-                    pg = hv.create_group(p)
-                    for k, a in _hits_plane(rng, centres[p]).items():
-                        pg[k] = a
-    paths["labl"] = _write_labl(root, group, task, ids, fh_path=paths["hits"], seed=seed)
-    return dict(paths, truth=truth)
-
-
-#: pdg codes the fixture's particles draw from: the five PID classes (one sign-flipped) and one
-#: outside them (a kaon -> pid -1)
-PDGS = (22, 11, 13, -13, 211, 2212, 321)
-
-
-def _write_labl(root, group, task, ids, fh_path, seed):
-    """The task's labl: every hits track listed in ``track/``, owned by its own fragment row except
-    every 7th (fragment -1); each fragment its own instance, semantic types and PDGs drawn."""
-    rng = np.random.default_rng(seed + 1)
-    path = os.path.join(root, group, task, "labl", f"sim_wire_labl_{task}.h5")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with h5py.File(fh_path, "r") as fh, h5py.File(path, "w") as f:
-        f.create_group("config").attrs.update(labl_format="supera-labl/1", readout_type="wire")
-        ev = f.create_group("dprod").create_group("events")
-        ev["event_id"], ev["job_id"], ev["job_event"] = ids, ids // EVENTS_PER_JOB, ids % EVENTS_PER_JOB
-        for pos, eid in enumerate(ids.tolist()):
-            src = fh[f"entry_{pos:06d}"]
-            tids = np.unique(np.concatenate([src[v]["group_to_track"][:] for v in src if v.startswith("volume_")]))
-            n = len(tids)
-            e = f.create_group(f"entry_{pos:06d}")
-            e.attrs.update(event_id=eid, job_id=eid // EVENTS_PER_JOB, job_event=eid % EVENTS_PER_JOB)
-            frag = np.arange(n, dtype=np.int32)
-            frag[::7] = -1
-            e["track/id"], e["track/fragment"] = tids.astype(np.int32), frag
-            e["particle/fragment_sem_type"] = rng.integers(1, 6, n).astype(np.int8)
-            e["particle/instance_sem_type"] = rng.integers(1, 6, n).astype(np.int8)
-            e["particle/fragment_instance"] = np.arange(n, dtype=np.int32)
-            e["particle/pdg"] = rng.choice(PDGS, n).astype(np.int32)
-    return path
+                    _hits_plane(hv.create_group(p), rng, centres[p])
+            no_volume_steps(2)
+            n = n_frag
+            part = el.create_group("particles")
+            part["id"] = np.arange(n, dtype=np.int32)
+            part["frag_sem_type"] = rng.integers(1, 6, n).astype(np.int8)
+            inst = np.arange(n, dtype=np.int32)
+            inst[1::4] = inst[0:-1:4][:len(inst[1::4])]              # some fragments share an instance
+            part["frag_inst_id"] = inst
+            part["inst_sem_type"] = np.where(inst == np.arange(n), rng.integers(1, 6, n), -1).astype(np.int8)
+            part["pdg"] = rng.choice(PDGS, n).astype(np.int32)
+            if job not in steps:
+                steps[job] = os.path.join(root, "edepsim", group, f"edepsim_j{job:06d}-{job:06d}_step.h5")
+                sfiles[job] = h5py.File(steps[job], "w")
+                _ident(sfiles[job], np.arange(job * EVENTS_PER_JOB, (job + 1) * EVENTS_PER_JOB, dtype=np.int64))
+            es = sfiles[job].create_group(f"entry_{jev:06d}")
+            es.attrs.update(event_id=eid, job_id=job, job_event=jev)
+            es["track_id"] = np.array(st_tid, np.int32)
+            es["de"] = np.array(st_de, np.float32)
+            es["positions"] = np.array(st_pos, np.float32).reshape(-1, 3)
+    finally:
+        for f in (fe, fh, fd, fl, *sfiles.values()):
+            f.close()
+    return dict(paths, steps=steps, truth=truth)
 
 
 def write_geometry(path, n_volumes=2):

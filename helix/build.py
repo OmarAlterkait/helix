@@ -536,7 +536,9 @@ class SimSource:
 
     def shard_attrs(self):
         """What the coeff shards record about the input beyond the chain: the noise and its inputs."""
+        from helix.tpc import noise as N
         noise = dict(kind="colored", incoherent=True, coherent=True, group_size=self.group_size,
+                     coh_ratio=N.DEFAULT_COH_RATIO, coh_group_sigma=N.DEFAULT_COH_GROUP_SIGMA,
                      spectrum=os.path.basename(self.npz))
         prov = dict(geom=os.path.basename(self.geom_path), geom_sha256=_sha256(self.geom_path),
                     spectrum=os.path.basename(self.npz), spectrum_sha256=_sha256(self.npz),

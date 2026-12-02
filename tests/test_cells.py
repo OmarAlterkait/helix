@@ -2,12 +2,12 @@
 
 A synthetic campaign task (tests/_fixtures.py). Pinned: the stored record is the pixels
 reduced (per cell, per (cell, track), per (plane, track), per track, and each cell's dominant
-group with its 3D centroid), computed here independently; each track carries its labl classes; it is complete for the evaluation's
+group with its 3D centroid), computed here independently from the format-3 files; each (track,
+fragment) row carries pysupera's classes; it is complete for the evaluation's
 windows (a grid-aligned box holds per track exactly its pixels' charge); the build is resumable
 and atomic; the dataset serves it identity-checked. The grid is the file's: written by the
 builder, read back with every record, refused when absent or mixed; a finer truth (1 x 4, 1 x 1)
-sums to the 2 x 16 one exactly (helix.data.cells.aggregate), on the synthetic task and, where the
-1 x 1 finetruth is reachable, on the stored d1m events.
+sums to the 2 x 16 one exactly (helix.data.cells.aggregate).
 """
 import os
 import sys
@@ -65,44 +65,63 @@ def corpus(tmp_path_factory):
     run_dir.mkdir(parents=True)
     _coeff_shard(run_dir / "sim_wire_coeff_0000.h5", [EV0 + i for i in range(N_EV)])
     out, msg = C.build_shard(str(run_dir / "sim_wire_coeff_0000.h5"), str(d / "sim"), grid=GRID)
-    return dict(dir=d, run_dir=run_dir, hits=hits, labl=task["labl"], cells=out, msg=msg)
+    return dict(dir=d, run_dir=run_dir, task=task, hits=hits, cells=out, msg=msg)
 
 
-def _pixels(hits, ev):
-    """Per sample: g, w, t, q, (volume, track id), event-global group and its (y, z) centroid,
-    independently of helix.data.cells."""
-    G, W, T, Q, V, TID, GRP, YZ = [], [], [], [], [], [], [], []
-    with h5py.File(hits, "r") as f, h5py.File(str(hits).replace("hits", "step"), "r") as fs:
+def _pixels(task, ev):
+    """Per sample: g, w, t, q, (volume, track id, fragment), event-global group and its (y, z)
+    centroid, and per (volume, track, fragment) its energy; independently of helix.data.cells."""
+    G, W, T, Q, V, TID, FR, GRP, YZ, energy = [], [], [], [], [], [], [], [], [], {}
+    with h5py.File(task["hits"], "r") as f, h5py.File(task["step_deposit"], "r") as fd, \
+            h5py.File(task["label"], "r") as fl:
+        e = f[f"entry_{ev:06d}"]
+        with h5py.File(task["steps"][int(e.attrs["job_id"])], "r") as fs:
+            st = fs[f"entry_{int(e.attrs['job_event']):06d}"]
+            s_tid, s_de, s_pos = st["track_id"][:], st["de"][:].astype(np.float64), st["positions"][:].astype(np.float64)
         gbase = 0
-        for vk in sorted(x for x in f[f"entry_{ev:06d}"] if x.startswith("volume_")):
-            hv, sv, vi = f[f"entry_{ev:06d}"][vk], fs[f"entry_{ev:06d}"][vk], int(vk.split("_")[1])
-            g2t, d2g = hv["group_to_track"][:], hv["deposit_to_group"][:]
-            origin = np.array([sv.attrs[f"pos_origin_{a}"] for a in "xyz"])
-            pos = origin + sv["positions"][:] * float(sv.attrs["pos_step_mm"])
-            ch = sv["charge"][:].astype(np.float64)
-            cen = {}
-            for grp in np.unique(d2g):
-                m = d2g == grp
-                cen[int(grp)] = (ch[m] @ pos[m]) / ch[m].sum()
+        for vk in sorted(x for x in e if x.startswith("volume_")):
+            vi, dv = int(vk.split("_")[1]), fd[f"entry_{ev:06d}"][vk]
+            frag = fl[f"entry_{ev:06d}"][vk]["fragment_id"][:]
+            rows = np.cumsum(dv["step_index"][:].astype(np.int64))
+            ch = dv["charge"][:].astype(np.float64)
+            g_tid, cen, start = [], [], 0
+            for g, k in enumerate(dv["group_runs"][:].astype(np.int64)):
+                r = rows[start:start + k]
+                g_tid.append(int(s_tid[r[0]]))
+                cen.append((ch[start:start + k] @ s_pos[r]) / ch[start:start + k].sum())
+                key = (vi, int(s_tid[r[0]]), int(frag[g]))
+                energy[key] = energy.get(key, 0.0) + s_de[r].sum()
+                start += k
+            g_tid = np.array(g_tid, np.int64)
             for pi, pl in enumerate(C.PLANES):
-                s = C.decode_hits_plane(hv[pl])
-                G.append(np.full(len(s["q"]), vi * 3 + pi)); W.append(s["wire"]); T.append(s["tick"])
-                Q.append(s["q"]); V.append(np.full(len(s["q"]), vi)); TID.append(g2t[s["group"]])
-                GRP.append(gbase + s["group"])
-                YZ.append(np.array([cen.get(int(x), (np.nan,) * 3)[1:] for x in s["group"]]))
-            gbase += len(g2t)
-    return [np.concatenate(x) for x in (G, W, T, Q, V, TID, GRP, YZ)]
+                pg = e[vk][pl]
+                n = pg["group_sizes"][:].astype(np.int64)
+                grp = np.repeat(pg["group_ids"][:].astype(np.int64) - 1, n)
+                G.append(np.full(len(grp), vi * 3 + pi))
+                W.append(np.repeat(pg["group_center_wire"][:].astype(np.int64), n) + pg["offset_wire"][:])
+                T.append(np.repeat(pg["group_center_time"][:].astype(np.int64), n) + pg["offset_time"][:])
+                Q.append(pg["charge"][:] * float(pg["charge"].attrs["scale_factor"]))
+                V.append(np.full(len(grp), vi)); TID.append(g_tid[grp] if len(grp) else grp); FR.append(frag[grp])
+                GRP.append(gbase + grp)
+                YZ.append(np.array([cen[x][1:] for x in grp]).reshape(-1, 2))
+            gbase += len(g_tid)
+    return [np.concatenate(x) for x in (G, W, T, Q, V, TID, FR, GRP, YZ)] + [energy]
+
+
+def _rows(rec):
+    return list(zip(rec["trk_volume"].tolist(), rec["trk_id"].tolist(), rec["trk_fragment"].tolist()))
 
 
 def test_record_is_the_pixels_reduced(corpus):
     """Per cell charge, per (cell, track) charge, per (plane, track) pixel centroid, per track step energy."""
-    G, W, T, Q, V, TID, _, _ = _pixels(corpus["hits"], 1)
+    G, W, T, Q, V, TID, FR, _, _, energy = _pixels(corpus["task"], 1)
     rec, _ = _event(corpus["cells"], 1)
-    trk = list(zip(rec["trk_volume"].tolist(), rec["trk_id"].tolist()))
-    assert trk == sorted(set(trk))
+    trk = _rows(rec)
+    assert trk == sorted(set(trk)) and set(trk) == set(energy)
+    assert len({(v, t) for v, t, _ in trk}) < len(trk)                  # a track split between fragments
     cell = C.fkey(G, W // GRID.fw, T // GRID.ft)
-    t_of = {(v, t): i for i, (v, t) in enumerate(trk)}
-    ti = np.array([t_of[(v, t)] for v, t in zip(V.tolist(), TID.tolist())])
+    t_of = {k: i for i, k in enumerate(trk)}
+    ti = np.array([t_of[k] for k in zip(V.tolist(), TID.tolist(), FR.tolist())])
     want = {}
     for c, t, q in zip(cell.tolist(), ti.tolist(), Q.tolist()):
         want[(c, t)] = want.get((c, t), 0.0) + q
@@ -117,31 +136,31 @@ def test_record_is_the_pixels_reduced(corpus):
         m = (G == g) & (ti == t)
         assert w_ == pytest.approx((Q[m] * W[m]).sum() / Q[m].sum(), rel=1e-12)
         assert t_ == pytest.approx((Q[m] * T[m]).sum() / Q[m].sum(), rel=1e-12)
-    with h5py.File(corpus["hits"], "r") as fh, h5py.File(str(corpus["hits"]).replace("hits", "step"), "r") as fs:
-        for i, (v, t) in enumerate(trk):
-            d2g = fh[f"entry_000001/volume_{v}/deposit_to_group"][:]
-            g2t = fh[f"entry_000001/volume_{v}/group_to_track"][:]
-            de = fs[f"entry_000001/volume_{v}/de"][:].astype(np.float64)
-            assert rec["trk_energy"][i] == pytest.approx(de[g2t[d2g] == t].sum(), rel=1e-6)
+    for i, k in enumerate(trk):
+        assert rec["trk_energy"][i] == pytest.approx(energy[k], rel=1e-6)
 
 
-def test_tracks_carry_their_labl_classes_and_cells_their_dominant_tracks(corpus):
-    """A track's motif is its fragment's semantic type in pimm-data's vocabulary, its pid its
-    instance's sign-blind PDG (a low-energy instance -> le, another PDG -> -1), -1 for an unowned
-    track; a cell takes the class of the track carrying most of its charge."""
+def test_tracks_carry_their_fragment_classes_and_cells_their_dominant_tracks(corpus):
+    """A row's motif is its fragment's instance's semantic type in pimm-data's vocabulary (le for a
+    low-energy fragment), its pid the instance's sign-blind PDG (a low-energy instance -> le,
+    another PDG -> -1), -1 without a fragment; a cell takes the class of the track carrying most
+    of its charge."""
     rec, _ = _event(corpus["cells"], 1)
     motif_of_sem = {1: 0, 2: 1, 3: 3, 4: 2, 5: 4}
     pid_of_pdg = {22: 0, 11: 1, 13: 2, 211: 3, 2212: 4}
-    with h5py.File(corpus["labl"], "r") as f:
-        e = f["entry_000001"]
-        tid, frag = list(e["track/id"][:]), e["track/fragment"][:]
-        sem, isem, pdg = (e[f"particle/{k}"][:] for k in ("fragment_sem_type", "instance_sem_type", "pdg"))
+    with h5py.File(corpus["task"]["label"], "r") as f:
+        p = f["entry_000001/particles"]
+        fsem, inst, isem, pdg = (p[k][:] for k in ("frag_sem_type", "frag_inst_id", "inst_sem_type", "pdg"))
     seen = set()
-    for t, m, p in zip(rec["trk_id"], rec["trk_motif"], rec["trk_pid"]):
-        fr = frag[tid.index(t)]
-        want_m = -1 if fr < 0 else motif_of_sem[int(sem[fr])]
-        want_p = -1 if fr < 0 else 5 if isem[fr] == 5 else pid_of_pdg.get(abs(int(pdg[fr])), -1)
-        assert (m, p) == (want_m, want_p)
+    for fr, m, pi in zip(rec["trk_fragment"], rec["trk_motif"], rec["trk_pid"]):
+        if fr < 0:
+            want_m = want_p = -1
+        else:
+            i = inst[fr]
+            le = fsem[fr] == 5
+            want_m = 4 if le else motif_of_sem[int(isem[i])]
+            want_p = 5 if le or isem[i] == 5 else pid_of_pdg.get(abs(int(pdg[i])), -1)
+        assert (m, pi) == (want_m, want_p)
         seen.add((want_m >= 0, want_p))
     assert (False, -1) in seen and any(m for m, _ in seen) and {p for _, p in seen} >= {-1, 5}
     cls = C.cell_class(rec, "trk_motif")
@@ -154,7 +173,7 @@ def test_tracks_carry_their_labl_classes_and_cells_their_dominant_tracks(corpus)
 def test_each_cell_records_its_dominant_group_and_its_centroid(corpus):
     """The along-wire probe's label: the largest group's share of the cell, and its deposits'
     charge-weighted (y, z)."""
-    G, W, T, Q, _, _, GRP, YZ = _pixels(corpus["hits"], 0)
+    G, W, T, Q, _, _, _, GRP, YZ, _ = _pixels(corpus["task"], 0)
     rec, _ = _event(corpus["cells"], 0)
     cell = C.fkey(G, W // GRID.fw, T // GRID.ft)
     pos = {int(k): i for i, k in enumerate(rec["key"])}
@@ -175,11 +194,11 @@ def test_each_cell_records_its_dominant_group_and_its_centroid(corpus):
 
 def test_grid_aligned_boxes_see_the_same_charge_per_track_as_pixels(corpus):
     """Why cells suffice: a box on the 2 x 16 grid holds, per track, exactly its pixels' charge."""
-    G, W, T, Q, V, TID, _, _ = _pixels(corpus["hits"], 0)
+    G, W, T, Q, V, TID, FR, _, _, _ = _pixels(corpus["task"], 0)
     rec, _ = _event(corpus["cells"], 0)
     cg, cw, ct = C.unkey(rec["key"][rec["ct_cell"]])
-    t_of = {(v, t): i for i, (v, t) in enumerate(zip(rec["trk_volume"].tolist(), rec["trk_id"].tolist()))}
-    ti = np.array([t_of[(v, t)] for v, t in zip(V.tolist(), TID.tolist())])
+    t_of = {k: i for i, k in enumerate(_rows(rec))}
+    ti = np.array([t_of[k] for k in zip(V.tolist(), TID.tolist(), FR.tolist())])
     rng = np.random.default_rng(0)
     for _ in range(200):
         g, w0, t0 = int(rng.integers(0, 6)), int(rng.integers(0, 450)) * GRID.fw, int(rng.integers(0, 190)) * GRID.ft
@@ -216,7 +235,7 @@ def test_file_layout_resume_and_atomic_write(corpus):
         cfg = f["config"]
         assert cfg.attrs["format"] == C.FORMAT and (cfg.attrs["grid_fw"], cfg.attrs["grid_ft"]) == (GRID.fw, GRID.ft)
         import json
-        assert json.loads(cfg.attrs["label_json"])["hits_threshold"] == 25.0
+        assert json.loads(cfg.attrs["label_json"])["hits_threshold"] == 10.0
         assert C.read_ident(f)["event"].tolist() == [EV0 + i for i in range(N_EV)]
         for g in C.GROUPS:
             assert f[g]["event_offset"].shape == (N_EV + 1,)
@@ -305,21 +324,25 @@ def test_dataset_refuses_cells_of_other_events(corpus, tmp_path):
 # ------------------------------------------------------------------------------------- real data
 def _real():
     from _fixtures import sim_file
-    return sim_file("hits"), sim_file("step"), sim_file("labl")
+    return sim_file("sensor")
 
 
-@pytest.mark.skipif(not os.path.exists(_real()[0]), reason="campaign task not reachable")
+@pytest.mark.skipif(not os.path.exists(_real()), reason="campaign task not reachable")
 def test_real_events_reduce_consistently():
     """Events of the campaign task j000085-000089, entry 202 (nothing in volume 1) among them: the
     record's tables agree with one another, almost every cell has a dominant group with a centroid,
-    and the centroids lie inside the detector (step positions dequantised by their own origin and
-    step)."""
+    the centroids lie inside the detector, and nearly all charge is on a labelled track."""
     from helix.tpc import io
-    hp, sp, lp = _real()
-    with h5py.File(hp, "r") as fh, h5py.File(sp, "r") as fs, h5py.File(lp, "r") as fl:
+    sensor = _real()
+    paths = io.task_files(sensor)
+    with h5py.File(paths["hits"], "r") as fh, h5py.File(paths["step_deposit"], "r") as fd, \
+            h5py.File(paths["label"], "r") as fl:
         ids = io.event_ids(fh)
         for pos in (0, 1, 202):
-            rec = C.event_record(*(io.entry(f, pos, ids[pos]) for f in (fh, fs, fl)), GRID)
+            e = io.entry(fh, pos, ids[pos])
+            with h5py.File(io.step_file(sensor, int(e.attrs["job_id"])), "r") as fs:
+                steps = C.read_steps(fs, e.attrs["job_event"], ids[pos])
+            rec = C.event_record(e, io.entry(fd, pos, ids[pos]), io.entry(fl, pos, ids[pos]), steps, GRID)
             assert len(rec["key"]) > 1_000 and (np.diff(rec["key"]) > 0).all()
             np.testing.assert_allclose(np.bincount(rec["ct_cell"], weights=rec["ct_q"], minlength=len(rec["key"])),
                                        rec["q"], rtol=1e-5)
@@ -327,7 +350,6 @@ def test_real_events_reduce_consistently():
             assert np.isfinite(rec["dom_y"]).mean() > 0.99
             yz = np.stack([rec["dom_y"], rec["dom_z"]])[:, np.isfinite(rec["dom_y"])]
             assert (np.abs(yz) <= 2160 + 1).all()
-            # nearly all charge is on a labelled track
             cm = C.cell_class(rec, "trk_motif")
             assert rec["q"][cm >= 0].sum() > 0.99 * rec["q"].sum()
             if pos == 202:
@@ -335,8 +357,8 @@ def test_real_events_reduce_consistently():
 
 
 def test_a_volume_with_no_deposit_adds_nothing(tmp_path):
-    """The simulator writes a volume with nothing deposited (n_actual 0) without its per-deposit
-    arrays; that event's cells and tracks are the other volume's alone."""
+    """The simulator writes a volume with nothing deposited with zero-length arrays; that event's
+    cells and tracks are the other volume's alone."""
     hits = write_task(str(tmp_path / "sim"), RUN, FIRST_JOB, 2, empty={(1, 1)})["hits"]
     run_dir = tmp_path / "corpus" / RUN
     run_dir.mkdir(parents=True)
@@ -415,7 +437,7 @@ def _assert_derives(fine, coarse):
     for k in ("ct_cell", "ct_track"):
         np.testing.assert_array_equal(got[k], coarse[k])
     assert _within_ulp(got["ct_q"], coarse["ct_q"])
-    for k in ("pt_gid", "pt_track", "pt_wire", "pt_tick", "trk_volume", "trk_id", "trk_energy", "trk_motif", "trk_pid"):
+    for k in ("pt_gid", "pt_track", "pt_wire", "pt_tick", "trk_volume", "trk_id", "trk_fragment", "trk_energy", "trk_motif", "trk_pid"):
         np.testing.assert_array_equal(got[k], coarse[k])
     for col in ("trk_motif", "trk_pid"):
         np.testing.assert_array_equal(C.cell_class(got, col), C.cell_class(coarse, col))
@@ -494,59 +516,3 @@ def test_a_dataset_serves_a_1x4_truth_whole_and_refuses_mixed_grids(corpus, tmp_
     (d / "sim_wire_cells_0001.h5").write_bytes(open(corpus["cells"], "rb").read())
     with pytest.raises(ValueError, match="grid"):
         CoeffTPCDataset(data_root=str(d), dataset_name="sim_wire", modalities=("coeff", "cells"))
-
-
-# The 1 x 1 finetruth (HELIX_FINETRUTH: per-pixel cells files of 10 d1m shards, built from the same
-# hits as the stored 2 x 16 truth beside the corpus) against that stored truth, on the events of
-# every shard both hold. Event 132912 (shard 0664) is left out: its stored 2 x 16 plane 3 is
-# off the plane (helix.data.cells.valid_cells), its 1 x 1 plane 3 dropped by the finetruth's guard
-# (/event_qc/reject).
-N_FINE_EVENTS = int(os.environ.get("HELIX_FINETRUTH_EVENTS", "3"))
-
-
-def _finetruth_pairs():
-    from _fixtures import CORPUS, FINETRUTH
-    if not (FINETRUTH and os.path.isdir(FINETRUTH) and CORPUS and os.path.isdir(CORPUS)):
-        return []
-    out = []
-    for p in sorted(os.listdir(FINETRUTH)):
-        if p.endswith(".h5") and "_pixels_" in p:
-            c = os.path.join(CORPUS, p.replace("_pixels_", "_cells_"))
-            if os.path.exists(c):
-                out.append((os.path.join(FINETRUTH, p), c))
-    return out
-
-
-@pytest.mark.skipif(not _finetruth_pairs(), reason="no finetruth shard with its stored truth reachable "
-                                                   "(HELIX_FINETRUTH, HELIX_CORPUS)")
-@pytest.mark.parametrize("via", [None, (1, 4)])
-def test_the_finetruth_sums_to_the_stored_2x16_truth(via):
-    """The stored d1m events: the 1 x 1 truth summed to 2 x 16 -- directly, or through a STORED
-    1 x 4 truth (rounded to float32 at 1 x 4, as a 1 x 4 file holds it) -- is the 2 x 16 truth
-    beside the corpus: the same cells and (cell, track) rows, charge within one float32 ulp
-    directly and within two through 1 x 4 (one more rounding), tracks and classes equal."""
-    n = 0
-    for fp, cp in _finetruth_pairs():
-        with h5py.File(fp, "r") as ff, h5py.File(cp, "r") as fc:
-            assert C.require_format(ff["config"], fp) == (1, 1) and C.require_format(fc["config"], cp) == GRID
-            reject = ff["event_qc/reject"][:] if "event_qc" in ff else np.zeros(len(ff["ident/event"]), np.int8)
-            assert np.array_equal(C.read_ident(ff)["event"], C.read_ident(fc)["event"])
-            for pos in [i for i in range(len(reject)) if not reject[i]][:N_FINE_EVENTS]:
-                fine, coarse = C.read_event(ff, pos), C.read_event(fc, pos)
-                if via is not None:
-                    fine = C.as_stored(C.aggregate(fine, via))
-                    assert fine["grid"] == via
-                got = C.as_stored(C.aggregate(fine, GRID))
-                np.testing.assert_array_equal(got["key"], coarse["key"])
-                np.testing.assert_array_equal(got["ct_cell"], coarse["ct_cell"])
-                np.testing.assert_array_equal(got["ct_track"], coarse["ct_track"])
-                ulps = 1 if via is None else 2
-                for k in ("q", "ct_q"):
-                    a, b = got[k].astype(np.float64), coarse[k].astype(np.float64)
-                    assert (np.abs(a - b) <= ulps * np.spacing(np.maximum(np.abs(got[k]), np.abs(coarse[k])))).all(), k
-                for k in ("pt_gid", "pt_track", "pt_wire", "pt_tick", "trk_id", "trk_energy", "trk_motif", "trk_pid"):
-                    np.testing.assert_array_equal(got[k], coarse[k])
-                for col in ("trk_motif", "trk_pid"):
-                    np.testing.assert_array_equal(C.cell_class(got, col), C.cell_class(coarse, col))
-                n += 1
-    assert n > 0

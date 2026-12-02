@@ -61,7 +61,7 @@ def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
         write_task(str(sim), first_job=job, n_events=1000, n_tracks=1, n_volumes=1)
     out = tmp_path / "corpus"
     sh = str(H / "scripts" / "corpus.sh")
-    r = subprocess.run([sh, "plan", "sim", str(out), str(sim / "j000000")], env=env, capture_output=True, text=True)
+    r = subprocess.run([sh, "plan", "sim", str(out), str(sim / "jaxtpc_wire" / "j000000")], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     lines = (out / "_calib" / "CHUNKS.txt").read_text().split("\n")[:-1]
     assert [ln.split()[1:5] for ln in lines] == [["0", "1000", "200", k] for k in ("0", "5", "10")]
