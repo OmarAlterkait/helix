@@ -52,8 +52,10 @@ class CellDecoder(nn.Module):
     the coefficients themselves) attends to the encoder features of the (2r+1)^2 patches around
     it in every band (:func:`helix.model.cells_join.cell_neighbors`), with a learned embedding per
     (band, neighbour slot) and a learned null key so a cell with no token anywhere near still
-    has one. (A per-band covering-token MLP predicts a 2-wire x 16-tick cell from one vector per
-    16-wire x 128-tick patch, cannot compare the cell with the patch beside it, and spreads
+    has one. On merged-band tokens (``PatchConfig.tt``) a token holds every band, so ``n_bands`` is
+    ONE column -- band 0's covering token and its neighbourhood (:func:`helix.model.cells_join.
+    n_columns`, the join's ``one``). (A per-band covering-token MLP predicts a 2-wire x 16-tick
+    cell from one vector per 16-wire x 128-tick patch, cannot compare the cell with the patch beside it, and spreads
     probability over the whole patch near activity: DENOISE at tag archive-2026-11, "Output model".)
 
     ``n_bins`` = K charged bins over y in [y(``support_min_q``), ``y_hi``], targets smoothed by a
@@ -213,13 +215,14 @@ class DenoiseModel(nn.Module):
     def join(self, B):
         """``(idx, aux, nbr, group)`` of the cells ``q_key`` (:class:`helix.data.denoise.
         DenoiseBlocks`), joined to the tokens on the model's device, one ``nbr`` row per
-        neighbourhood -- what :func:`helix.eval.denoise.load_denoiser`'s predict does."""
-        from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors
+        neighbourhood -- what :func:`helix.eval.denoise.load_denoiser`'s predict does. Merged-band
+        tokens: one column (:func:`helix.model.cells_join.n_columns`)."""
+        from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, merged
         keys, ck, cfg = B["q_key"], B["cell_key"], self.tokenizer
-        bl, grid = B["q_bl"].tolist(), tuple(B["q_grid"].tolist())
-        idx, aux = cell_inputs(keys, ck, bl, cfg, grid)
-        rep, group = cell_groups(keys, bl, cfg, grid)
-        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid), group
+        bl, grid, one = B["q_bl"].tolist(), tuple(B["q_grid"].tolist()), merged(cfg)
+        idx, aux = cell_inputs(keys, ck, bl, cfg, grid, one=one)
+        rep, group = cell_groups(keys, bl, cfg, grid, one=one)
+        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid, one=one), group
 
     def forward(self, batch):
         B = dict(batch)
@@ -315,7 +318,9 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     (``load_run``: the run's last checkpoint, or the one named); otherwise it is freshly initialised.
     ``lin_amp_scale`` > 0 adds the linear-amplitude input channel to that architecture (0 keeps
     the run's own); the run's weights load into it with the new columns at zero
-    (:func:`pad_input_columns`). ``support_min_q`` (e-) is the presence threshold of the labels
+    (:func:`pad_input_columns`). The head joins a cell to one covering token per band, or to one
+    token on merged-band tokens (:func:`helix.model.cells_join.n_columns` of the run's tokenizer).
+    ``support_min_q`` (e-) is the presence threshold of the labels
     (``DenoiseBlocks``'), the top of bin 0. ``compile_blocks`` is how the encoder executes
     (``torch.compile`` per block) and ``checkpoint_decoder`` how the head trains
     (:class:`CellDecoder`'s ``checkpoint``), not what either is.
@@ -328,6 +333,7 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
         # the option would silently do nothing
         raise ValueError("freeze_encoder with lin_amp_scale > 0: the new input columns start at zero "
                          "and would stay there; train the encoder, or set lin_amp_scale=0")
+    from helix.model.cells_join import n_columns
     from helix.model.checkpoint import load_run, model_config, run_dir, tokenizer_config
     from helix.model.fm import build_fm
 
@@ -341,7 +347,7 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     if pretrained:
         sd = load_run(fm, device="cpu").model.state_dict()
         enc.load_state_dict(pad_input_columns(enc, sd), strict=True)
-    head = CellDecoder(enc.d, n_bands=enc.band_emb.weight.shape[0], n_slot=enc.n_slot,
+    tok = tokenizer_config(config)
+    head = CellDecoder(enc.d, n_bands=n_columns(tok), n_slot=enc.n_slot,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
-    return DenoiseModel(enc, head, tokenizer=tokenizer_config(config), freeze_encoder=freeze_encoder,
-                        lr_head=lr_head)
+    return DenoiseModel(enc, head, tokenizer=tok, freeze_encoder=freeze_encoder, lr_head=lr_head)

@@ -78,11 +78,15 @@ class DenoiseBlocks:
         from helix.model.tokenize import tick_of_tau, unpack_cell_key
         nw, nt = grid.cells(*self.block)
         g, b, wb, tb = unpack_cell_key(cell_key)
-        lo = tick_of_tau(tb * cfg.pt - 0.5, g, b, cfg)
+        # a token's span in its band: n_tau[b] coefficients from tb * n_tau[b] - shift[b] (the
+        # tokenizer's tiling; pt from tb * pt for band tokens, a merged token's band 0's -- its key's
+        # -- tt ticks from its own first coefficient)
+        n_tau, shift = np.asarray(cfg.n_tau, np.int64)[b], np.asarray(cfg.shift, np.int64)[b]
+        lo = tick_of_tau(tb * n_tau - shift - 0.5, g, b, cfg)
         # footprint_cells' own span (it starts one cell early and ends up to two cells late), so a
         # block reached only by a span's margin is still one its tokens can be found by
         f0 = np.floor(lo / grid.ft).astype(np.int64) - 1
-        n = np.ceil(cfg.pt * (1 << np.asarray(cfg.lev))[b] / grid.ft).astype(np.int64) + 3
+        n = np.ceil((n_tau << np.asarray(cfg.lev, np.int64)[b]) / grid.ft).astype(np.int64) + 3
         OFF = 4096 // nt + 1                                              # tick cells may be < 0
         b0, b1 = f0 // nt + OFF, (f0 + n - 1) // nt + OFF
         bw = (wb * cfg.pw // grid.fw) // nw

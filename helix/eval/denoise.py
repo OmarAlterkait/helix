@@ -88,7 +88,7 @@ import numpy as np
 
 from helix.core.xp import namespace
 from helix.data.cells import Q0, Grid, fkey, unkey
-from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, covering_tokens
+from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, covering_tokens, merged
 from helix.eval.events import HEADLINE, LEVEL, PAD, SECONDARY, VIEWS, Scored, amplitude, bootstrap, cell_charge
 
 #: Truth-charge bins of the diagnostic (e-), from the presence label; the last is open.
@@ -422,7 +422,9 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
     and ``cell_neighbors`` once per neighbourhood, ``cell_groups``) are built on the model's device
     and the head runs over them ``chunk`` cells at a time, default :func:`head_chunk` (sized to the
     device's free memory), each neighbourhood's keys and values built once per chunk; one copy
-    back."""
+    back. Merged-band tokens: one column (:func:`helix.model.cells_join.n_columns`, the head's), and a
+    cell is covered when any band's column finds a token, as :func:`footprint_cells` (the cells
+    ``DenoiseBlocks`` trains on) has it."""
     import torch
     from helix.eval.recon import autocast
     from helix.model.checkpoint import load_run
@@ -432,6 +434,7 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
     if not hasattr(model, "head"):
         raise ValueError(f"{path}: not a denoiser run (model type {run.config['model'].get('type')!r})")
     dev = next(model.parameters()).device
+    one = merged(cfg)
 
     def predict(ev, keys, grid=None):
         """``grid``: the grid ``keys`` are on, default the event truth's."""
@@ -445,13 +448,14 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
         step = chunk or head_chunk(model.head, ev.batch, dev)
         for s in range(0, n, step):
             k = keys[s:s + step]
-            idx, aux = cell_inputs(k, ck, ev.band_lengths, cfg, grid)
-            ok = (idx >= 0).any(1)
+            idx, aux = cell_inputs(k, ck, ev.band_lengths, cfg, grid, one=one)
+            ok = (covering_tokens(k, ck, ev.band_lengths, cfg, grid) if one else idx) >= 0
+            ok = ok.any(1)
             if not bool(ok.any()):
                 continue
             at = s + torch.nonzero(ok).squeeze(1)
-            rep, group = cell_groups(k[ok], ev.band_lengths, cfg, grid)
-            nbr = cell_neighbors(k[ok][rep], ck, ev.band_lengths, cfg, grid)     # one per neighbourhood
+            rep, group = cell_groups(k[ok], ev.band_lengths, cfg, grid, one=one)
+            nbr = cell_neighbors(k[ok][rep], ck, ev.band_lengths, cfg, grid, one=one)   # one per neighbourhood
             feats = ev.features(model.fm)                            # what DenoiseModel.outputs encodes
             with torch.no_grad(), autocast(dev):
                 out = model.head(feats, idx[ok], aux[ok], nbr, ev.batch, group=group)
