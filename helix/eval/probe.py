@@ -132,12 +132,15 @@ def fit_rows(n, n_train, rng):
     return np.arange(n) if n <= k else np.sort(rng.choice(n, k, replace=False))
 
 
-def gather(feats, idx):
-    """Per row, the features of its covering token in each band, concatenated -> (n, nb * d)
+def gather(feats, idx, one=False):
+    """Per row, the features of its covering token in each band, concatenated -> (n, nb * d), or
+    with ``one`` (merged-band tokens, where all band columns name the same token) that token's (n, d)
     float16 on the features' device; zeros where a band has no token (``idx == -1``; the caller
     carries the absence as presence bits)."""
     import torch
     idx = torch.as_tensor(np.asarray(idx, np.int64), device=feats.device)
+    if one:
+        idx = idx[:, :1]       # merged-band tokens: every band column names the same token -- read it once
     X = feats.half()[idx.clamp(min=0)] * (idx >= 0)[..., None]
     return X.reshape(idx.shape[0], idx.shape[1] * feats.shape[1])
 
@@ -312,7 +315,23 @@ def arm_rows(ev, ctx, arm, idx):
     if arm == "geo":
         return torch.zeros((len(idx), 0))
     feats = ev.raw_inputs() if arm == "raw" else ev.features(ctx.model if arm == "trained" else ctx.untrained)
-    return gather(feats, idx)
+    return gather(feats, idx, one=getattr(ctx.run.tokenizer, "tt", None) is not None)
+
+
+SCORE_CHUNK = 65536             # rows gathered at once when scoring: peak memory independent of event size
+
+
+def score_rows(ev, ctx, arm, idx, extra, fns):
+    """``[fn(X, extra) for fn in fns]`` over all rows of covering tokens ``idx``, gathered and
+    scored :data:`SCORE_CHUNK` rows at a time: a 1x1-truth event has millions of signal cells, and
+    gathering them in one go needs more GPU memory than the encoder (a 10.5 GiB block on format 3)."""
+    out = [[] for _ in fns]
+    for s in range(0, len(idx), SCORE_CHUNK):
+        X = arm_rows(ev, ctx, arm, idx[s:s + SCORE_CHUNK])
+        for o, fn in zip(out, fns):
+            o.append(fn(X, extra[s:s + SCORE_CHUNK]))
+        del X
+    return [np.concatenate(o) if o else fn(arm_rows(ev, ctx, arm, idx[:0]), extra[:0]) for o, fn in zip(out, fns)]
 
 
 def to_device(chunks, ctx):
@@ -440,9 +459,9 @@ class UProbe:
                 f[a].append(arm_rows(ev, c, a, pr["tok"][keep]).cpu())
             return
         for a in ARMS:
-            X = arm_rows(ev, c, a, pr["tok"])
-            for k, probe in enumerate(self.probes[a]):
-                self.p.setdefault(seed_name(a, k), []).append(probe.predict(X, pr["geo"]))
+            preds = score_rows(ev, c, a, pr["tok"], pr["geo"], [probe.predict for probe in self.probes[a]])
+            for k, pd in enumerate(preds):
+                self.p.setdefault(seed_name(a, k), []).append(pd)
         self.y.append(pr["y"]); self.grp.append(grp)
 
     def _fit(self):
@@ -618,10 +637,10 @@ class Labels(CellProbe):
         if not scored:
             return self.add_fit(ev, idx, aux, cls)
         for a in ARMS:
-            X = arm_rows(ev, c, a, idx)
-            for t in self.tasks:
-                for k, probe in enumerate(self.probes[(t, a)]):
-                    self.p.setdefault((t, seed_name(a, k)), []).append(probe.predict(X, aux))
+            keys = [(t, k) for t in self.tasks for k in range(len(self.probes[(t, a)]))]
+            preds = score_rows(ev, c, a, idx, aux, [self.probes[(t, a)][k].predict for t, k in keys])
+            for (t, k), pd in zip(keys, preds):
+                self.p.setdefault((t, seed_name(a, k)), []).append(pd)
         for t in self.tasks:
             self.y[t].append(cls[t])
         self.e.append(np.full(len(idx), ev.index))
@@ -731,10 +750,10 @@ class Presence(CellProbe):
             return np.asarray(x, np.float32).reshape(n_w, -1).max(1) if n_w else np.zeros(0, np.float32)
         scores = {"amplitude": wmax(amplitude(ev, tr["wkey"]))}
         for a in ARMS:
-            X = arm_rows(ev, c, a, idx[ok])
+            lgs = score_rows(ev, c, a, idx[ok], aux[ok], [probe.logodds for probe in self.probes[("presence", a)]])
             for k, probe in enumerate(self.probes[("presence", a)]):
                 lg = np.full(len(keys), UNCOVERED_LOGIT, np.float32)
-                lg[ok] = probe.logodds(X, aux[ok])
+                lg[ok] = lgs[k]
                 name = seed_name(a, k)
                 h = detection_hist(view_of(ck[cov]), lg[:n_c], view_of(sk), scls, lg[n_c:n_c + n_s], c.empty_frac)
                 if k == 0:                     # the bootstrap's: per event
