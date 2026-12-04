@@ -18,6 +18,7 @@
 # which names the rank that stopped (the StepWatchdog hook dumps that rank's Python stacks first).
 env:
   TORCH_NCCL_DUMP_ON_TIMEOUT: "1"
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   TORCH_NCCL_TRACE_BUFFER_SIZE: "2000"
 # The whole node to the training step: CPUs on all four NUMA nodes and all of its memory. pimm's
 # NERSC site default (cpus_per_proc 6 x 4 = 24 CPUs, mem 192G) puts the step on NUMA node 0 alone
