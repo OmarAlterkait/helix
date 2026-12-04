@@ -125,14 +125,22 @@ def save_every(steps, ckpt_seconds=CKPT_SECONDS, step_seconds=STEP_SECONDS, over
 
 # ---- batch-size scaling ----------------------------------------------------------------------
 #
-# The peak LR scales as sqrt(batch) (FMTrainer's ``scaled_lr``; the batch is the world size). Under
-# ``batch_scaling="sde"`` the rest of AdamW follows the square-root SDE rule (Malladi et al.,
-# arXiv:2205.10287) for kappa = world / lr_ref_world: (1 - beta1) and (1 - beta2) scale by kappa,
-# so the moments average over the same number of EVENTS; eps by 1 / sqrt(kappa), so it stays the
-# same fraction of sqrt(v), which shrinks with the gradient noise as sqrt(1 / batch); and
-# weight_decay by sqrt(kappa), so lr * wd per step scales as kappa and the decay per event is
-# fixed. Warmup is a length in events (the config's step count at lr_ref_world ranks). At
-# kappa = 1 every value is the config's.
+# The peak LR scales as sqrt(batch) (FMTrainer's ``scaled_lr``; the batch is the world size).
+# Under ``batch_scaling="sde"`` the rest of the optimizer follows the batch too, so a run at another
+# GPU count is the same optimizer PER EVENT (hparams/LIT_REVIEW.md, 2026-12-03), for
+# kappa = world / lr_ref_world:
+#
+# * beta2 -> beta2 ** kappa: the second moment's half-life stays fixed in events (0.95 -> 0.987
+#   at kappa = 1/4). beta1 and eps are unchanged.
+# * weight_decay -> weight_decay * sqrt(kappa): lr * wd per step then scales as kappa, so the
+#   AdamW decay timescale is fixed in events (0.05 -> 0.025 at kappa = 1/4).
+# * every length -- warmup, checkpoint spacing -- is in events: a config's step count is at
+#   lr_ref_world ranks, and steps = events / world. (A run's length is in events already:
+#   epochs, max_len; and so is a cooldown's.)
+# * a weight EMA, if one is ever configured, would need rho -> rho ** kappa (none is: the
+#   WeightEMA hook is retired).
+#
+# At kappa = 1 every value is the config's.
 
 BATCH_SCALING = ("lr", "sde")
 
@@ -146,14 +154,13 @@ def sde_kappa(world, ref_world):
 
 
 def sde_adamw(betas, eps, weight_decay, kappa):
-    """``(betas, eps, weight_decay)`` at ``kappa`` times the reference batch (the rule above).
-    Refuses a kappa that would put a beta outside [0, 1)."""
-    out = tuple(1.0 - (1.0 - float(b)) * kappa for b in betas)
-    if not all(0.0 <= b < 1.0 for b in out):
-        raise ValueError(f"betas {tuple(betas)} at kappa={kappa:g} become {out}: (1 - beta) * kappa "
-                         f"must stay in (0, 1]; lower lr_ref_world's ratio to the world size")
+    """``(betas, eps, weight_decay)`` at ``kappa`` times the reference batch (the rule above):
+    beta1 and eps as given, beta2 ** kappa, weight_decay * sqrt(kappa)."""
+    b1, b2 = (float(b) for b in betas)
+    if not 0.0 <= b2 < 1.0:
+        raise ValueError(f"beta2={b2}: needs 0 <= beta2 < 1")
     wd = None if weight_decay is None else float(weight_decay) * kappa ** 0.5
-    return out, float(eps) / kappa ** 0.5, wd
+    return (b1, b2 ** kappa), eps, wd
 
 
 def sde_steps(ref_steps, kappa):

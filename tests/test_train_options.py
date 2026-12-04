@@ -1,5 +1,5 @@
 """Training-step options (2026-12-03 profile and hyperparameter review): the K-bin heads' gather,
-the shared per-step mask draw, batch-dependent AdamW scaling (``batch_scaling="sde"``), no
+the shared per-step mask draw, batch-dependent optimizer scaling (``batch_scaling="sde"``), no
 GradScaler under bf16, and the timed resume-state save."""
 import importlib.util
 import logging
@@ -195,22 +195,29 @@ def test_sde_rule_is_the_identity_at_the_reference_batch():
 
 @pytest.mark.parametrize("kappa", [0.25, 0.5, 2.0, 4.0])
 def test_sde_rule_formulas(kappa):
-    """(1 - beta) x kappa, eps / sqrt(kappa), wd x sqrt(kappa), and lengths in events."""
+    """beta2 ** kappa, wd x sqrt(kappa), beta1 and eps kept, lengths in events."""
     (b1, b2), eps, wd = cadence.sde_adamw((0.9, 0.95), 1e-8, 0.05, kappa)
-    assert 1 - b1 == pytest.approx(0.1 * kappa) and 1 - b2 == pytest.approx(0.05 * kappa)
-    assert eps == pytest.approx(1e-8 / kappa ** 0.5)
+    assert b1 == 0.9 and eps == 1e-8
+    assert b2 == pytest.approx(0.95 ** kappa)
     assert wd == pytest.approx(0.05 * kappa ** 0.5)
+    # beta2's half-life, in events (kappa * 16 per step), is fixed
+    import math
+    assert 16 * kappa * math.log(0.5) / math.log(b2) == pytest.approx(16 * math.log(0.5) / math.log(0.95))
     # lr (x sqrt(kappa)) * wd per step, over 1/kappa as many steps: the decay per event is fixed
     lr = 4.4e-3 * kappa ** 0.5
     assert lr * wd / kappa == pytest.approx(4.4e-3 * 0.05)
-    # a moment's averaging length, 1 / (1 - beta) steps, is the same number of events
-    assert 16 * kappa / (1 - b1) == pytest.approx(16 / 0.1)
     assert cadence.sde_steps(1000, kappa) == round(1000 / kappa)
 
 
-def test_sde_rule_refuses_a_beta_out_of_range():
-    with pytest.raises(ValueError, match="kappa"):
-        cadence.sde_adamw((0.9, 0.95), 1e-8, 0.05, 16.0)
+def test_sde_rule_at_batch_4_from_16():
+    """The review's numbers: beta2 0.95 -> ~0.987, wd 0.05 -> 0.025."""
+    (b1, b2), _, wd = cadence.sde_adamw((0.9, 0.95), 1e-8, 0.05, 0.25)
+    assert round(b2, 3) == 0.987 and wd == pytest.approx(0.025)
+
+
+def test_sde_rule_refuses_a_bad_beta2_or_a_missing_reference():
+    with pytest.raises(ValueError, match="beta2"):
+        cadence.sde_adamw((0.9, 1.0), 1e-8, 0.05, 0.25)
     with pytest.raises(ValueError, match="lr_ref_world"):
         cadence.sde_kappa(4, None)
 
@@ -257,9 +264,8 @@ def test_sde_scales_every_group_and_the_warmup_in_events(monkeypatch):
     k = 0.25
     for g, r in zip(opt.param_groups, ref_opt.param_groups):
         assert g["lr"] == pytest.approx(r["lr"] * k ** 0.5)               # unchanged rule
-        assert 1 - g["betas"][0] == pytest.approx(0.1 * k)
-        assert 1 - g["betas"][1] == pytest.approx(0.05 * k)
-        assert g["eps"] == pytest.approx(1e-8 / k ** 0.5)
+        assert g["betas"][0] == 0.9 and g["eps"] == 1e-8
+        assert g["betas"][1] == pytest.approx(0.95 ** k)
         assert g["weight_decay"] == pytest.approx(r["weight_decay"] * k ** 0.5)  # muP's ratio kept
     # 40k steps at 4 ranks = 10k at 16: the warmup is 16-rank "auto" over those, in 4-rank steps
     t._resolve_cadence()
@@ -270,6 +276,22 @@ def test_sde_scales_every_group_and_the_warmup_in_events(monkeypatch):
                       scheduler=dict(type="WSDCooldownLR", warmup=100))
     t._resolve_cadence()
     assert t.cfg.scheduler.warmup == 400
+
+
+@needs_pimm
+def test_sde_counts_save_spacing_in_events(monkeypatch):
+    """A written save_freq is steps at lr_ref_world; "auto" is the reference run's over the same
+    events; "epoch" is an epoch (events already). Off, all three are as before."""
+    hooks = lambda: [dict(type="CheckpointSaverIteration", save_freq=1000),
+                     dict(type="CheckpointSaverIteration", save_freq="auto"),
+                     dict(type="CheckpointSaverIteration", save_freq="epoch")]
+    t = _stub_trainer(4, monkeypatch, batch_scaling="sde", hooks=hooks())
+    t._resolve_cadence()
+    assert [h["save_freq"] for h in t.cfg.hooks] == [
+        4000, round(cadence.save_every(10_000) / 0.25), 40_000]
+    t = _stub_trainer(4, monkeypatch, hooks=hooks())
+    t._resolve_cadence()
+    assert [h["save_freq"] for h in t.cfg.hooks] == [1000, cadence.save_every(40_000), 40_000]
 
 
 @needs_pimm

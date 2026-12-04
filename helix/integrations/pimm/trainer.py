@@ -51,7 +51,7 @@ class FMTrainer(Trainer):
     the loop itself, the training step. Five things cannot be expressed in
     config: the one-event-per-rank check, muP's param groups, the peak LR's
     sqrt(world) scaling (:func:`scaled_lr`; with ``batch_scaling="sde"`` also AdamW's
-    betas, eps and weight decay, and the warmup in events: :mod:`helix.model.schedule`),
+    beta2 and weight decay, and warmup and save spacing in events: :mod:`helix.model.schedule`),
     the ``"auto"`` cadences that follow from the run's step count, and a
     ``CoeffTokenize`` with ``cfg="model"`` -- the tokenizer of the FM run a model is
     built on, known only once the model is (:func:`resolve_tokenizer`). Besides: no
@@ -110,7 +110,7 @@ class FMTrainer(Trainer):
         groups = model.param_groups(base_lr, weight_decay=cfg.get("weight_decay"))
         cfg["params"] = groups                    # type/betas/etc still honoured
         opt = OPTIMIZERS.build(cfg)
-        kappa = self._sde_kappa()
+        kappa = batch_kappa(self.cfg)
         if kappa is not None:
             self._apply_sde(opt, kappa)
         ratios = param_group_ratios(opt.param_groups, base_lr)
@@ -121,20 +121,10 @@ class FMTrainer(Trainer):
                 for i, (g, r) in enumerate(zip(opt.param_groups, ratios))))
         return opt
 
-    def _sde_kappa(self):
-        """``world / lr_ref_world`` under ``batch_scaling="sde"``; None under ``"lr"`` (the
-        default: only the peak LR follows the batch)."""
-        mode = getattr(self.cfg, "batch_scaling", None) or "lr"
-        if mode not in cadence.BATCH_SCALING:
-            raise ValueError(f"batch_scaling={mode!r}: one of {cadence.BATCH_SCALING}")
-        if mode == "lr":
-            return None
-        return cadence.sde_kappa(comm.get_world_size(), getattr(self.cfg, "lr_ref_world", None))
-
     def _apply_sde(self, opt, kappa):
-        """Every group's betas, eps and weight_decay at ``kappa`` times the reference batch
-        (:func:`helix.model.schedule.sde_adamw`); each group's own values are scaled, so muP's
-        per-group weight decay keeps its ratio."""
+        """Every group's beta2 and weight_decay at ``kappa`` times the reference batch
+        (:func:`helix.model.schedule.sde_adamw`; beta1 and eps unchanged); each group's own
+        values are scaled, so muP's per-group weight decay keeps its ratio."""
         for g in opt.param_groups:
             g["betas"], g["eps"], g["weight_decay"] = cadence.sde_adamw(
                 g["betas"], g["eps"], g.get("weight_decay"), kappa)
@@ -142,7 +132,7 @@ class FMTrainer(Trainer):
         self.logger.info(
             f"batch_scaling=sde: kappa = {comm.get_world_size()} / {self.cfg.lr_ref_world} = "
             f"{kappa:g}; betas {tuple(self.cfg.optimizer.get('betas', ()))} -> "
-            f"({g0['betas'][0]:.6g}, {g0['betas'][1]:.6g}), eps -> {g0['eps']:.6g}, "
+            f"({g0['betas'][0]:.6g}, {g0['betas'][1]:.6g}), eps {g0['eps']:.6g}, "
             f"weight_decay x{kappa ** 0.5:.6g} -> "
             + ", ".join(f"[{i}] {g.get('weight_decay')!r}" for i, g in enumerate(opt.param_groups)))
 
@@ -206,10 +196,12 @@ class FMTrainer(Trainer):
         steps = self._total_steps()
         core = unwrap_model(self.model)
         fm = getattr(core, "fm", core)            # the denoiser's encoder is an FM
-        val = {("save_freq", "auto"): cadence.save_every(steps),
+        kappa = batch_kappa(self.cfg)
+        val = {("save_freq", "auto"): (cadence.save_every(steps) if kappa is None else
+                                       cadence.sde_steps(cadence.save_every(round(steps * kappa)),
+                                                         kappa)),
                ("save_freq", "epoch"): max(1, steps // max(1, int(self.cfg.epoch)))}
         sch = self.cfg.scheduler
-        kappa = self._sde_kappa()
         if kappa is None:
             if sch.get("warmup") == "auto":
                 sch.warmup = cadence.warmup_steps(steps, fm.d, fm.d_base)
@@ -225,6 +217,13 @@ class FMTrainer(Trainer):
                              f"at {comm.get_world_size()}; run {steps} steps "
                              f"= {steps * comm.get_world_size()} events")
         saves = set()
+        if kappa is not None:
+            # A step count written in a config is at lr_ref_world ranks: the same events here.
+            # (Before "auto" / "epoch" are resolved below, which are in this run's steps.)
+            for h in self.cfg.hooks:
+                if isinstance(h, dict) and isinstance(h.get("save_freq"), int):
+                    h["save_freq"] = cadence.sde_steps(h["save_freq"], kappa)
+                    saves.add(h["save_freq"])
         for h in list(self.cfg.hooks) + list(getattr(self, "hooks", None) or []):
             for (k, word), v in val.items():
                 if isinstance(h, dict) and h.get(k) == word:
@@ -235,6 +234,17 @@ class FMTrainer(Trainer):
                     saves.add(v)
         self.logger.info(f"cadence over {steps} steps: warmup {sch.get('warmup')}, "
                          f"save every {sorted(saves) or None}")
+
+
+def batch_kappa(cfg):
+    """``world / lr_ref_world`` under ``batch_scaling="sde"``; None under ``"lr"`` (the default:
+    only the peak LR follows the batch)."""
+    mode = getattr(cfg, "batch_scaling", None) or "lr"
+    if mode not in cadence.BATCH_SCALING:
+        raise ValueError(f"batch_scaling={mode!r}: one of {cadence.BATCH_SCALING}")
+    if mode == "lr":
+        return None
+    return cadence.sde_kappa(comm.get_world_size(), getattr(cfg, "lr_ref_world", None))
 
 
 def scaled_lr(lr, ref_world, world):
