@@ -117,7 +117,10 @@ def cat_head_sparse(model, feat, B, rows):
 
     W = model.val_head.weight.view(NS, K, -1)
     bias = model.val_head.bias.view(NS, K)
-    f = feat[ci_s[flat]]                                       # (NS, mx, d)
+    # index_select, not feat[idx]: the same rows, but its backward is index_add_ where advanced
+    # indexing's is a sort-based scatter (indexing_backward_kernel, 17 ms of a ~300 ms step:
+    # d768 merged tokens, 4 x A100, 2026-12-03). Same arithmetic.
+    f = feat.index_select(0, ci_s[flat].reshape(-1)).view(NS, mx, -1)   # (NS, mx, d)
     lg = torch.baddbmm(bias[:, None, :].to(f.dtype), f,
                        W.transpose(1, 2).to(f.dtype)) * model.readout_mult
     ce = F.cross_entropy(lg.reshape(-1, K).float(), bin_s[flat].reshape(-1),

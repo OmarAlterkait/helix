@@ -107,6 +107,10 @@ model = dict(
 # ``lr_ref_world`` ranks; FMTrainer applies lr * sqrt(world / lr_ref_world) at build.
 optimizer = dict(type="AdamW", lr=4.4e-3, weight_decay=0.05, betas=(0.9, 0.95), fused=True)
 lr_ref_world = 16
+# "lr": only the peak LR follows the batch (above). "sde": AdamW's betas, eps and weight decay and
+# the warmup follow it too, from these values at lr_ref_world ranks (helix.model.schedule), so a
+# run at another GPU count is the same optimizer per event; the one to compare batch sizes with.
+batch_scaling = "lr"
 scheduler = dict(type="WSDStableLR", warmup="auto")
 
 # ---------------------------------------------------------------------------- data
@@ -149,5 +153,8 @@ hooks = [
     dict(type="StepWatchdog", timeout=300),     # a stuck rank dumps its stacks before NCCL's 600 s
 ]
 train = dict(type="FMTrainer")
+# A resume-state save (model/last) every this many minutes, besides the saver's (None: none), so a
+# preempted job loses at most that much: FMTrainer adds a TimedCheckpointSaver after the saver.
+save_every_minutes = None
 
 del _root, _corpus_runs, _reference_table, _scheduler

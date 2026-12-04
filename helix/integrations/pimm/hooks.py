@@ -1,8 +1,10 @@
 """Run-lifecycle hooks: provenance (+ the corpus-mismatch refusal), the finite guard, the step
-watchdog.
+watchdog, the timed resume-state save.
 """
 
 from __future__ import annotations
+
+import time
 
 import torch
 
@@ -220,3 +222,50 @@ class StepWatchdog(HookBase):
     def after_train(self):
         import faulthandler
         faulthandler.cancel_dump_traceback_later()
+
+
+@HOOKS.register_module()
+class TimedCheckpointSaver(HookBase):
+    """A resume-state save (pimm's ``model/last``) every ``minutes`` of wall time, so a preempted
+    job loses at most that much (plus :attr:`CHECK_EVERY` steps), whatever its step cadence.
+
+    FMTrainer adds it after the config's checkpoint saver when ``save_every_minutes`` is set;
+    the step-cadence saves (an epoch's ``iter_N.pth`` and the final save) are untouched, and this
+    one writes ``model/last`` only, through the same :class:`CheckpointManager` call, so a resume
+    reads it exactly as it reads theirs.
+
+    A save is collective (DCP), so every rank must take the same decision: every
+    :attr:`CHECK_EVERY` steps the ranks agree on RANK 0's clock (a CPU all-gather over pimm's gloo
+    group, no CUDA sync). A save on an epoch's last step is left to the epoch save that follows.
+    """
+
+    CHECK_EVERY = 20
+
+    def __init__(self, minutes):
+        self.minutes = float(minutes)
+        if self.minutes <= 0:
+            raise ValueError(f"TimedCheckpointSaver: minutes={minutes} must be positive")
+
+    def before_train(self):
+        from pimm.utils.checkpoints import CheckpointManager
+        self.manager = CheckpointManager(self.trainer)
+        self._t0 = time.monotonic()
+        self._n = 0
+        self.saves = 0
+
+    def _due(self):
+        return comm.all_gather(time.monotonic() - self._t0 >= 60.0 * self.minutes)[0]
+
+    def after_step(self):
+        from pimm.engines.hooks.checkpoint import _is_last_epoch_step
+        self._n += 1
+        if self._n % self.CHECK_EVERY or _is_last_epoch_step(self.trainer) or not self._due():
+            return
+        step = int(getattr(self.trainer, "global_step", 0) or 0)
+        if comm.is_main_process():
+            self.trainer.logger.info(f"TimedCheckpointSaver: {self.minutes:g} min since the last "
+                                     f"save; saving model/last at global step {step}")
+        self.manager.save_iteration_checkpoint(step_count=step, save_freq=None,
+                                               save_iter_checkpoints=False)
+        self.saves += 1
+        self._t0 = time.monotonic()

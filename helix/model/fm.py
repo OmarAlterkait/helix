@@ -42,8 +42,16 @@ from helix.model.loss import cat_head_sparse
 # fused_qk runs QK-norm + RoPE as one Triton kernel each way
 # (helix.model.kernels); the same arithmetic to ~1e-5, so it is an
 # implementation choice, not an architecture one. Needs qk_norm and head dim 64.
+#
+# shared_mask_draw draws a step's whole-view coin (plane_frac) and its hidden share (a
+# mask_ratio range) from a generator seeded by the global step (``mask_step``, which FMTrainer
+# sets before every step), so every rank masks the same mode at the same share in a step; which
+# tokens are hidden still differs per rank. Off, each rank draws both itself, and a rank that
+# drew 0.95 waits in the gradient all-reduce for one that drew 0.5 (the straggling measured at
+# 4-8 ranks, 2026-12-03: -18 to -25 % step time with it on). It changes the gradient's
+# statistics (a step's events share a mode and share), so it is opt-in until a quality A/B.
 _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
-                   plane_frac=0.0, block_scales=0,
+                   plane_frac=0.0, block_scales=0, shared_mask_draw=False,
                    compile_blocks=False, act_ckpt=False, fused_qk=False)
 
 
@@ -572,7 +580,23 @@ class FMModel(nn.Module):
 
         An explicit ``mode=`` overrides the policy and skips the draw, so callers
         that want one specific mode (evaluation, tests) are unaffected.
+
+        With ``shared_mask_draw`` and a ``mask_step`` set (FMTrainer sets it every step) and no
+        ``gen``, the mode and the share are drawn from the step's own generator, identically on
+        every rank; without a ``mask_step`` (outside training) it draws as when off.
         """
+        step = getattr(self, "mask_step", None)
+        if self.shared_mask_draw and gen is None and step is not None:
+            # The step's mode and share from a CPU generator seeded by the global step: the
+            # same on every rank. The positions below use the rank's own RNG (gen=None).
+            g = torch.Generator().manual_seed(1000003 * (int(step) + 1))
+            m = self.mask_mode if mode is None else mode
+            if mode is None and float(torch.rand((), generator=g)) < self.plane_frac:
+                m = "plane"
+            r = draw_ratio(self.mask_ratio if ratio is None else ratio,
+                           lambda *s: torch.rand(*s, generator=g))
+            return make_mask(B, m, r, self.n_planes if n_planes is None else n_planes,
+                             block_scales=self.block_scales)
         m = self.mask_mode if mode is None else mode
         if mode is None and self.plane_frac > 0:
             # torch, not numpy's global RNG: the draw stays on the batch's device

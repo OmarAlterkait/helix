@@ -19,6 +19,7 @@ from pimm.utils import comm
 from pimm.utils.optimizer import OPTIMIZERS
 from pimm.utils.scheduler import SCHEDULERS
 
+from helix.model import schedule as cadence
 from helix.model.schedule import param_group_ratios
 
 
@@ -49,10 +50,13 @@ class FMTrainer(Trainer):
     pimm's own machinery covers everything else — DDP, resume, logging, hooks,
     the loop itself, the training step. Five things cannot be expressed in
     config: the one-event-per-rank check, muP's param groups, the peak LR's
-    sqrt(world) scaling (:func:`scaled_lr`), the ``"auto"`` cadences that follow
-    from the run's step count, and a ``CoeffTokenize`` with ``cfg="model"`` -- the
-    tokenizer of the FM run a model is built on, known only once the model is
-    (:func:`resolve_tokenizer`).
+    sqrt(world) scaling (:func:`scaled_lr`; with ``batch_scaling="sde"`` also AdamW's
+    betas, eps and weight decay, and the warmup in events: :mod:`helix.model.schedule`),
+    the ``"auto"`` cadences that follow from the run's step count, and a
+    ``CoeffTokenize`` with ``cfg="model"`` -- the tokenizer of the FM run a model is
+    built on, known only once the model is (:func:`resolve_tokenizer`). Besides: no
+    GradScaler under bf16, the global step handed to the model's masking draw, and an
+    optional timed resume-state save (``save_every_minutes``).
     """
 
     def build_train_loader(self):
@@ -106,6 +110,9 @@ class FMTrainer(Trainer):
         groups = model.param_groups(base_lr, weight_decay=cfg.get("weight_decay"))
         cfg["params"] = groups                    # type/betas/etc still honoured
         opt = OPTIMIZERS.build(cfg)
+        kappa = self._sde_kappa()
+        if kappa is not None:
+            self._apply_sde(opt, kappa)
         ratios = param_group_ratios(opt.param_groups, base_lr)
         self.logger.info(
             f"muP param groups: " + ", ".join(
@@ -114,10 +121,70 @@ class FMTrainer(Trainer):
                 for i, (g, r) in enumerate(zip(opt.param_groups, ratios))))
         return opt
 
+    def _sde_kappa(self):
+        """``world / lr_ref_world`` under ``batch_scaling="sde"``; None under ``"lr"`` (the
+        default: only the peak LR follows the batch)."""
+        mode = getattr(self.cfg, "batch_scaling", None) or "lr"
+        if mode not in cadence.BATCH_SCALING:
+            raise ValueError(f"batch_scaling={mode!r}: one of {cadence.BATCH_SCALING}")
+        if mode == "lr":
+            return None
+        return cadence.sde_kappa(comm.get_world_size(), getattr(self.cfg, "lr_ref_world", None))
+
+    def _apply_sde(self, opt, kappa):
+        """Every group's betas, eps and weight_decay at ``kappa`` times the reference batch
+        (:func:`helix.model.schedule.sde_adamw`); each group's own values are scaled, so muP's
+        per-group weight decay keeps its ratio."""
+        for g in opt.param_groups:
+            g["betas"], g["eps"], g["weight_decay"] = cadence.sde_adamw(
+                g["betas"], g["eps"], g.get("weight_decay"), kappa)
+        g0 = opt.param_groups[0]
+        self.logger.info(
+            f"batch_scaling=sde: kappa = {comm.get_world_size()} / {self.cfg.lr_ref_world} = "
+            f"{kappa:g}; betas {tuple(self.cfg.optimizer.get('betas', ()))} -> "
+            f"({g0['betas'][0]:.6g}, {g0['betas'][1]:.6g}), eps -> {g0['eps']:.6g}, "
+            f"weight_decay x{kappa ** 0.5:.6g} -> "
+            + ", ".join(f"[{i}] {g.get('weight_decay')!r}" for i, g in enumerate(opt.param_groups)))
+
     def build_scheduler(self):
         """Resolve the ``"auto"`` cadences, then build as pimm does."""
         self._resolve_cadence()
         return super().build_scheduler()
+
+    def build_scaler(self):
+        """No loss scaling under bf16: its exponent range is fp32's, so a scaled loss changes
+        no gradient (a power of two in and out, exact) and costs an unscale pass and host syncs
+        every step (the profile, 2026-12-03). A disabled ``GradScaler`` keeps pimm's step as it
+        is: ``scale`` and ``unscale_`` return at once, ``step`` is ``optimizer.step()``, and its
+        empty state loads over a checkpoint's."""
+        if self.cfg.enable_amp and self.cfg.amp_dtype == "bfloat16":
+            import torch
+            self.logger.info("bf16 autocast: no GradScaler (loss scaling disabled)")
+            return torch.amp.GradScaler(self.parallel_context.device.type, enabled=False)
+        return super().build_scaler()
+
+    def register_hooks(self, hooks):
+        """pimm's, plus a :class:`~helix.integrations.pimm.hooks.TimedCheckpointSaver` when
+        ``save_every_minutes`` is set, placed after the last checkpoint saver (so before the
+        ``StepWatchdog``, whose timer must start after a save)."""
+        minutes = getattr(self.cfg, "save_every_minutes", None)
+        if minutes:
+            hooks = list(hooks)
+            at = [i for i, h in enumerate(hooks)
+                  if isinstance(h, dict) and str(h.get("type", "")).startswith("CheckpointSaver")]
+            hooks.insert(at[-1] + 1 if at else len(hooks),
+                         dict(type="TimedCheckpointSaver", minutes=float(minutes)))
+            self.logger.info(f"resume-state save every {float(minutes):g} min (model/last)")
+        return super().register_hooks(hooks)
+
+    def before_step(self):
+        """Tell the model the global step: its ``shared_mask_draw`` seeds the step's masking
+        draw with it (helix.model.fm ``make_mask``)."""
+        core = unwrap_model(self.model)
+        if hasattr(core, "shared_mask_draw"):
+            core.mask_step = (self.epoch * int(self.comm_info.get("iter_per_epoch", 0))
+                              + int(self.comm_info.get("iter", 0)))
+        return super().before_step()
 
     def _total_steps(self):
         """The run's optimizer steps: pimm's own ``iters_per_epoch * epoch``."""
@@ -136,15 +203,27 @@ class FMTrainer(Trainer):
         an ``iter_N.pth`` that can be probed. Hooks are patched as config and, if pimm has built
         them already, as objects.
         """
-        from helix.model import schedule as cadence
         steps = self._total_steps()
         core = unwrap_model(self.model)
         fm = getattr(core, "fm", core)            # the denoiser's encoder is an FM
         val = {("save_freq", "auto"): cadence.save_every(steps),
                ("save_freq", "epoch"): max(1, steps // max(1, int(self.cfg.epoch)))}
         sch = self.cfg.scheduler
-        if sch.get("warmup") == "auto":
-            sch.warmup = cadence.warmup_steps(steps, fm.d, fm.d_base)
+        kappa = self._sde_kappa()
+        if kappa is None:
+            if sch.get("warmup") == "auto":
+                sch.warmup = cadence.warmup_steps(steps, fm.d, fm.d_base)
+        elif sch.get("warmup") is not None:
+            # In events: the warmup a run at lr_ref_world ranks takes over the same events (its
+            # "auto" from ITS step count), in this run's steps. The run's own length is in events
+            # already (epochs, max_len), and so is a cooldown's.
+            ref = (cadence.warmup_steps(round(steps * kappa), fm.d, fm.d_base)
+                   if sch.get("warmup") == "auto" else int(sch.get("warmup")))
+            sch.warmup = cadence.sde_steps(ref, kappa)
+            self.logger.info(f"batch_scaling=sde: warmup {ref} steps at {self.cfg.lr_ref_world} "
+                             f"ranks = {ref * self.cfg.lr_ref_world} events -> {sch.warmup} steps "
+                             f"at {comm.get_world_size()}; run {steps} steps "
+                             f"= {steps * comm.get_world_size()} events")
         saves = set()
         for h in list(self.cfg.hooks) + list(getattr(self, "hooks", None) or []):
             for (k, word), v in val.items():

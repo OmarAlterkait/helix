@@ -123,6 +123,46 @@ def save_every(steps, ckpt_seconds=CKPT_SECONDS, step_seconds=STEP_SECONDS, over
     return min(max(floor, max(1, steps // target_count)), ceiling)
 
 
+# ---- batch-size scaling ----------------------------------------------------------------------
+#
+# The peak LR scales as sqrt(batch) (FMTrainer's ``scaled_lr``; the batch is the world size). Under
+# ``batch_scaling="sde"`` the rest of AdamW follows the square-root SDE rule (Malladi et al.,
+# arXiv:2205.10287) for kappa = world / lr_ref_world: (1 - beta1) and (1 - beta2) scale by kappa,
+# so the moments average over the same number of EVENTS; eps by 1 / sqrt(kappa), so it stays the
+# same fraction of sqrt(v), which shrinks with the gradient noise as sqrt(1 / batch); and
+# weight_decay by sqrt(kappa), so lr * wd per step scales as kappa and the decay per event is
+# fixed. Warmup is a length in events (the config's step count at lr_ref_world ranks). At
+# kappa = 1 every value is the config's.
+
+BATCH_SCALING = ("lr", "sde")
+
+
+def sde_kappa(world, ref_world):
+    """``world / ref_world``: the batch relative to the one a config's hyperparameters are for."""
+    if not ref_world:
+        raise ValueError("batch_scaling='sde' needs lr_ref_world: the batch the hyperparameters "
+                         "were set at")
+    return float(world) / float(ref_world)
+
+
+def sde_adamw(betas, eps, weight_decay, kappa):
+    """``(betas, eps, weight_decay)`` at ``kappa`` times the reference batch (the rule above).
+    Refuses a kappa that would put a beta outside [0, 1)."""
+    out = tuple(1.0 - (1.0 - float(b)) * kappa for b in betas)
+    if not all(0.0 <= b < 1.0 for b in out):
+        raise ValueError(f"betas {tuple(betas)} at kappa={kappa:g} become {out}: (1 - beta) * kappa "
+                         f"must stay in (0, 1]; lower lr_ref_world's ratio to the world size")
+    wd = None if weight_decay is None else float(weight_decay) * kappa ** 0.5
+    return out, float(eps) / kappa ** 0.5, wd
+
+
+def sde_steps(ref_steps, kappa):
+    """A length of ``ref_steps`` steps at the reference batch, in steps at ``kappa`` times it: the
+    same number of events. 0 stays 0; anything else is at least one step."""
+    ref_steps = int(ref_steps)
+    return 0 if ref_steps <= 0 else max(1, round(ref_steps / kappa))
+
+
 # ---- muP -------------------------------------------------------------------------------------
 
 def param_group_ratios(param_groups, base_lr):
