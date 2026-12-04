@@ -50,9 +50,21 @@ from helix.model.loss import cat_head_sparse
 # drew 0.95 waits in the gradient all-reduce for one that drew 0.5 (the straggling measured at
 # 4-8 ranks, 2026-12-03: -18 to -25 % step time with it on). It changes the gradient's
 # statistics (a step's events share a mode and share), so it is opt-in until a quality A/B.
+#
+# qk_gain is how the optimizer treats the QK-norm gains (each block's ``qn`` / ``kn`` weight: one
+# head-dim vector shared by every head): "train" (the default, and every run before it existed) in
+# the no-decay group at the base LR; "mup", in their own group at base_lr / m like a hidden weight;
+# "fixed", not trained (requires_grad off at build, so they stay at their init, 1). They are
+# parameters in every mode, so a checkpoint loads into any of them. Why it exists: in fm_f3_w1024
+# (d1024, muP-transferred LR) the gains of enc.11 and dec.0 / dec.1 grew without bound -- the
+# attention logits' bound sum(gq * gk) / sqrt(hd) to 119 / 40, against d768's 37 / 22 -- while
+# d768's saturated (lr_diag/REPORT.md, 2026-12-04).
 _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
                    plane_frac=0.0, block_scales=0, shared_mask_draw=False,
-                   compile_blocks=False, act_ckpt=False, fused_qk=False)
+                   compile_blocks=False, act_ckpt=False, fused_qk=False, qk_gain="train")
+
+#: ``qk_gain`` modes (see above).
+QK_GAIN_MODES = ("train", "mup", "fixed")
 
 
 # ---- MAE token masking ----------------------------------------------------------------------
@@ -325,14 +337,19 @@ class FMModel(nn.Module):
         (lr*wd = base_lr*weight_decay) is width-invariant. weight_decay=None leaves
         per-group wd unset (the optimizer's constructor value applies, LR-coupled)."""
         cats = self._mup_categories()
+        qk_mode = getattr(self, "qk_gain", "train")
+        if qk_mode not in QK_GAIN_MODES:
+            raise ValueError(f"qk_gain={qk_mode!r}: one of {QK_GAIN_MODES}")
         # NO-DECAY group (nanoGPT/timm standard): decay only 2-D weight matrices; exclude
         # all 1-D params (biases, LayerNorm) and tokens from weight decay. The split
         # takes effect only when weight_decay is passed.
-        buckets = {"hidden": [], "decay": [], "nodecay": []}
+        buckets = {"hidden": [], "decay": [], "nodecay": [], "qk_gain": []}
         for n, p in self.named_parameters():
             if not p.requires_grad:
                 continue
-            if cats.get(n) == "hidden":
+            if qk_mode == "mup" and n.endswith((".qn.weight", ".kn.weight")):
+                buckets["qk_gain"].append(p)                                    # QK-norm gains at base_lr / m
+            elif cats.get(n) == "hidden":
                 buckets["hidden"].append(p)                                     # muP-scaled 2-D weights
             elif p.dim() >= 2:
                 buckets["decay"].append(p)                                      # other 2-D weights (heads, embed, film)
@@ -353,6 +370,11 @@ class FMModel(nn.Module):
             g = {"params": buckets["hidden"], "lr": base_lr / self.m}           # hidden /= m
             if weight_decay is not None:
                 g["weight_decay"] = weight_decay * self.m                       # decouple: lr*wd = base_lr*weight_decay
+            groups.append(g)
+        if buckets["qk_gain"]:
+            g = {"params": buckets["qk_gain"], "lr": base_lr / self.m}          # qk_gain="mup"
+            if weight_decay is not None:
+                g["weight_decay"] = 0.0
             groups.append(g)
         return groups
 
@@ -681,4 +703,12 @@ def build_fm(cfg=None, **kw):
     model = FMModel(**opts)
     for k, v in train.items():
         setattr(model, k, v)
+    if model.qk_gain not in QK_GAIN_MODES:
+        raise ValueError(f"qk_gain={model.qk_gain!r}: one of {QK_GAIN_MODES}")
+    if model.qk_gain == "fixed":
+        # At build, before DDP registers which parameters take gradients.
+        for blk in list(model.enc) + list(model.dec):
+            for nm in (blk.qn, blk.kn):
+                if nm is not None:
+                    nm.weight.requires_grad_(False)
     return model
