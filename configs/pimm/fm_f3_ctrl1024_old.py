@@ -6,6 +6,12 @@ show fm_f3_w1024's stall from epoch 3 (paired step by step with its train.log), 
 """
 _base_ = ["./fm_f3_merged_ms.py"]
 
+import os as _os  # noqa: E402
+
+save_path = _os.path.join(_os.environ["HELIX_EXP"], "fm_f3_ctrl1024_old")   # never arm B's directory
+del _os
+
 model = dict(d=1024, heads=16)
 epoch = 3
 scheduler = dict(type="WSDStableLR", warmup=1414)
+
