@@ -9,7 +9,7 @@ from helix.paths import root as _root                            # noqa: E402
 _base_ = ["./fm_f3_merged_ms_cooldown.py"]
 
 data = dict(train=dict(max_len=37977))
-model = dict(d=1536, heads=24, init=str(_root("HELIX_EXP") / "fm_f3_w1536" / "model" / "iter_11868.pth"))
+model = dict(d=1536, heads=24, act_ckpt=True, init=str(_root("HELIX_EXP") / "fm_f3_w1536" / "model" / "iter_11868.pth"))
 epoch = 1
 save_every_minutes = 20
 

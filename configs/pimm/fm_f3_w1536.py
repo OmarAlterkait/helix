@@ -7,5 +7,5 @@ branched from epochs 2, 4 and 8 (fm_f3_w1536_cd_e*), as for d768 (fm_f3_w768_cd_
 """
 _base_ = ["./fm_f3_merged_ms.py"]
 
-model = dict(d=1536, heads=24)
+model = dict(d=1536, heads=24, act_ckpt=True)   # d1024 OOMed on rare large events on 40 GB A100s
 save_every_minutes = 20
