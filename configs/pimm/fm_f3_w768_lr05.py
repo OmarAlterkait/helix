@@ -1,0 +1,14 @@
+"""pimm config: width x LR bracket at a fixed horizon (4 epochs constant LR, then the 5th epoch as a 1-sqrt
+decay; all 94,944 events every epoch; batch 16 on 4 nodes). d=768 at peak LR 2.2e-3 (1/2 of the muP-transferred 4.4e-3).
+Paired with fm_f3_w1024_lr05 / _lr025: at d1024 the transferred LR stalls after epoch 2 and half of it does not,
+so the bracket at each width says whether the optimum moves with width or with the horizon.
+
+    scripts/submit.sh fm_f3_w768_lr05 --resources.nnodes 4
+"""
+_base_ = ["./fm_f3_merged_ms.py"]
+
+model = dict(d=768, heads=12)
+optimizer = dict(lr=2.2e-3)
+epoch = 5
+scheduler = dict(type="WSDCooldownLR", warmup="auto", floor=1e-3, stable_frac=0.8)
+save_every_minutes = 20
