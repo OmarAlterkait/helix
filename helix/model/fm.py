@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from helix.model.blocks import (Block, CrossBlock, ResponseFiLM, _blocks, _ckpt, _inverse,
                                 _permute, rope_angles, rope_tables)
 from helix.model.latent import (LATENT_MODES, TEACHER_PARTS, ProtoHead, effective_rank, ema_momentum,
-                                ema_update, make_teacher, perplexity, sinkhorn)
+                                ema_update, make_teacher, perplexity, sinkhorn, sinkhorn_grouped)
 from helix.model.loss import cat_head_sparse
 
 
@@ -328,6 +328,9 @@ class FMModel(nn.Module):
             parts = parts + ("lat_head",)
         elif latent == "l2":
             self.lat_out = nn.Linear(d, d)
+        elif latent == "capi":
+            self.lat_out = nn.Linear(d, int(latent_k))                 # the student's linear head
+            self.lat_protos = nn.Parameter(torch.randn(int(latent_k), d) / d ** 0.5)   # clustering, own loss
         self._teacher_parts = parts
         if latent is not None:
             self.teacher = make_teacher(self, parts)
@@ -347,8 +350,11 @@ class FMModel(nn.Module):
             for i in range(len(blocks)):
                 for nm in ("qkv", "proj", "mlp.0", "mlp.2", "q", "kv"):
                     hidden.add(f"{stack}.{i}.{nm}.weight")
-        hidden.add("lat_out.weight")                    # l2: d -> d
+        if self.latent == "l2":
+            hidden.add("lat_out.weight")                # l2: d -> d
         output = {"occ_head.weight", "val_head.weight", "lat_head.proj.weight"}   # fixed fan_out
+        if self.latent == "capi":
+            output.add("lat_out.weight")                # capi: d -> K
         cats = {}
         for n, p in self.named_parameters():
             if n in hidden:       cats[n] = "hidden"
@@ -382,7 +388,7 @@ class FMModel(nn.Module):
                 buckets["qk_gain"].append(p)                                    # QK-norm gains at base_lr / m
             elif cats.get(n) == "hidden":
                 buckets["hidden"].append(p)                                     # muP-scaled 2-D weights
-            elif p.dim() >= 2 and not n.endswith(".protos"):
+            elif p.dim() >= 2 and not n.endswith(("protos", "lat_protos")):
                 buckets["decay"].append(p)                                      # other 2-D weights (heads, embed, film)
             else:
                 buckets["nodecay"].append(p)                                    # biases, LayerNorm, 1-D tokens,
@@ -748,6 +754,23 @@ class FMModel(nn.Module):
             t = self.teacher_encode(B)[rows].float()
             t = F.layer_norm(t, (t.shape[-1],))
         stats = {"lat_std": t.std(0).mean().detach(), "lat_erank": effective_rank(t)}
+        if self.latent == "capi":
+            # The clustering: prototypes on the L2-normalised teacher tokens, Sinkhorn per plane; its
+            # own cross-entropy trains only them (the teacher is detached). Then the student's.
+            tn = F.normalize(t, dim=-1)
+            cl = tn @ F.normalize(self.lat_protos.float(), dim=-1).t()
+            with torch.no_grad():
+                q = sinkhorn_grouped(cl.detach() / float(self.tau_t), B["plane_id"][rows],
+                                     self.film.plane.num_embeddings, self.sk_iters)
+                stats["t_ppl"] = perplexity(torch.softmax(cl / float(self.tau_t), -1).mean(0))
+                stats["q_ent"] = -(q * torch.log(q.clamp_min(1e-30))).sum(-1).mean()
+            clust = -(q * torch.log_softmax(cl / float(self.tau_s), -1)).sum(-1).mean()
+            sl = self.lat_out(feat).float() * self.readout_mult / float(self.tau_s)
+            logp = torch.log_softmax(sl, -1)
+            stats["s_ppl"] = perplexity(logp.detach().exp().mean(0))
+            stats["pred_erank"] = effective_rank(sl.detach())
+            stats["clust"] = clust.detach()
+            return -(q * logp).sum(-1).mean() + clust, stats
         if self.latent == "l2":
             pred = self.lat_out(feat).float()
             stats["pred_erank"] = effective_rank(pred.detach())

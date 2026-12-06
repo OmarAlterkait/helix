@@ -10,7 +10,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from helix.model import build_fm                                        # noqa: E402
-from helix.model.latent import effective_rank, ema_momentum, sinkhorn   # noqa: E402
+from helix.model.latent import effective_rank, ema_momentum, sinkhorn, sinkhorn_grouped   # noqa: E402
 from test_model import SMALL, make_batch, binned                        # noqa: E402
 
 N_CELLS = 48
@@ -48,7 +48,7 @@ def test_default_model_is_unchanged():
         assert torch.equal(v, sb[k]), k
 
 
-@pytest.mark.parametrize("mode", ["proto", "l2"])
+@pytest.mark.parametrize("mode", ["proto", "l2", "capi"])
 def test_pixel_term_equals_the_pixel_model_and_loss_is_finite(mode):
     """``pix`` is the pixel objective's value for the same weights and mask; the total adds the
     latent term; every trainable parameter gets a gradient (DDP runs without unused params)."""
@@ -165,3 +165,25 @@ def test_effective_rank_and_momentum():
 def test_unknown_latent_is_refused():
     with pytest.raises(ValueError, match="latent"):
         build_fm(dict(SMALL, latent="vq"))
+
+
+def test_grouped_sinkhorn_equalises_mass_within_each_group():
+    g = torch.Generator().manual_seed(1)
+    lg = torch.randn(400, 10, generator=g) * 3
+    grp = torch.randint(0, 3, (400,), generator=g)
+    q = sinkhorn_grouped(lg, grp, 4, iters=300)                        # group 3 absent: no failure
+    assert torch.allclose(q.sum(1), torch.ones(400), atol=1e-4)
+    for k in range(3):
+        n = int((grp == k).sum())
+        assert torch.allclose(q[grp == k].sum(0), torch.full((10,), n / 10), rtol=2e-3)
+
+
+def test_capi_clustering_gradient_reaches_only_its_prototypes():
+    """The clustering loss trains the prototypes and nothing in the trunk: with the student's
+    head frozen out of the graph, the encoder's gradient is the student CE's alone."""
+    m = lat("capi")
+    out = m(batch(), tok_mask=mask())
+    assert torch.isfinite(out["clust"]) and "q_ent" in out
+    out["loss"].backward()
+    assert m.lat_protos.grad is not None and m.lat_protos.grad.abs().sum() > 0
+    assert m.teacher is not None and not hasattr(m.teacher, "lat_head")

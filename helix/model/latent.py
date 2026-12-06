@@ -19,6 +19,12 @@ lower bound on the mutual information between the visible context and the hidden
 the categorical cross-entropy is a proper (conditional) log-likelihood of a discrete variable,
 whose alphabet the teacher learns rather than the value grid fixing it.
 
+``capi`` (CAPI, Darcet et al. 2025, arXiv 2502.08769, as published): the codes come from an ONLINE CLUSTERING of the
+teacher's L2-normalised outputs by prototypes ``C`` that are NOT part of the teacher and are trained by their own
+cross-entropy against the Sinkhorn codes (only ``C`` takes that gradient); Sinkhorn equalises the prototypes'
+mass PER GROUP (per plane here; CAPI: per image position), so a code cannot carry the group; the student's head
+is linear, ``p_i = softmax(W u_i / tau_s)``.
+
 ``l2`` (I-JEPA / data2vec 2.0): ``L_lat = mean_i ||W u_i - LN(t_i)||^2 / d`` -- a Gaussian NLL with
 fixed unit variance, up to constants; the reference JEPA loss.
 
@@ -31,7 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 #: ``latent`` values FMModel accepts (None: the pixel objective only, every run before this).
-LATENT_MODES = ("proto", "l2")
+LATENT_MODES = ("proto", "l2", "capi")
 
 #: The student modules the teacher mirrors (attribute names on FMModel and on the teacher).
 TEACHER_PARTS = ("embed", "film", "band_emb", "plane_emb", "enc")
@@ -81,6 +87,33 @@ def sinkhorn(logits, iters=3):
         q = q / col.clamp_min(1e-30) / K
         q = q / q.sum(1, keepdim=True).clamp_min(1e-30) / n
     return q * n
+
+
+@torch.no_grad()
+def sinkhorn_grouped(logits, group, n_groups, iters=3):
+    """:func:`sinkhorn` with the prototypes' mass equalised WITHIN each group (``group (n,)`` in
+    ``[0, n_groups)``): rows sum to 1, and in every group each prototype holds ``n_g / K``. One
+    collective per iteration whatever the groups (the (G, K) column sums), so every rank makes
+    the same calls even with a group absent."""
+    q = logits.float()
+    dist = torch.distributed.is_available() and torch.distributed.is_initialized() \
+        and torch.distributed.get_world_size() > 1
+    K, G = q.shape[1], int(n_groups)
+    m = q.max().reshape(1) if q.numel() else torch.zeros(1, device=q.device)
+    if dist:
+        torch.distributed.all_reduce(m, op=torch.distributed.ReduceOp.MAX)
+    q = torch.exp(q - m)
+    g = group.long()
+    n = torch.zeros(G, device=q.device).index_add_(0, g, torch.ones_like(g, dtype=torch.float32))
+    if dist:
+        torch.distributed.all_reduce(n)
+    for _ in range(int(iters)):
+        col = torch.zeros(G, K, device=q.device).index_add_(0, g, q)
+        if dist:
+            torch.distributed.all_reduce(col)
+        q = q / col[g].clamp_min(1e-30) / K
+        q = q / q.sum(1, keepdim=True).clamp_min(1e-30)
+    return q
 
 
 @torch.no_grad()
