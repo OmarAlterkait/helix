@@ -156,6 +156,7 @@ def test_effective_rank_and_momentum():
     assert effective_rank(iso, max_rows=4000) > 15
     one = torch.randn(500, 1, generator=g) * torch.randn(1, 16, generator=g)
     assert effective_rank(one) < 1.1
+    assert effective_rank(iso) > 14                                  # the 256-row default
     assert ema_momentum(0.99, 5, 0) == 0.99
     assert ema_momentum((0.996, 1.0), 0, 100) == pytest.approx(0.996)
     assert ema_momentum((0.996, 1.0), 50, 100) == pytest.approx(0.998)

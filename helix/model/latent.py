@@ -117,7 +117,7 @@ def sinkhorn_grouped(logits, group, n_groups, iters=3):
 
 
 @torch.no_grad()
-def effective_rank(x, max_rows=2048):
+def effective_rank(x, max_rows=256):
     """exp of the entropy of the normalised singular-value spectrum of the centred rows of ``x``
     (Roy & Vetterli 2007): 1 for a collapsed set, ``min(n, d)`` for an isotropic one. Over at most
     ``max_rows`` rows (evenly strided), in fp32."""
