@@ -1,0 +1,16 @@
+"""pimm config: 20% 1-sqrt cooldown of fm_f3_w768_long from its epoch-2 checkpoint (iter_11868.pth, weights only):
+37,978 events from its peak LR 3.11e-3. The shortest point of the data axis at d=768.
+
+    scripts/submit.sh fm_f3_w768_long_cd_e2 --resources.nnodes 4
+"""
+from helix.paths import root as _root                            # noqa: E402
+
+_base_ = ["./fm_f3_merged_ms_cooldown.py"]
+
+data = dict(train=dict(max_len=37978))
+model = dict(d=768, heads=12, init=str(_root("HELIX_EXP") / "fm_f3_w768_long" / "model" / "iter_11868.pth"))
+optimizer = dict(lr=3.11e-3)
+epoch = 1
+save_every_minutes = 20
+
+del _root
