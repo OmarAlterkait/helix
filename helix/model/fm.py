@@ -10,8 +10,11 @@ pimm Trainer contract (``model(batch) -> dict`` with a ``loss`` key).
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from helix.model.blocks import (Block, CrossBlock, ResponseFiLM, _blocks, _ckpt, _inverse,
                                 _permute, rope_angles, rope_tables)
+from helix.model.latent import (LATENT_MODES, TEACHER_PARTS, ProtoHead, effective_rank, ema_momentum,
+                                ema_update, make_teacher, perplexity, sinkhorn)
 from helix.model.loss import cat_head_sparse
 
 
@@ -59,9 +62,19 @@ from helix.model.loss import cat_head_sparse
 # (d1024, muP-transferred LR) the gains of enc.11 and dec.0 / dec.1 grew without bound -- the
 # attention logits' bound sum(gq * gk) / sqrt(hd) to 119 / 40, against d768's 37 / 22 -- while
 # d768's saturated (lr_diag/REPORT.md, 2026-12-04).
+#
+# The latent objective's options (only read when the model is built with ``latent``; see
+# :mod:`helix.model.latent` and ``FMModel._latent``): ``pix_weight`` scales the gradient the pixel
+# likelihood sends into the trunk (1: today's objective plus the latent term; 0: the pixel heads
+# still train, as readouts on detached features, and still report nats, but the encoder and
+# decoder learn from the latent term alone), ``lat_weight`` the latent term; ``ema`` the teacher's
+# momentum (a number, or (m0, m1) ramped over ``ema_steps`` global steps); ``tau_s`` / ``tau_t``
+# the student / teacher temperatures and ``sk_iters`` the Sinkhorn iterations of ``proto``.
 _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
                    plane_frac=0.0, block_scales=0, shared_mask_draw=False,
-                   compile_blocks=False, act_ckpt=False, fused_qk=False, qk_gain="train")
+                   compile_blocks=False, act_ckpt=False, fused_qk=False, qk_gain="train",
+                   pix_weight=1.0, lat_weight=1.0, ema=0.996, ema_steps=0, tau_s=0.1, tau_t=0.05,
+                   sk_iters=3)
 
 #: ``qk_gain`` modes (see above).
 QK_GAIN_MODES = ("train", "mup", "fixed")
@@ -229,7 +242,8 @@ class FMModel(nn.Module):
     def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
                  heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
                  mup=False, d_base=128, wire_rope=True, qk_norm=False,
-                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0, slot_band=None):
+                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0, slot_band=None,
+                 latent=None, latent_k=1024, latent_dp=256):
         super().__init__()
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
@@ -301,6 +315,22 @@ class FMModel(nn.Module):
                 self.embed.weight.zero_()
                 self.embed.weight[:, :old.in_features].copy_(old.weight)
                 self.embed.bias.copy_(old.bias)
+        # The latent objective (helix.model.latent): built LAST, so a model without it draws every
+        # parameter exactly as before. The teacher is a frozen copy of the encoder side (and of
+        # the prototype head), moved by EMA in training forwards; it is in the state_dict, so a
+        # resumed run continues its teacher and a read-back run can be probed with either tower.
+        if latent is not None and latent not in LATENT_MODES:
+            raise ValueError(f"latent={latent!r}: None or one of {LATENT_MODES}")
+        self.latent = latent
+        parts = TEACHER_PARTS
+        if latent == "proto":
+            self.lat_head = ProtoHead(d, int(latent_k), int(latent_dp))
+            parts = parts + ("lat_head",)
+        elif latent == "l2":
+            self.lat_out = nn.Linear(d, d)
+        self._teacher_parts = parts
+        if latent is not None:
+            self.teacher = make_teacher(self, parts)
 
     # ---- muP machinery (Tensor Programs V, arXiv:2203.03466; mup pkg; EleutherAI guide) ----
     # Category map for THIS model. INPUT = fixed-fan_in maps into width-d space
@@ -317,7 +347,8 @@ class FMModel(nn.Module):
             for i in range(len(blocks)):
                 for nm in ("qkv", "proj", "mlp.0", "mlp.2", "q", "kv"):
                     hidden.add(f"{stack}.{i}.{nm}.weight")
-        output = {"occ_head.weight", "val_head.weight"}
+        hidden.add("lat_out.weight")                    # l2: d -> d
+        output = {"occ_head.weight", "val_head.weight", "lat_head.proj.weight"}   # fixed fan_out
         cats = {}
         for n, p in self.named_parameters():
             if n in hidden:       cats[n] = "hidden"
@@ -351,10 +382,11 @@ class FMModel(nn.Module):
                 buckets["qk_gain"].append(p)                                    # QK-norm gains at base_lr / m
             elif cats.get(n) == "hidden":
                 buckets["hidden"].append(p)                                     # muP-scaled 2-D weights
-            elif p.dim() >= 2:
+            elif p.dim() >= 2 and not n.endswith(".protos"):
                 buckets["decay"].append(p)                                      # other 2-D weights (heads, embed, film)
             else:
-                buckets["nodecay"].append(p)                                    # biases, LayerNorm, 1-D tokens
+                buckets["nodecay"].append(p)                                    # biases, LayerNorm, 1-D tokens,
+                                                                                # prototypes (scale-free: used normalised)
         groups = []
         if buckets["nodecay"]:
             g = {"params": buckets["nodecay"], "lr": base_lr}
@@ -418,17 +450,19 @@ class FMModel(nn.Module):
             out.append((o if idx is None else torch.argsort(r), cu, min(g, T), uw))
         return out
 
-    def _emb(self, B, idx=None):
+    def _emb(self, B, idx=None, net=None):
         """Embedded tokens (rows ``idx`` of B, None = all), FiLM-conditioned on
-        (band, plane, wire) plus the additive band and plane identities."""
+        (band, plane, wire) plus the additive band and plane identities. ``net``: whose
+        embedding (None: this model's; the latent objective's teacher otherwise)."""
+        net = self if net is None else net
         sel = slice(None) if idx is None else idx
         band, plane = B["band_id"][sel], B["plane_id"][sel]
         parts = [B["inp"][sel], B["occ"][sel]]
         if self.lin_amp_scale > 0:                     # the amplitude, linear in the coefficient
             parts.append(torch.sinh(B["inp"][sel].float()).to(B["inp"].dtype) / self.lin_amp_scale)
-        x = self.embed(torch.cat(parts, -1))
-        g, b = self.film(band, plane, B["wirefeat"][sel])
-        return g * x + b + self.band_emb(band) + self.plane_emb(plane)
+        x = net.embed(torch.cat(parts, -1))
+        g, b = net.film(band, plane, B["wirefeat"][sel])
+        return g * x + b + net.band_emb(band) + net.plane_emb(plane)
 
     def _angles(self, B):
         """RoPE angles (time, wire) per token; wire is None when ``wire_rope`` is off."""
@@ -436,11 +470,13 @@ class FMModel(nn.Module):
         return (rope_angles(B["t_phys"], hd, *self.lam_t),
                 rope_angles(B["wire_pos"], hd, *self.lam_w) if self.wire_rope else None)
 
-    def _encode(self, B, idx, at, aw, layers=()):
+    def _encode(self, B, idx, at, aw, layers=(), net=None):
         """The encoder over rows ``idx`` of B (None = all) -> (x, {layer: x}),
         both in natural order. ``at``/``aw`` are already those rows'. The residual
-        stream is fp32 (the weights' dtype), whatever autocast made of the embedding."""
-        x = self._emb(B, idx).to(self.embed.weight.dtype)
+        stream is fp32 (the weights' dtype), whatever autocast made of the embedding.
+        ``net``: whose embedding and blocks (None: this model's; the teacher otherwise)."""
+        net = self if net is None else net
+        x = self._emb(B, idx, net).to(self.embed.weight.dtype)
         lay = []
         for o, cu, mx, uw in self._groups(B, idx):
             cos, sin = rope_tables(at[o], aw[o] if (uw and aw is not None) else None, x.dtype)
@@ -451,7 +487,7 @@ class FMModel(nn.Module):
         step = [lay[j - 1][1][lay[j][0]] for j in range(len(lay))]
         self_blk, fused = _ckpt(_blocks(self)[0], self), self._fused()
         xp, out = _permute(x, lay[0][0]), {}
-        for i, blk in enumerate(self.enc):
+        for i, blk in enumerate(net.enc):
             j = i % len(lay)
             if i:
                 xp = _permute(xp, step[j])
@@ -671,10 +707,61 @@ class FMModel(nn.Module):
         # Only masked rows enter the objective, so only they are decoded, and the
         # value head is evaluated only on the slots it weights.
         feat, rows = self.forward_feat(B, m, masked_only=True)
-        occ, val, n = cat_head_sparse(self, feat, B, rows)
+        if self.latent is None:
+            occ, val, n = cat_head_sparse(self, feat, B, rows)
+            n = n.clamp(min=1)
+            return {"loss": (occ + val) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
+                    "masked_frac": m.float().mean().detach()}
+        # The pixel heads always train on the decoded features; ``pix_weight`` scales only the
+        # gradient their loss sends into the trunk (the value is the features' either way).
+        w = float(self.pix_weight)
+        fp = feat if w == 1.0 else (feat.detach() if w == 0.0 else w * feat + (1.0 - w) * feat.detach())
+        occ, val, n = cat_head_sparse(self, fp, B, rows)
         n = n.clamp(min=1)
-        return {"loss": (occ + val) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
-                "masked_frac": m.float().mean().detach()}
+        pix = (occ + val) / n
+        lat, stats = self._latent(B, feat, rows)
+        out = {"loss": pix + float(self.lat_weight) * lat, "pix": pix.detach(),
+               "occ": (occ / n).detach(), "val": (val / n).detach(), "lat": lat.detach(),
+               "masked_frac": m.float().mean().detach()}
+        out.update(stats)
+        return out
+
+    # ---- the latent objective (helix.model.latent) ---------------------------------------
+
+    def teacher_encode(self, B):
+        """The teacher's per-token representation, every token visible (no grad)."""
+        at, aw = self._angles(B)
+        with torch.no_grad():
+            return self._encode(B, None, at, aw, net=self.teacher)[0]
+
+    def _latent(self, B, feat, rows):
+        """``(L_lat, stats)`` for the decoded hidden rows ``rows`` (features ``feat``): the EMA
+        step (training forwards only), the teacher's targets at those rows, the loss and detached
+        collapse monitors -- ``lat_std`` (mean over dims of the targets' std across tokens; 0 is
+        collapse), ``lat_erank`` / ``pred_erank`` (effective rank of the targets / predictions)
+        and, for ``proto``, ``t_ppl`` (perplexity of the teacher's pre-Sinkhorn marginal over
+        prototypes), ``s_ppl`` (the student's), ``q_ent`` (mean entropy of a teacher code)."""
+        if self.training and torch.is_grad_enabled():
+            ema_update(self.teacher, self, self._teacher_parts,
+                       ema_momentum(self.ema, getattr(self, "mask_step", None), self.ema_steps))
+        with torch.no_grad():
+            t = self.teacher_encode(B)[rows].float()
+            t = F.layer_norm(t, (t.shape[-1],))
+        stats = {"lat_std": t.std(0).mean().detach(), "lat_erank": effective_rank(t)}
+        if self.latent == "l2":
+            pred = self.lat_out(feat).float()
+            stats["pred_erank"] = effective_rank(pred.detach())
+            return ((pred - t) ** 2).mean(), stats
+        with torch.no_grad():
+            tl = self.teacher.lat_head(t, self.readout_mult) / float(self.tau_t)
+            q = sinkhorn(tl, self.sk_iters)
+            stats["t_ppl"] = perplexity(torch.softmax(tl, -1).mean(0))
+            stats["q_ent"] = -(q * torch.log(q.clamp_min(1e-30))).sum(-1).mean()
+        sl = self.lat_head(feat, self.readout_mult) / float(self.tau_s)
+        logp = torch.log_softmax(sl, -1)
+        stats["s_ppl"] = perplexity(logp.detach().exp().mean(0))
+        stats["pred_erank"] = effective_rank(sl.detach())
+        return -(q * logp).sum(-1).mean(), stats
 
 
 for _k, _v in _TRAIN_OPTS.items():       # class defaults; build_fm overrides per instance
