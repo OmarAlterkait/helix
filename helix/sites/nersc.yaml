@@ -154,10 +154,11 @@ scheduler:
     # configs/launch/interactive.yaml's QOS (fast to grant, 4 h, two jobs per user); a site
     # without one cannot use that recipe (scripts/submit.sh says so).
     interactive_qos: interactive
-  # Jobs after training (scripts/sweep.py's after_each / after_all). helix.eval needs one A100
-  # and peaked near 56 GB of host memory at S3DF (4113 probe events; ~25 GB of floor features
-  # at FIT_ROWS = 1M) -- exactly shared's cap for one GPU (32 cores, 56G; see corpus), so two
-  # GPUs' share: 64 cores, 112G. `shared`, not preempt: a preempted evaluation starts over.
+  # Jobs after training (scripts/sweep.py's after_each / after_all): held-out nats (one A100)
+  # and the probe card (scripts/card.sh). The card on two GPUs extracts on one while the uprobe
+  # runs on the other (12G per extraction rank + 60G), then fits (80G): two GPUs' share of
+  # shared, 64 cores and 112G (d1024: ~25 min with --baselines). `shared`, not preempt: a
+  # preempted evaluation starts over.
   eval:
     account: m5238_g
     constraint: gpu

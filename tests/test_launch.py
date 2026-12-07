@@ -52,6 +52,33 @@ def test_every_shell_script_parses(script):
     assert r.returncode == 0, r.stderr
 
 
+def test_interactive_flags_from_the_environment_are_a_list(env):
+    """``helix_env.sh`` exports ``interactive_flags`` as one comma string; read back it is the list."""
+    code = "from helix import paths; print(paths.container('interactive_flags')); paths.report()"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=H,
+                       env=dict(env, PYTHONPATH=str(H), HELIX_CONTAINER_INTERACTIVE_FLAGS="--gpu,--mpi"))
+    assert r.stdout.splitlines()[0] == "['--gpu', '--mpi']", r.stderr
+    assert any(l.strip().startswith("interactive:") and l.endswith("--gpu --mpi") for l in r.stdout.splitlines())
+
+
+@pytest.mark.parametrize("runtime", ["podman-hpc", "apptainer", "shifter", "none"])
+def test_helix_run_keeps_the_callers_pythonpath_after_the_checkouts(tmp_path, env, runtime):
+    """Under every runtime the job's PYTHONPATH is the checkouts, then the caller's: a pimm-data
+    working tree (``PYTHONPATH=<pimm-data>/src``) is imported ahead of the image's copy."""
+    out = tmp_path / "pp"
+    show = f'for a in "$@"; do case "$a" in PYTHONPATH=*) echo "${{a#PYTHONPATH=}}" > {out};; esac; done\n' \
+           f'[ -s {out} ] || echo "$PYTHONPATH" > {out}\n'
+    for rt in ("podman-hpc", "apptainer", "shifter"):
+        _stub(tmp_path / "bin" / rt, show)
+    cmd = _stub(tmp_path / "bin" / "showpp", f'echo "$PYTHONPATH" > {out}\n')
+    r = subprocess.run([str(H / "scripts" / "helix_run.sh"), cmd], capture_output=True, text=True,
+                       env=dict(env, HELIX_CONTAINER_RUNTIME=runtime, HELIX_INTERACTIVE="0",
+                                HELIX_ROOT=str(H), PYTHONPATH="/work/pimm-data/src"))
+    assert r.returncode == 0, r.stderr
+    pp = out.read_text().strip().split(":")
+    assert pp[-1] == "/work/pimm-data/src" and str(H) in pp[:-1]
+
+
 def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
     """plan -> build -> task, through helix_env.sh and helix_run.sh: a task file per sensor file,
     the array jobs cover every task exactly once when the plan is longer than one array, and an

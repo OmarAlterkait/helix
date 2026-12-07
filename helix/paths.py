@@ -155,12 +155,13 @@ def repo() -> Path:
 def container(key: str | None = None) -> Any:
     """The site's container: ``runtime``, ``image`` (a registry reference at NERSC, not a path),
     ``python`` (in the image), ``binds``, optionally ``interactive_runtime`` /
-    ``interactive_flags``. Each is overridable by ``HELIX_CONTAINER_<KEY>``."""
+    ``interactive_flags``. Each is overridable by ``HELIX_CONTAINER_<KEY>`` (``interactive_flags``
+    there as the comma-separated string ``scripts/helix_env.sh`` exports)."""
     spec = dict(site().get("container") or {})
     for k in list(spec) + ["runtime", "image", "python"]:
         override = os.environ.get(f"HELIX_CONTAINER_{k.upper()}")
         if override:
-            spec[k] = override
+            spec[k] = [f for f in override.split(",") if f] if k == "interactive_flags" else override
     if key is None:
         return spec
     if key not in spec:
