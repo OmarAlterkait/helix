@@ -24,7 +24,7 @@ device type, not across devices.
 """
 from __future__ import annotations
 
-from pimm_data.batch_transforms import _seeds_for, content_seed
+from pimm_data.batch_transforms import content_seed
 from pimm_data.transform import TRANSFORMS
 
 from helix.tpc import noise
@@ -35,6 +35,15 @@ DEFAULT_GEOM = "cubic_wireplane_geometry.json"
 
 def _registry(geom):
     return load_plane_registry(geom) if isinstance(geom, str) else geom
+
+
+def _seeds(batch, base_seed, n):
+    """pimm-data's per-event content seeds from ``name`` and the loader's ``_epoch`` / ``_rank``;
+    by batch position (not shuffle-stable) when the batch carries no names."""
+    names = batch.get('name') or [f"_idx{i}" for i in range(n)]
+    names = [names] if isinstance(names, str) else names
+    epoch, rank = (int(batch.get(k, 0)) for k in ('_epoch', '_rank'))
+    return [content_seed(nm, base_seed, epoch, rank) for nm in names]
 
 
 def _grids(batch, key, who):
@@ -67,9 +76,7 @@ class AddNoise:
             if e is None or tuple(g.shape[1:]) != (e['n_wires'], e['n_ticks']):
                 raise ValueError(f"AddNoise: plane {gid} is {tuple(g.shape[1:])}, the geometry's "
                                  f"{e and (e['n_wires'], e['n_ticks'])}")
-        seeds = _seeds_for(batch, self.base_seed)
-        if seeds is None:
-            seeds = [content_seed(f"_idx{i}", self.base_seed) for i in range(next(iter(grids.values())).shape[0])]
+        seeds = _seeds(batch, self.base_seed, next(iter(grids.values())).shape[0])
         inplace = self.out_key == self.key
         out = {int(g): (x if inplace else x.clone()).float() for g, x in grids.items()}
         batch[self.out_key] = noise.add_intrinsic_noise(out, self.geom, seeds=seeds, **self.kw)
