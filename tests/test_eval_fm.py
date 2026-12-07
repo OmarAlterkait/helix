@@ -189,7 +189,10 @@ def test_the_card_extracts_fits_and_assembles_on_a_run(synth, tmp_path, monkeypa
     assert set(lab["arms"]) == set(C.ARMS) | set(C.BASELINE_ARMS) and lab["n_fit_events"] == 6
     card = C.assemble(str(d), work, str(tmp_path / "card.json"), corpus="/given", log=quiet)
     assert card["headline"]["motif/final_lin"] == lab["arms"]["final_lin"]["motif"]["bal_acc"]
-    assert set(card["headroom"]) == {k for k in card["headline"] if k in C.FLOOR}
+    assert card["floor"] is None and card["headroom"] == {}                 # no floor at this width
+    monkeypatch.setitem(C.FLOOR, card["d"], C.FLOOR[768])                     # the run's width's floor
+    card = C.assemble(str(d), work, str(tmp_path / "card.json"), corpus="/given", log=quiet)
+    assert card["floor"] == C.FLOOR[768] and set(card["headroom"]) == {k for k in card["headline"] if k in C.FLOOR[768]}
     out = tmp_path / "pairs.json"
     assert main(["pairs", work, work, "--boot", "10", "--out", str(out)]) == 0
     diff = json.load(open(out))["diff"]

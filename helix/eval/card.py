@@ -26,9 +26,10 @@ Rows: the particle-label rows -- signal cells a token covers, with a motif or pi
 event-bootstrap interval. ``baselines`` adds the same heads on an untrained encoder of the
 architecture (seed 0) and on the raw tokenizer inputs: once per architecture, not per checkpoint.
 
-Headroom (:func:`headroom`): ``(score - floor) / (ceiling - floor)`` with :data:`FLOOR` the
-untrained d768 encoder's card and :data:`CEILING` the d768 encoder fine-tuned on the same rows;
-both are provisional (the PID ceiling was still rising). Two cards of the same corpus pair event
+Headroom (:func:`headroom`): ``(score - floor) / (ceiling - floor)`` with the floor the card of
+the untrained encoder of the run's own width (:data:`FLOOR`) and :data:`CEILING` the d768 encoder
+fine-tuned on the same rows (provisional: the PID ceiling was still rising). A width with no
+measured floor gets no headroom. Two cards of the same corpus pair event
 by event (:func:`paired`).
 """
 
@@ -46,10 +47,21 @@ TASKS = ("motif", "pid")
 #: arm -> (feature block, linear head)
 ARMS = {"final_lin": ("final", True), "final_mlp": ("final", False)}
 BASELINE_ARMS = {"unt_lin": ("unt", True), "unt_mlp": ("unt", False), "raw_lin": ("raw", True), "raw_mlp": ("raw", False)}
-#: The card's floor: the d768 architecture untrained (linear / MLP heads), and the uprobe of that
-#: encoder (``probe3d/floor.json``, 2026-12-06).
-FLOOR = {"motif/final_lin": 0.4008, "motif/final_mlp": 0.5724, "pid/final_lin": 0.4281,
-         "pid/final_mlp": 0.5899, "uprobe/trained_r2": 0.051}
+
+
+def _floor(motif_lin, motif_mlp, pid_lin, pid_mlp, uprobe):
+    return {"motif/final_lin": motif_lin, "motif/final_mlp": motif_mlp, "pid/final_lin": pid_lin,
+            "pid/final_mlp": pid_mlp, "uprobe/trained_r2": uprobe}
+
+
+#: The card's floor per width ``d``: the architecture untrained (seed 0; the ``unt_*`` arms of
+#: ``card.sh --baselines``) and the uprobe of that encoder, measured 2026-12-07
+#: (``/pscratch/sd/o/oalter/helix_work/consolidate-code/floors``; d768 reproduces
+#: ``probe3d/floor.json`` to 0.001). The floor rises with width.
+FLOOR = {512: _floor(0.3914, 0.5687, 0.4095, 0.5859, 0.0435),
+         768: _floor(0.4005, 0.5721, 0.4281, 0.5907, 0.0509),
+         1024: _floor(0.4058, 0.5743, 0.4412, 0.5926, 0.0591),
+         1536: _floor(0.4131, 0.5756, 0.4573, 0.5951, 0.0726)}
 #: The card's ceiling: the d768 encoder fine-tuned on the same fit rows, scored on the same test
 #: rows (``probe3d/ceil.json``); provisional.
 CEILING = {"motif/final_lin": 0.9472, "motif/final_mlp": 0.9472, "pid/final_lin": 0.9133,
@@ -280,10 +292,11 @@ def headline(labels, up=None):
     return head
 
 
-def headroom(head, floor=None, ceiling=None):
+def headroom(head, floor, ceiling=None):
     """``{key: (score - floor) / (ceiling - floor)}`` for every headline key with both ends
-    (default :data:`FLOOR` / :data:`CEILING`)."""
-    floor, ceiling = floor or FLOOR, ceiling or CEILING
+    (``floor``: the run's width's, :data:`FLOOR`; default ceiling :data:`CEILING`); ``{}`` with
+    no floor."""
+    ceiling, floor = ceiling or CEILING, floor or {}
     return {k: round((v - floor[k]) / (ceiling[k] - floor[k]), 4) for k, v in head.items()
             if k in floor and k in ceiling and ceiling[k] != floor[k]}
 
@@ -299,8 +312,10 @@ def assemble(path, work, out, *, corpus=None, log=_log):
     for f in glob.glob(f"{work}/time_*.json"):
         times.update(json.load(open(f)))
     head = headline(lab, up)
+    d = int(getattr(run.model, "fm", run.model).d)
+    floor = FLOOR.get(d)
     card = dict(checkpoint=os.path.abspath(str(path)), run=run.provenance, corpus=corpus or default_corpus(),
-                headline=head, headroom=headroom(head), floor=FLOOR, ceiling=CEILING, labels=lab, uprobe=up,
+                headline=head, headroom=headroom(head, floor), d=d, floor=floor, ceiling=CEILING, labels=lab, uprobe=up,
                 stage_seconds=times, protocol=__doc__)
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     json.dump(card, open(out + ".tmp", "w"), indent=1, default=str)
