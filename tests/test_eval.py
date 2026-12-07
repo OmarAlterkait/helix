@@ -32,7 +32,7 @@ from helix.eval import events as W
 
 TOK = dict(pw=2, tt=32)                # n_tau (2, 2, 4, 8): 16 slots per wire, 32 per token
 SMALL = dict(n_slot=PatchConfig(**TOK).n_slot, slot_band=list(PatchConfig(**TOK).slot_band), n_band=4, n_plane=6,
-             d=32, blocks=2, dec_blocks=1, heads=2, n_bins=16, gp=64, gd=128)
+             d=64, blocks=2, dec_blocks=1, n_bins=16, gp=64, gd=128)
 BL = np.array([216, 216, 432, 864, 1728])
 GRID = C.Grid(2, 16)                 # the synthetic truth's cell grid (the d1m truth's)
 

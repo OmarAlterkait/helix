@@ -298,8 +298,8 @@ def test_categorical_head_from_scratch_needs_explicit_bins(tmp_path):
     torch = pytest.importorskip("torch")
     from helix.model import build_fm
 
-    m = build_fm(dict(n_slot=8, n_band=4, n_plane=6, d=32, blocks=1,
-                      dec_blocks=1, heads=4, n_bins=16))
+    m = build_fm(dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=1,
+                      dec_blocks=1, n_bins=16))
     # The buffer EXISTS (persistent, so it rides in the state_dict and a
     # checkpoint no longer needs a sidecar) but is unset — NaN, which cannot be
     # mistaken for data. Absence was the old contract; the sentinel is the new
@@ -455,7 +455,7 @@ def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
     from helix.model import build_fm
     from helix.model.checkpoint import tokenizer_config
 
-    small = dict(n_plane=6, n_bins=8, d=32, blocks=1, dec_blocks=1, heads=2)
+    small = dict(n_plane=6, n_bins=8, d=64, blocks=1, dec_blocks=1)
     plain = lambda c: json.loads(json.dumps(_to_plain_data(c), default=str))
     for cfgs in (_fm_configs(), _fm_configs(tmp_path)):
         stable, cool = cfgs

@@ -20,7 +20,7 @@ from helix.model.schedule import param_group_ratios  # noqa: E402
 # categorical and refuses to run without its bin edges, the config is strict, and
 # the masking policy mixes modes per step.
 
-SMALL = dict(n_slot=8, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1, heads=4,
+SMALL = dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
              n_bins=16)
 
 
@@ -175,14 +175,14 @@ def _loc_batch(n=6000, seed=0):
 
 # ---------------------------------------------------------------- muP contract
 
-@pytest.mark.parametrize("d,d_base", [(64, 64), (128, 64), (256, 64)])
-def test_hidden_lr_scales_as_one_over_width_multiplier(d, d_base):
-    """HIDDEN gets base_lr/m; everything else base_lr. That is the whole of muP's
+@pytest.mark.parametrize("d", [128, 256, 512])
+def test_hidden_lr_scales_as_one_over_width_multiplier(d):
+    """HIDDEN gets base_lr/m (m = d / 128); everything else base_lr. That is the whole of muP's
     LR rule, and it must hold AT EVERY WIDTH -- which is exactly what a frozen
     group list could not express, since the groups change with d."""
-    m = build_fm(dict(SMALL, d=d, heads=max(1, d // 16), mup=True, d_base=d_base))
+    m = build_fm(dict(SMALL, d=d))
     groups = m.param_groups(1e-3, weight_decay=0.05)
-    mult = d / d_base
+    mult = d / 128
     lrs = sorted({g["lr"] for g in groups})
     assert lrs == sorted({1e-3, 1e-3 / mult}) if mult != 1 else lrs == [1e-3]
 
@@ -192,11 +192,8 @@ def test_mup_leaves_the_init_at_the_default():
     1/m on top made it 1/(fan_in m), 6x too small in variance at d768. So muP changes the LRs
     and the readout multiplier, never a drawn weight."""
     torch.manual_seed(0)
-    a = build_fm(dict(SMALL, d=256, heads=16, mup=True, d_base=64))
-    torch.manual_seed(0)
-    b = build_fm(dict(SMALL, d=256, heads=16, mup=False))
-    for (n, p), q in zip(a.named_parameters(), b.parameters()):
-        assert torch.equal(p, q), n
+    a = build_fm(dict(SMALL, d=256))
+    assert a.m == 2
     w = a.enc[0].mlp[0].weight
     assert float(w.var()) == pytest.approx(1 / (3 * w.shape[1]), rel=0.05)
 
@@ -205,7 +202,7 @@ def test_weight_decay_is_decoupled_from_the_mup_lr_scaling():
     """AdamW applies decay as lr*wd*p, so a hidden lr of base/m would shrink
     effective decay by 1/m across width -- a width-scaling confound. The hidden
     group's wd is multiplied by m so lr*wd is width-invariant."""
-    m = build_fm(dict(SMALL, d=128, heads=8, mup=True, d_base=64))
+    m = build_fm(dict(SMALL, d=256))
     for g in m.param_groups(1e-3, weight_decay=0.05):
         if g["weight_decay"] != 0.0:                    # skip the nodecay group
             assert g["lr"] * g["weight_decay"] == pytest.approx(1e-3 * 0.05), \
@@ -225,7 +222,7 @@ def test_one_dimensional_parameters_never_get_weight_decay():
 
 def test_every_trainable_parameter_lands_in_exactly_one_group():
     """A parameter in no group is never optimised; in two, it is updated twice."""
-    m = build_fm(dict(SMALL, mup=True, d_base=32))
+    m = build_fm(dict(SMALL))
     seen = [p for g in m.param_groups(1e-3, weight_decay=0.05) for p in g["params"]]
     ids = [id(p) for p in seen]
     trainable = [p for p in m.parameters() if p.requires_grad]
@@ -325,7 +322,7 @@ def test_a_step_updates_exactly_the_parameters_that_got_gradient():
     Every parameter carrying gradient moves, and nothing else does.
     """
 
-    model = binned(build_fm(dict(SMALL, mup=True, d_base=32)))
+    model = binned(build_fm(dict(SMALL)))
     B = make_batch(n_slot=SMALL["n_slot"], n_band=SMALL["n_band"],
                    n_plane=SMALL["n_plane"])
     opt = torch.optim.AdamW(model.param_groups(1e-2, weight_decay=0.0))
@@ -409,8 +406,7 @@ def test_plane_frac_steps_mask_planes_in_every_volume():
 # a real LambdaLR over muP's groups covers the behaviour that matters without
 # pimm installed. `helix.model.schedule.param_group_ratios` reads the ratios back.
 
-ARCH = dict(n_slot=16, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
-            heads=4, mup=True, d_base=32, n_bins=16)
+ARCH = dict(n_slot=16, slot_band=[0] * 16, n_band=4, n_plane=6, d=256, blocks=2, dec_blocks=1, n_bins=16)
 LR, WD = 3e-4, 0.05
 
 
@@ -424,7 +420,7 @@ def _opt():
 def test_ratios_capture_the_width_multiplier():
     _, opt = _opt()
     ratios = param_group_ratios(opt.param_groups, LR)
-    m_width = ARCH["d"] // ARCH["d_base"]
+    m_width = ARCH["d"] // 128
     assert any(abs(r - 1.0 / m_width) < 1e-12 for r in ratios), (
         f"no group scaled by 1/m = {1/m_width}; muP is not active")
     assert any(abs(r - 1.0) < 1e-12 for r in ratios), "no unscaled group"

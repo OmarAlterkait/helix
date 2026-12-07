@@ -95,7 +95,7 @@ def test_sparse_is_dense_and_the_sums_add_over_events():
 CFG = patch_config(dict(pw=8, tt=32))
 GEO = dict(gids=np.arange(3), n_wires=np.array([40, 33, 16]), band_lengths=np.array([17, 17, 34, 68, 136]))
 SMALL = dict(n_slot=CFG.n_slot, slot_band=CFG.slot_band, n_band=4, n_plane=3, d=64, blocks=2, dec_blocks=1,
-             heads=4, n_bins=8)
+             n_bins=8)
 
 
 def _fm(**kw):

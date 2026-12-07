@@ -63,10 +63,12 @@ def run_dir(path):
     raise FileNotFoundError(f"{p}: no {_CONFIG} in it or above it -- not inside a pimm run directory")
 
 
-#: Architecture options removed at the one value the model keeps: a run recording that value reads,
-#: any other value is refused -- its weights compute something else. RoPE by time AND wire in
-#: every layer (``rope_split=False``, ``wire_rope=True``).
-RETIRED_ARCH = dict(rope_split=False, wire_rope=True)
+#: Architecture options removed at the one value the model keeps (:mod:`helix.model.fm`): a run
+#: recording that value reads, any other value is refused -- its weights compute something else.
+#: RoPE by time AND wire in every layer; muP at base width 128, QK-norm, the MLP at 4 d, the RoPE
+#: wavelengths; ``heads`` is ``d / 64`` (checked apart: it depends on ``d``).
+RETIRED_ARCH = dict(rope_split=False, wire_rope=True, mup=True, qk_norm=True, d_base=128, ffn_mult=4,
+                    lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0))
 
 
 def _architecture(m, keys):
@@ -75,11 +77,13 @@ def _architecture(m, keys):
     (masking, compilation, the warm start ``init``, the bins path: the bins ride in the weights),
     including options since removed -- is ignored. A :data:`RETIRED_ARCH` key at any value but
     the kept one is refused."""
-    for k, keep in RETIRED_ARCH.items():
+    m = {k: tuple(v) if isinstance(v, list) else v for k, v in m.items()}
+    kept = dict(RETIRED_ARCH, heads=int(m.get("d", 1024)) // 64)
+    for k, keep in kept.items():
         if k in m and m[k] != keep:
             raise ValueError(f"a run with {k}={m[k]!r}: that option was removed, only {k}={keep!r} "
-                             f"builds (RoPE by time and wire in every layer)")
-    return {k: tuple(v) if isinstance(v, list) else v for k, v in m.items() if k in keys}
+                             f"builds (helix.model.fm's fixed architecture)")
+    return {k: v for k, v in m.items() if k in keys}
 
 
 def arch_keys():
@@ -109,16 +113,30 @@ def tokenizer_config(config):
     raise ValueError("the run's config has no CoeffTokenize in data.train.transform")
 
 
-def build_model(config):
+def build_model(config, n_bins=None):
     """A freshly initialised model of the run's architecture: an FM (no bins), or a denoiser on
-    its FM run's architecture (that run's weights NOT loaded)."""
+    its FM run's architecture (that run's weights NOT loaded). ``n_bins``: the FM's bin count where
+    the config does not record it (the bins table sets it when training; :func:`n_bins_of` reads
+    it from the weights)."""
     m = dict(config["model"])
     if m.get("type") == "Coeff-Denoise":
-        from helix.model.denoise import build_denoise
-        from helix.model.denoise import ARCH_KEYS
-        return build_denoise(m["fm"], **_architecture(m, ARCH_KEYS), pretrained=False, compile_blocks=False)
+        from helix.model.denoise import ARCH_KEYS, build_denoise
+        return build_denoise(m["fm"], **_architecture(m, ARCH_KEYS), pretrained=False, compile_blocks=False,
+                             n_bins=n_bins)
     from helix.model import build_fm
-    return build_fm(model_config(config))
+    arch = model_config(config)
+    arch.setdefault("n_bins", n_bins)
+    if arch["n_bins"] is None:
+        raise ValueError("the run records no n_bins and none was given (n_bins_of its weights)")
+    return build_fm(arch)
+
+
+def n_bins_of(state_dict):
+    """The FM's bin count from a state dict of an FM or a denoiser (its ``bin_edges``, K + 1)."""
+    for k in ("bin_edges", "fm.bin_edges"):
+        if k in state_dict:
+            return int(state_dict[k].shape[-1]) - 1
+    raise KeyError("no bin_edges in the state dict")
 
 
 def _read_config(path):
@@ -154,7 +172,7 @@ def load_run(path, *, device=None, fm=None):
         m = re.fullmatch(r"iter_(\d+)\.pth", os.path.basename(wfile))
         step = int(m.group(1)) if m else None
 
-    model = build_model(config)
+    model = build_model(config, n_bins=n_bins_of(sd))
     model.load_state_dict(sd, strict=True)
     tokenizer = tokenizer_config(config)
     getattr(model, "fm", model).check_tokenizer(tokenizer)          # a denoiser's encoder is an FM

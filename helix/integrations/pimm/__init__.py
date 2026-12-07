@@ -90,7 +90,6 @@ def build_coeff_fm(bins=None, **cfg):
     from helix.model import build_fm
     from helix.model.checkpoint import apply_bins
 
-    model = build_fm(cfg)              # raises on a key it does not know
     if bins is None:
         raise ValueError(
             "no bin edges were supplied. They are TRAINING-SET STATISTICS, not learned "
@@ -99,6 +98,11 @@ def build_coeff_fm(bins=None, **cfg):
     if isinstance(bins, str):
         from helix.data.bins import load
         bins = load(bins)
+    import numpy as np
+    k = int(np.shape(bins["edges"])[-1]) - 1       # the table's bin count: edges - 1
+    if cfg.setdefault("n_bins", k) != k:
+        raise ValueError(f"n_bins={cfg['n_bins']}, but the bin table has {k} bins: the table sets it")
+    model = build_fm(cfg)              # raises on a key it does not know
     apply_bins(model, bins)
     return model
 

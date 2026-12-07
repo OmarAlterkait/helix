@@ -32,19 +32,24 @@ from helix.model.loss import cat_head_sparse
 #
 # act_ckpt recomputes each block's activations in the backward pass instead of
 # storing them: ~1.3x the step for a fraction of the activation memory, which is
-# what lets d > 1024 fit a 40 GB card.
+# what lets d > 1024 fit a 40 GB card. build_fm turns it on at d >= 1536 unless
+# the config says otherwise.
 #
 # compile_blocks runs the block functions through torch.compile (dynamic
 # shapes): ~1.2x steady-state for ~5 minutes' compilation per job, so the
 # training config turns it on and everything else (tests, probes, smoke runs)
 # leaves it off.
 #
-# fused_qk runs QK-norm + RoPE as one Triton kernel each way
+# fused_qk runs QK-norm + RoPE as one Triton kernel each way on CUDA
 # (helix.model.kernels); the same arithmetic to ~1e-5, so it is an
-# implementation choice, not an architecture one. Needs qk_norm and head dim 64.
+# implementation choice, not an architecture one. Off the GPU the unfused path runs.
 _TRAIN_OPTS = dict(mask_mode="block", mask_ratio=0.75, n_planes=1,
                    plane_frac=0.0, block_scales=0,
-                   compile_blocks=False, act_ckpt=False, fused_qk=False)
+                   compile_blocks=False, act_ckpt=False, fused_qk=True)
+
+#: Fixed architecture: attention head dim (heads = d / 64), the MLP's width multiple, the RoPE
+#: wavelength bands per axis (time, wire) and muP's base width.
+HEAD_DIM, FFN_MULT, LAM_T, LAM_W, D_BASE = 64, 4, (8.0, 4336.0), (32.0, 2048.0), 128
 
 
 # ---- MAE token masking ----------------------------------------------------------------------
@@ -180,11 +185,11 @@ class FMModel(nn.Module):
     token, masked ones included, and cut into chunks of ``gp`` (plane orders) / ``gd`` (drift
     orders) tokens. Masking only removes tokens from their chunks, so which tokens may attend
     which is the same at any mask ratio and with every token visible (downstream), and a group
-    never holds more than its size. The decoder's groups are the drift order's chunks: a masked
-    token attends the visible tokens of its own chunk. (Chunks of the VISIBLE tokens, as before,
-    span ~1 / (1 - mask ratio) times more of the event while masked than at full visibility, a
-    mismatch the summed-nats objective does not survive: ``docs/STATUS.md`` 11b. With every
-    token visible the two are the same computation, so earlier checkpoints encode as they did.)
+    never holds more than its size. The decoder's groups are the drift order's chunks of ``gdec``
+    tokens (default ``gd``): a masked token attends the visible tokens of its own chunk.
+
+    Fixed: heads of dim 64 (``heads = d / 64``), QK-norm, the MLP at 4 d, the RoPE wavelengths
+    (:data:`LAM_T`, :data:`LAM_W`) and muP at base width 128 (:data:`D_BASE`).
 
     ``lin_amp_scale`` S > 0 adds a linear-amplitude channel: the embedding also reads each slot's
     ``sinh(inp) / S`` (``inp`` is ``asinh(v / sigma)``, so this is the coefficient in noise units,
@@ -193,24 +198,22 @@ class FMModel(nn.Module):
     seed does until training moves them. 0 (the default) is the model without it.
 
     ``slot_band`` (n_slot,): the tokenizer's :attr:`~helix.model.tokenize.PatchConfig.slot_band`,
-    the band whose bin edges each slot's value is binned with on top of its token's ``band_id``
-    (:func:`helix.model.loss.losses_cat`); None is all zeros (every slot the token's own band, as a
-    synthetic model in the tests has it). A model config states
-    it, so a run reads back with it; :meth:`check_tokenizer` refuses a tokenizer it does not
-    match."""
+    the band whose bin edges each slot's value is binned with (:func:`helix.model.loss.
+    cat_head_sparse`). A model config states it, so a run reads back with it;
+    :meth:`check_tokenizer` refuses a tokenizer it does not match."""
 
-    def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
-                 heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
-                 mup=False, d_base=128, qk_norm=False,
-                 gp=1024, gd=2048, lin_amp_scale=0.0, slot_band=None):
+    def __init__(self, n_slot, n_band, n_plane, n_bins, slot_band, d=1024, blocks=12, dec_blocks=4,
+                 gp=4096, gd=8192, gdec=None, lin_amp_scale=0.0):
         super().__init__()
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
-        self.d, self.n_slot, self.heads, self.n_bins = d, n_slot, heads, int(n_bins)
-        self.lam_t, self.lam_w = lam_t, lam_w     # per-axis RoPE wavelength band (time / wire)
-        self.gp, self.gd = gp, gd
-        # Not persistent: the model config states it (a checkpoint from before it existed loads).
-        sb = torch.zeros(n_slot, dtype=torch.long) if slot_band is None else torch.as_tensor(slot_band, dtype=torch.long)
+        if d % HEAD_DIM or d < HEAD_DIM:
+            raise ValueError(f"d={d}: a multiple of the head dim {HEAD_DIM}")
+        self.d, self.n_slot, self.heads, self.n_bins = d, n_slot, d // HEAD_DIM, int(n_bins)
+        self.lam_t, self.lam_w = LAM_T, LAM_W     # per-axis RoPE wavelength band (time / wire)
+        self.gp, self.gd, self.gdec = gp, gd, gd if gdec is None else gdec
+        # Not persistent: the model config states it.
+        sb = torch.as_tensor(slot_band, dtype=torch.long)
         if sb.shape != (n_slot,) or int(sb.min()) < 0 or int(sb.max()) >= n_band:
             raise ValueError(f"slot_band {tuple(sb.shape)} must be (n_slot={n_slot},) bands in [0, {n_band})")
         self.register_buffer("slot_band", sb, persistent=False)
@@ -247,16 +250,16 @@ class FMModel(nn.Module):
         # width. HERE d_head is FIXED (=64; heads=d/64), so q.k over a fixed d_head is
         # already O(1) under the standard 1/sqrt(d_head) — that scaling is width-correct
         # and we keep it. So attention keeps SDPA's default 1/sqrt(head_dim).
-        self.mup, self.d_base = mup, d_base
-        self.m = d / d_base if mup else 1.0
-        self.readout_mult = 1.0 / self.m         # output multiplier (1 if mup=False)
+        self.d_base = D_BASE
+        self.m = d / D_BASE
+        self.readout_mult = 1.0 / self.m         # output multiplier
         self.embed = nn.Linear(2 * n_slot, d)
         self.film = ResponseFiLM(d, n_band, n_plane)
         self.band_emb = nn.Embedding(n_band, d)              # learned identity (non-metric)
         self.plane_emb = nn.Embedding(n_plane, d)
         self.mask_tok = nn.Parameter(torch.zeros(d))
-        self.enc = nn.ModuleList(Block(d, heads, ffn_mult, qk_norm) for _ in range(blocks))
-        self.dec = nn.ModuleList(CrossBlock(d, heads, ffn_mult, qk_norm) for _ in range(dec_blocks))
+        self.enc = nn.ModuleList(Block(d, self.heads, FFN_MULT) for _ in range(blocks))
+        self.dec = nn.ModuleList(CrossBlock(d, self.heads, FFN_MULT) for _ in range(dec_blocks))
         self.dec_norm = nn.LayerNorm(d)
         self.occ_head = nn.Linear(d, n_slot)
         self.val_head = nn.Linear(d, n_slot * n_bins)        # K logits per slot
@@ -297,7 +300,6 @@ class FMModel(nn.Module):
     def param_groups(self, base_lr, weight_decay=None):
         """AdamW param groups with muP per-category LR multipliers.
         HIDDEN: lr = base_lr / m. INPUT & OUTPUT (+ biases, LayerNorm): lr = base_lr.
-        With mup=False, m==1 so every group gets base_lr (identical to a flat AdamW).
 
         weight_decay: if given, DECOUPLE decay from the muP LR scaling. AdamW applies
         decoupled decay as lr*wd*p, so a hidden LR of base_lr/m would otherwise shrink
@@ -339,17 +341,6 @@ class FMModel(nn.Module):
 
     # ---- encoder / decoder -------------------------------------------------
 
-    def _fused(self):
-        """``fused_qk`` (a train option) after checking it can apply: the kernel
-        is QK-norm + RoPE at head dim 64."""
-        if not self.fused_qk:
-            return False
-        hd = self.d // self.heads
-        if not (self.enc[0].qn is not None and hd == 64):
-            raise ValueError(f"fused_qk needs qk_norm=True and head dim 64 "
-                             f"(got qk_norm={self.enc[0].qn is not None}, hd={hd})")
-        return True
-
     def _layouts(self, plane, t, wire):
         """The encoder's distinct (order, group size) layouts; block i uses ``layouts[i % 4]``."""
         bp = plane.double()
@@ -376,10 +367,12 @@ class FMModel(nn.Module):
         return out
 
     def _emb(self, B, idx=None):
-        """Embedded tokens (rows ``idx`` of B, None = all), FiLM-conditioned on
-        (band, plane, wire) plus the additive band and plane identities."""
+        """Embedded tokens (rows ``idx`` of B, None = all), FiLM-conditioned on (band, plane, wire)
+        plus the additive band and plane identities. A token holds every band: its band is 0 (the
+        band embeddings' row 0)."""
         sel = slice(None) if idx is None else idx
-        band, plane = B["band_id"][sel], B["plane_id"][sel]
+        plane = B["plane_id"][sel]
+        band = torch.zeros_like(plane)
         parts = [B["inp"][sel], B["occ"][sel]]
         if self.lin_amp_scale > 0:                     # the amplitude, linear in the coefficient
             parts.append(torch.sinh(B["inp"][sel].float()).to(B["inp"].dtype) / self.lin_amp_scale)
@@ -392,36 +385,34 @@ class FMModel(nn.Module):
         hd = self.d // self.heads
         return rope_angles(B["t_phys"], hd, *self.lam_t), rope_angles(B["wire_pos"], hd, *self.lam_w)
 
-    def _encode(self, B, idx, at, aw, layers=()):
-        """The encoder over rows ``idx`` of B (None = all) -> (x, {layer: x}),
-        both in natural order. ``at``/``aw`` are already those rows'. The residual
-        stream is fp32 (the weights' dtype), whatever autocast made of the embedding."""
+    def _encode(self, B, idx, at, aw):
+        """The encoder over rows ``idx`` of B (None = all), in natural order. ``at``/``aw`` are
+        already those rows'. The residual stream is fp32 (the weights' dtype), whatever autocast
+        made of the embedding."""
         x = self._emb(B, idx).to(self.embed.weight.dtype)
         lay = []
         for o, cu, mx in self._groups(B, idx):
             cos, sin = rope_tables(at[o], aw[o], x.dtype)
             lay.append((o, _inverse(o), cu, mx, cos, sin))
         if not lay:
-            return x, {}
+            return x
         # layout j's rows, gathered from layout j-1's stream
         step = [lay[j - 1][1][lay[j][0]] for j in range(len(lay))]
-        self_blk, fused = _ckpt(_blocks(self)[0], self), self._fused()
-        xp, out = _permute(x, lay[0][0]), {}
+        self_blk = _ckpt(_blocks(self)[0], self)
+        xp = _permute(x, lay[0][0])
         for i, blk in enumerate(self.enc):
             j = i % len(lay)
             if i:
                 xp = _permute(xp, step[j])
             _, inv, cu, mx, cos, sin = lay[j]
-            xp = self_blk(blk, xp, cos, sin, cu, mx, fused)
-            if i + 1 in layers:
-                out[i + 1] = _permute(xp, inv)
-        return _permute(xp, inv), out
+            xp = self_blk(blk, xp, cos, sin, cu, mx, self.fused_qk)
+        return _permute(xp, inv)
 
     def _decode(self, qm, xv, qpos, kpos, t_all):
         """The grouped-cross decoder. ``qpos`` / ``kpos`` are (t_phys, ang_t, ang_w)
         of the queries / keys; ``t_all`` is every token's time.
 
-        The groups are the event's: the drift order of ALL tokens cut into chunks of ``gd``,
+        The groups are the event's: the drift order of ALL tokens cut into chunks of ``gdec``,
         i.e. the times at which chunk 1, 2, ... start. Keys and queries join the chunk their
         time falls in, so a hidden view's queries meet the keys of their own time whatever is
         hidden. A chunk with queries and no keys (only at extreme masking) is merged into the
@@ -430,8 +421,8 @@ class FMModel(nn.Module):
         (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
         qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
         ta = torch.sort(t_all.double()).values
-        nb = (ta.numel() + self.gd - 1) // self.gd
-        start = ta[self.gd::self.gd].contiguous()        # chunk j >= 1 starts at its first token's time
+        nb = (ta.numel() + self.gdec - 1) // self.gdec
+        start = ta[self.gdec::self.gdec].contiguous()    # chunk j >= 1 starts at its first token's time
         gk = torch.searchsorted(start, kts, right=True)
         gq = torch.searchsorted(start, qts, right=True)
         keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
@@ -441,23 +432,17 @@ class FMModel(nn.Module):
         mq, mk = torch.stack([cq.max(), ck.max()]).tolist()
         qcos, qsin = rope_tables(qat[oq], qaw[oq], qm.dtype)
         kcos, ksin = rope_tables(kat[okv], kaw[okv], xv.dtype)
-        cross_blk, fused = _ckpt(_blocks(self)[1], self), self._fused()
+        cross_blk = _ckpt(_blocks(self)[1], self)
         qp, kvp = _permute(qm, oq), _permute(xv, okv)
         for blk in self.dec:
-            qp = cross_blk(blk, qp, kvp, qcos, qsin, kcos, ksin, cuq, cuk, mq, mk, fused)
+            qp = cross_blk(blk, qp, kvp, qcos, qsin, kcos, ksin, cuq, cuk, mq, mk, self.fused_qk)
         return _permute(qp, _inverse(oq))
 
     def encode(self, B):
-        """Per-token encoder representation with ALL tokens visible (no masking).
-        This is the frozen feature the deconvolution probe reads."""
+        """Per-token encoder representation with ALL tokens visible (no masking): the frozen
+        features the probe card reads and the denoiser fine-tunes."""
         at, aw = self._angles(B)
-        return self._encode(B, None, at, aw)[0]
-
-    def encode_layers(self, B, layers):
-        """Per-token features after each requested encoder block (1-based). {k: (N,d)}.
-        For probing WHICH layer carries the best representation (MAE: often mid-encoder)."""
-        at, aw = self._angles(B)
-        return self._encode(B, None, at, aw, layers)[1]
+        return self._encode(B, None, at, aw)
 
     def forward_feat(self, B, tok_mask, masked_only=False):
         """(N, d) decoded features: visible rows are the encoder's output, masked
@@ -471,10 +456,11 @@ class FMModel(nn.Module):
         order = torch.argsort(tok_mask.to(torch.uint8), stable=True)
         vis_idx, mask_idx = order[:n_vis], order[n_vis:]
         atv, awv = at[vis_idx], aw[vis_idx]
-        xv, _ = self._encode(B, vis_idx, atv, awv)
+        xv = self._encode(B, vis_idx, atv, awv)
 
         # the mask queries carry the (known) position and response conditioning
-        band, plane = B["band_id"][mask_idx], B["plane_id"][mask_idx]
+        plane = B["plane_id"][mask_idx]
+        band = torch.zeros_like(plane)
         g, b = self.film(band, plane, B["wirefeat"][mask_idx])
         qm = g * self.mask_tok.expand(mask_idx.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
@@ -484,15 +470,6 @@ class FMModel(nn.Module):
             return self.dec_norm(qm), mask_idx
         x = torch.zeros(B["inp"].shape[0], self.d, dtype=xv.dtype, device=xv.device)
         return self.dec_norm(x.index_copy(0, vis_idx, xv).index_copy(0, mask_idx, qm))
-
-    def raw_heads(self, B, tok_mask):
-        """Head outputs over the whole grid: (occupancy logits (n_cells, n_slot),
-        value logits (n_cells, n_slot, n_bins)). (Not ``heads``: ``self.heads``
-        is the attention-head count.)"""
-        x = self.forward_feat(B, tok_mask)
-        occ = self.occ_head(x) * self.readout_mult      # muP output multiplier (1/m; 1 if mup=False)
-        val = self.val_head(x) * self.readout_mult
-        return occ, val.view(-1, self.n_slot, self.n_bins)
 
     # ---- objective -----------------------------------------------------------
 
@@ -569,21 +546,6 @@ class FMModel(nn.Module):
                          self.n_planes if n_planes is None else n_planes, gen=gen,
                          block_scales=self.block_scales)
 
-    def require_batch_keys(self, B):
-        """Raise a named KeyError for anything the objective needs and lacks.
-
-        A METHOD, not inline in ``forward``, because ``forward`` is not the only
-        entry point: the evaluator reproduces the objective from a single
-        ``raw_heads`` call and must run the same check, so a missing ``tgt`` is
-        named instead of surfacing as a bare KeyError from inside the loss.
-        """
-        gone = [k for k in ("occ", "valid", "inp", "tgt") if k not in B]
-        if gone:
-            raise KeyError(
-                f"batch is missing {gone} required by the categorical objective "
-                f"(losses_cat); "
-                f"helix.model.tokenize.to_fm() emits all of them")
-
     def forward(self, batch, tok_mask=None):
         """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``: the masked tokens'
         negative log-likelihood in nats, per occupied masked slot (``occ + val``, its parts).
@@ -592,7 +554,6 @@ class FMModel(nn.Module):
         objective to them."""
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
-        self.require_batch_keys(B)
         return self._forward_one(B, self.make_mask(B) if tok_mask is None else tok_mask)
 
     def _forward_one(self, B, m):
@@ -636,6 +597,7 @@ def build_fm(cfg=None, **kw):
     if "mask_ratio" in train:
         train["mask_ratio"] = mask_ratio_spec(train["mask_ratio"])
     model = FMModel(**opts)
+    train.setdefault("act_ckpt", model.d >= 1536)       # what lets d1536 fit a 40 GB card
     for k, v in train.items():
         setattr(model, k, v)
     return model

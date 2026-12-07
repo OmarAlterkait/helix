@@ -92,7 +92,7 @@ def untrained_model(run, seed):
     from helix.model.checkpoint import _frozen, build_model
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(int(seed))
-        model = build_model(run.config)
+        model = build_model(run.config, n_bins=getattr(run.model, "fm", run.model).n_bins)
     return _frozen(model, next(run.model.parameters()).device)
 
 

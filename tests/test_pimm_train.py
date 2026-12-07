@@ -19,6 +19,7 @@ import numpy as np
 from _fixtures import PIMM_ROOT as PIMM, CORPUS                   # noqa: E402
 from helix.model import build_fm  # noqa: E402
 from helix.model import schedule as cadence
+from helix.model.tokenize import PatchConfig
 
 
 # ---- the batch through pimm's step -------------------------------------------------------
@@ -150,8 +151,8 @@ def test_full_pimm_step_path(pimm_collate, pimm_to_device, sample):
 
     torch.manual_seed(0)
     n_slot = sample["inp"].shape[1]
-    model = build_fm(dict(n_slot=n_slot, n_band=4, n_plane=6, d=64, blocks=2,
-                          dec_blocks=1, heads=4, n_bins=16))
+    model = build_fm(dict(n_slot=n_slot, slot_band=list(PatchConfig().slot_band), n_band=4, n_plane=6, d=64,
+                          blocks=2, dec_blocks=1, n_bins=16))
     model.set_bins(torch.linspace(-4, 4, 17).repeat(4, 1))
 
     batch = pimm_to_device(pimm_collate([sample]), torch.device("cpu"))
@@ -174,8 +175,8 @@ def test_n_cells_is_derived_not_collated(pimm_collate, sample):
     out = pimm_collate([sample])
     assert "n_cells" not in out
     from helix.model import build_fm
-    m = build_fm(dict(n_slot=sample["inp"].shape[1], n_band=4, n_plane=6, d=32,
-                      blocks=1, dec_blocks=1, heads=4, n_bins=16))
+    m = build_fm(dict(n_slot=sample["inp"].shape[1], slot_band=list(PatchConfig().slot_band), n_band=4,
+                      n_plane=6, d=64, blocks=1, dec_blocks=1, n_bins=16))
     B = dict(out)
     B.setdefault("n_cells", B["plane_id"].shape[0])
     assert isinstance(B["n_cells"], int)
@@ -200,8 +201,7 @@ def test_n_cells_is_derived_not_collated(pimm_collate, sample):
 # test is torch's (autocast, AdamW state). The schedules' muP property is in
 # `test_model.py` (muP under a schedule).
 
-ARCH = dict(n_slot=16, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
-            heads=4, mup=True, d_base=32, n_bins=16)
+ARCH = dict(n_slot=16, slot_band=[0] * 16, n_band=4, n_plane=6, d=256, blocks=2, dec_blocks=1, n_bins=16)
 LR, WD = 3e-4, 0.05
 
 
@@ -287,7 +287,7 @@ def test_optimizer_resume_preserves_muP_groups(tmp_path):
     opt = torch.optim.AdamW(m.param_groups(LR, weight_decay=WD), lr=LR,
                             betas=(0.9, 0.95))
     before = [(g["lr"], g["weight_decay"]) for g in opt.param_groups]
-    m_width = ARCH["d"] // ARCH["d_base"]
+    m_width = ARCH["d"] // 128
     assert any(abs(lr / LR - 1.0 / m_width) < 1e-12 for lr, _ in before), \
         "muP is not active in this fixture"
 

@@ -84,19 +84,10 @@ model = dict(
     slot_band=_PatchConfig(**TOKENIZER).slot_band,
     n_band=4,                           # A4, D4, D3, D2 (D1 dropped)
     n_plane=6,
-    d=1024,                             # muP: the LR transfers from the d768 reference (d_base 128)
-    blocks=12,
-    dec_blocks=4,
-    heads=16,                           # head dim 64 (fused_qk needs it)
-    n_bins=128,                         # K=128 needs Ampere: logits ~2.4 GB at a full event
-    mup=True,
-    qk_norm=True,                       # without it the d768 stable phase went NaN
-    d_base=128,
-    # Attention groups are chunks of the WHOLE event (helix.model.fm.FMModel): masking only removes
-    # tokens from them, so which tokens may attend which is the same while pretraining and
-    # downstream (every token visible).
-    gp=4096,
-    gd=8192,
+    # The architecture is FMModel's defaults (d1024, 12 + 4 blocks, groups of 4096 / 8192 tokens;
+    # heads of dim 64, QK-norm and muP at base width 128 are fixed), the bin count the table's.
+    # Attention groups are chunks of the WHOLE event: masking only removes tokens from them, so
+    # which tokens may attend which is the same while pretraining and downstream.
     # Masking: whole blocks of a view (every band together), each 2**s locations on a side
     # (a location: 16 wires x 128 ticks), s drawn per step from 0..block_scales (0: locations only);
     # the hidden share drawn per step from U[0.5, 0.95]; whole views (one per volume) on 10 % of steps.
@@ -105,7 +96,6 @@ model = dict(
     mask_ratio=(0.5, 0.95),
     plane_frac=0.1,
     compile_blocks=True,
-    fused_qk=True,
 )
 # The optimizer at ``lr_ref_world`` ranks; muP transfers the LR across width. At another rank count
 # FMTrainer applies the sde rule (helix.model.schedule): peak LR x sqrt(kappa), beta2 ** kappa,

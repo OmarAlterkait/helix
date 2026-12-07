@@ -153,7 +153,7 @@ def _stub_trainer(world, monkeypatch, **cfg):
     base.update(cfg)
     t.cfg = ConfigDict(base)
     torch.manual_seed(0)
-    t.model = build_fm(dict(SMALL, d=256, d_base=128, mup=True))
+    t.model = build_fm(dict(SMALL, d=256))
     t._iters_per_epoch = lambda: 40_000
     return t
 

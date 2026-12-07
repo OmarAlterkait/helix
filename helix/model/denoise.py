@@ -317,7 +317,7 @@ ARCH_KEYS = ("lin_amp_scale", "support_min_q")
 
 
 def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, compile_blocks=True,
-                  lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False):
+                  lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False, n_bins=None):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).
 
     The encoder takes the run's architecture and tokenizer and, with ``pretrained``, its weights
@@ -328,7 +328,8 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     ``support_min_q`` (e-) is the presence threshold of the labels
     (``DenoiseBlocks``'), the top of bin 0. ``compile_blocks`` is how the encoder executes
     (``torch.compile`` per block) and ``checkpoint_decoder`` how the head trains
-    (:class:`CellDecoder`'s ``checkpoint``), not what either is.
+    (:class:`CellDecoder`'s ``checkpoint``), not what either is. ``n_bins``: the FM's bin count
+    where its config does not record it and its weights are not read (``pretrained=False``).
     """
     import json
     import os
@@ -338,7 +339,7 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
         # the option would silently do nothing
         raise ValueError("freeze_encoder with lin_amp_scale > 0: the new input columns start at zero "
                          "and would stay there; train the encoder, or set lin_amp_scale=0")
-    from helix.model.checkpoint import load_run, model_config, run_dir, tokenizer_config
+    from helix.model.checkpoint import load_run, model_config, n_bins_of, run_dir, tokenizer_config
     from helix.model.fm import build_fm
 
     config = json.load(open(os.path.join(run_dir(fm), "resolved_config.json")))
@@ -347,9 +348,12 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     arch = dict(model_config(config), compile_blocks=bool(compile_blocks))
     if lin_amp_scale:
         arch["lin_amp_scale"] = float(lin_amp_scale)
+    sd = load_run(fm, device="cpu").model.state_dict() if pretrained else None
+    arch.setdefault("n_bins", n_bins if sd is None else n_bins_of(sd))
+    if arch["n_bins"] is None:
+        raise ValueError(f"{fm}: its config records no n_bins; pass n_bins (or pretrained=True)")
     enc = build_fm(arch)
-    if pretrained:
-        sd = load_run(fm, device="cpu").model.state_dict()
+    if sd is not None:
         enc.load_state_dict(pad_input_columns(enc, sd), strict=True)
     tok = tokenizer_config(config)
     head = CellDecoder(enc.d, n_bands=1, n_slot=enc.n_slot,

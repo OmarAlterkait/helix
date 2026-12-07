@@ -5,14 +5,13 @@ parameters of the self / cross attention blocks; then the grouped attention that
 
 GROUPED ATTENTION
 =================
-Each encoder block attends within groups of ``g`` consecutive tokens taken along
-one of four orders (plane x time, time, plane x wire x time, time shifted by
-half a group); the decoder's masked queries cross-attend visible tokens in
-drift-time groups. A layout's groups are its consecutive g-token chunks with the
-LAST ONE SHORTER, run through flash varlen attention with cumulative group
-boundaries (``cu``) -- no padding, so no token is attended twice. The decoder
-splits the keys evenly in time order and gives each query the key group
-covering its time, so its query groups are uneven and may be empty.
+Each encoder block attends within groups taken along one of four orders of the WHOLE event
+(plane x time, time, plane x wire x time, time shifted by half a group), cut into chunks of
+``gp`` / ``gd`` tokens; masking only removes tokens from their chunks
+(:class:`helix.model.fm.FMModel`). The decoder's masked queries cross-attend the visible tokens
+of their own chunk of the event's drift order (chunks of ``gdec``). Groups are uneven and may be
+empty; they run through flash varlen attention with cumulative group boundaries (``cu``) -- no
+padding, so no token is attended twice.
 
 The residual stream is CARRIED in layout order. LayerNorm, qkv, the projection,
 the MLP and both residual adds are row-wise, so only attention cares about
@@ -82,32 +81,21 @@ class ResponseFiLM(nn.Module):
 
 
 # ---- transformer blocks ----------------------------------------------------
-def _qk_norms(hd, on):
+def _qk_norms(hd):
     """QK-norm: an RMSNorm over each head's query and key, before RoPE (as OLMo 2
     and Qwen3 place it). It bounds the attention logits, which otherwise grow with
-    the q/k projections: the qkv biases of the late encoder blocks grew
-    monotonically over a 47k-step d768 run (7 -> 18) and one seed went NaN at
-    19.4k. Off by default: it adds parameters and changes the numerics."""
-    if not on:
-        return None, None
+    the q/k projections (without it a d768 stable phase went NaN)."""
     return nn.RMSNorm(hd, eps=1e-6), nn.RMSNorm(hd, eps=1e-6)
-
-
-def qk_normed(blk, q, k):
-    """(q, k) through the block's QK-norm, or unchanged when it has none."""
-    if blk.qn is None:
-        return q, k
-    return blk.qn(q), blk.kn(k)
 
 
 class Block(nn.Module):
     """Pre-LN self-attention block: the parameters only. The forward is
     :func:`self_block`, which runs it over grouped attention."""
 
-    def __init__(self, d, heads, ffn_mult=4, qk_norm=False):
+    def __init__(self, d, heads, ffn_mult=4):
         super().__init__()
         self.h, self.hd = heads, d // heads
-        self.qn, self.kn = _qk_norms(self.hd, qk_norm)
+        self.qn, self.kn = _qk_norms(self.hd)
         self.n1 = nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d); self.proj = nn.Linear(d, d)
         self.n2 = nn.LayerNorm(d)
@@ -121,10 +109,10 @@ class CrossBlock(nn.Module):
     and the key positions. The parameters only; the forward is
     :func:`cross_block`."""
 
-    def __init__(self, d, heads, ffn_mult=4, qk_norm=False):
+    def __init__(self, d, heads, ffn_mult=4):
         super().__init__()
         self.h, self.hd = heads, d // heads
-        self.qn, self.kn = _qk_norms(self.hd, qk_norm)
+        self.qn, self.kn = _qk_norms(self.hd)
         self.nq = nn.LayerNorm(d); self.nk = nn.LayerNorm(d)
         self.q = nn.Linear(d, d); self.kv = nn.Linear(d, 2 * d); self.proj = nn.Linear(d, d)
         self.n2 = nn.LayerNorm(d)
@@ -189,14 +177,12 @@ def _qk_rope(blk, X, cos, sin, mode, fused):
     view = lambda t: t.reshape(T, blk.h, blk.hd)
     if mode == "qkv":
         q, k, v = X.chunk(3, -1)
-        q, k = qk_normed(blk, view(q), view(k))
+        q, k = blk.qn(view(q)), blk.kn(view(k))
         return apply_rope_tables(q, cos, sin), apply_rope_tables(k, cos, sin), view(v)
     if mode == "kv":
         k, v = X.chunk(2, -1)
-        k = blk.kn(view(k)) if blk.kn is not None else view(k)
-        return apply_rope_tables(k, cos, sin), view(v)
-    q = blk.qn(view(X)) if blk.qn is not None else view(X)
-    return (apply_rope_tables(q, cos, sin),)
+        return apply_rope_tables(blk.kn(view(k)), cos, sin), view(v)
+    return (apply_rope_tables(blk.qn(view(X)), cos, sin),)
 
 
 def self_block(blk, x, cos, sin, cu, maxlen, fused=False):
