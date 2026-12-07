@@ -63,41 +63,37 @@ def run_dir(path):
     raise FileNotFoundError(f"{p}: no {_CONFIG} in it or above it -- not inside a pimm run directory")
 
 
-#: Training-only options an f3 run may record that the model no longer accepts; neither changes
-#: what its weights compute: the optimizer's treatment of the QK-norm gains (``qk_gain``) and one
-#: masking draw per step shared by every rank (``shared_mask_draw``). (A run's data options are
-#: never rebuilt when reading it: only its CoeffTokenize is read.)
-RETIRED_TRAIN_OPTS = ("qk_gain", "shared_mask_draw")
-
-#: Architecture options removed at the one value the model keeps: a run recording that value reads
-#: (the option is dropped), any other value is refused -- its weights compute something else.
-#: RoPE by time AND wire in every layer (``rope_split=False``, ``wire_rope=True``).
+#: Architecture options removed at the one value the model keeps: a run recording that value reads,
+#: any other value is refused -- its weights compute something else. RoPE by time AND wire in
+#: every layer (``rope_split=False``, ``wire_rope=True``).
 RETIRED_ARCH = dict(rope_split=False, wire_rope=True)
 
 
-def _drop_retired(m):
-    """``m`` without :data:`RETIRED_TRAIN_OPTS` and :data:`RETIRED_ARCH`; refuses an architecture
-    the model no longer builds."""
+def _architecture(m, keys):
+    """The keys of the model section ``m`` that are architecture (``keys``), lists as tuples (JSON
+    has none). Reading a run needs only its architecture: every other key -- training policy
+    (masking, compilation, the warm start ``init``, the bins path: the bins ride in the weights),
+    including options since removed -- is ignored. A :data:`RETIRED_ARCH` key at any value but
+    the kept one is refused."""
     for k, keep in RETIRED_ARCH.items():
         if k in m and m[k] != keep:
             raise ValueError(f"a run with {k}={m[k]!r}: that option was removed, only {k}={keep!r} "
                              f"builds (RoPE by time and wire in every layer)")
-    return {k: v for k, v in m.items() if k not in RETIRED_TRAIN_OPTS and k not in RETIRED_ARCH}
+    return {k: tuple(v) if isinstance(v, list) else v for k, v in m.items() if k in keys}
+
+
+def arch_keys():
+    """The FM's architecture: the ``FMModel`` constructor's parameters."""
+    import inspect
+
+    from helix.model.fm import FMModel
+    return set(inspect.signature(FMModel.__init__).parameters) - {"self"}
 
 
 def model_config(config):
-    """``build_fm`` kwargs from a resolved config: the model section without the registry
-    selector, the bins table (the bins ride in the weights) and the warm start ``init`` (where
-    training STARTED; reloading it would read a second run, whose weights are overwritten
-    anyway), and without compilation (how the run executed, not what it learned). A run may
-    record an option since removed (:data:`RETIRED_TRAIN_OPTS`, :data:`RETIRED_ARCH`)."""
-    arch = {k: v for k, v in _drop_retired(dict(config["model"])).items()
-            if k not in ("type", "bins", "init")}
-    arch["compile_blocks"] = False
-    for k, v in arch.items():
-        if isinstance(v, list):                      # JSON has no tuple
-            arch[k] = tuple(v)
-    return arch
+    """``build_fm`` kwargs from a resolved config: the FM's architecture (:func:`_architecture`
+    of :func:`arch_keys`)."""
+    return _architecture(dict(config["model"]), arch_keys())
 
 
 def tokenizer_config(config):
@@ -119,8 +115,8 @@ def build_model(config):
     m = dict(config["model"])
     if m.get("type") == "Coeff-Denoise":
         from helix.model.denoise import build_denoise
-        kw = {k: v for k, v in _drop_retired(m).items() if k not in ("type", "fm")}
-        return build_denoise(m["fm"], **dict(kw, pretrained=False, compile_blocks=False))
+        from helix.model.denoise import ARCH_KEYS
+        return build_denoise(m["fm"], **_architecture(m, ARCH_KEYS), pretrained=False, compile_blocks=False)
     from helix.model import build_fm
     return build_fm(model_config(config))
 

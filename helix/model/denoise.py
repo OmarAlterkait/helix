@@ -312,6 +312,10 @@ def pad_input_columns(module, state_dict):
     return out
 
 
+#: The keys of a denoiser's model config that are architecture (what reading its run needs).
+ARCH_KEYS = ("lin_amp_scale", "support_min_q")
+
+
 def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, compile_blocks=True,
                   lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).

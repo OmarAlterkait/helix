@@ -97,13 +97,17 @@ def test_load_run_reads_the_last_checkpoint(tmp_path):
     assert p["corpus"]["identity"] == {"basis_digest": "abc"} and p["code"]["helix"]["commit"] == "c0ffee"
 
 
-def test_a_run_recording_a_removed_option_reads_at_its_kept_value_only():
-    """The f3 runs record ``rope_split=False`` (and one ``qk_gain`` / ``shared_mask_draw``): the
-    kept architecture and training-only options read; the removed architecture is refused."""
-    from helix.model.checkpoint import model_config
+def test_reading_a_run_takes_its_architecture_and_ignores_the_rest():
+    """Only the architecture is read: training policy (masking, compilation, the warm start, the
+    bins path) and any option since removed are ignored whatever their value; a removed
+    architecture option reads only at the value the model kept (the f3 runs record
+    ``rope_split=False``)."""
+    from helix.model.checkpoint import arch_keys, model_config
     cfg = _config()
-    cfg["model"].update(rope_split=False, wire_rope=True, qk_gain="mup", shared_mask_draw=True)
-    assert not {"rope_split", "wire_rope", "qk_gain", "shared_mask_draw"} & set(model_config(cfg))
+    cfg["model"].update(rope_split=False, wire_rope=True, qk_gain="mup", shared_mask_draw=True,
+                        groups="event", mask_mode="plane", compile_blocks=True, init="/elsewhere")
+    got = model_config(cfg)
+    assert set(got) <= arch_keys() and "d" in got and not {"type", "bins", "init", "mask_mode"} & set(got)
     for k, v in (("rope_split", True), ("wire_rope", False)):
         bad = _config()
         bad["model"][k] = v

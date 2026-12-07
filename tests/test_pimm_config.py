@@ -453,7 +453,7 @@ def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
     from helix.data.bins import reference_name
     from helix.integrations.pimm.trainer import check_tokenizers
     from helix.model import build_fm
-    from helix.model.checkpoint import model_config, tokenizer_config
+    from helix.model.checkpoint import tokenizer_config
 
     small = dict(n_plane=6, n_bins=8, d=32, blocks=1, dec_blocks=1, heads=2)
     plain = lambda c: json.loads(json.dumps(_to_plain_data(c), default=str))
@@ -461,7 +461,8 @@ def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
         stable, cool = cfgs
         for c in (stable, cool):
             assert tuple(c.model["mask_ratio"]) == (0.5, 0.95)
-            m = build_fm(dict(model_config(plain(c)), **small))
+            m = build_fm(dict({k: tuple(v) if isinstance(v, list) else v for k, v in plain(c)["model"].items()
+                               if k not in ("type", "bins", "init")}, **small))
             assert m.mask_ratio == (0.5, 0.95) and all(isinstance(x, float) for x in m.mask_ratio)
             assert (m.mask_mode, m.plane_frac, m.block_scales) == ("block", 0.1, 3)
             check_tokenizers(c.data, m)
