@@ -1,45 +1,42 @@
 """pimm config: the supervised denoiser -- a pretrained FM run plus a per-cell head.
 
-Noisy coefficient tokens -> pre-response charge per 2-wire x 16-tick cell and its presence, one
+Noisy coefficient tokens -> pre-response charge per 1-wire x 4-tick cell and its presence, one
 categorical head over no-charge + 256 charge bins (helix.model.denoise; labels:
 helix.data.denoise.DenoiseBlocks on the ``cells`` truth):
 
-* the encoder is the FM run ``model.fm`` (default ``$HELIX_EXP/fm_cooldown``, the cooled FM): its architecture, its
-  tokenizer (``CoeffTokenize(cfg="model")``, filled by FMTrainer from that run) and, with
-  ``model.pretrained=True``, its last weights; ``pretrained=False`` is the from-scratch baseline
-  on the same architecture; ``model.freeze_encoder=True`` keeps the encoder fixed;
-* ``model.lin_amp_scale``: 30 (default) adds the linear amplitude sinh(inp) / S as input
-  columns, zero at the start; 0 = the FM's input alone (asinh per slot). On d1m it tightened
-  bright charge (64-256k e- hw68 0.033 -> 0.027) at unchanged detection;
-* the categorical head was chosen over a point (squared-error) and a Gaussian head by the
-  full-length d1m comparison (docs/STATUS.md, 2026-11-13; all labels, `last`), clear /
-  crowded@near 0.1-0.2 MeV and 64-256k e- hw68 U/V/Y: point+lin 0.616 / 0.609,
-  0.027/0.031/0.024; cat+lin 0.601 / 0.591, 0.015/0.019/0.010; gauss+lin 0.571 / 0.567,
-  0.018/0.022/0.012 -- the categorical's charge is ~2x tighter. Those two heads were removed;
-* presence = q > 25 e- (``_SUPPORT_MIN_Q``: the cells-3 truth's own cut, the evaluation's
-  ``--presence-q``), shared by the labels and the model (cat's bin 0);
+* the encoder is the FM run ``model.fm`` (default ``$HELIX_EXP/fm_cooldown``, the cooled FM): its
+  architecture, its tokenizer (``CoeffTokenize(cfg="model")``, filled by FMTrainer from that run)
+  and, with ``model.pretrained=True``, its last weights; ``pretrained=False`` is the from-scratch
+  baseline on the same architecture; ``model.freeze_encoder=True`` keeps the encoder fixed. With
+  merged tokens the head joins a cell to ONE covering token and its 3 x 3 neighbourhood
+  (:func:`helix.model.cells_join.n_columns`);
+* ``model.lin_amp_scale`` 30 adds the linear amplitude sinh(inp) / S as input columns, zero at the
+  start (it tightens bright charge at unchanged detection);
+* presence = q > 25 e- (``_SUPPORT_MIN_Q``), shared by the labels and the model (bin 0);
 * encoder LR 3e-3 (muP-scaled), head LR 1e-2 (``model.lr_head``), linear warmup ("auto") then a
-  cosine to 2%; 4 epochs (~38k steps at 16 GPUs, the study's 40k);
+  cosine to 2 %; 4 epochs (~23.7k steps at 16 GPUs);
 * label cells drawn from the INPUT alone (``DenoiseBlocks``): every covered cell of 2,000 random
   16-wire x 128-tick blocks; the loss is the head's cross-entropy averaged over them, the plain
-  likelihood. The truth-dependent mix this replaced (charged cells, cells near them, charge-free
-  windows) trained presence at that mix's rate, ~2.1 log-odds above the natural one at 1 x 4 (the
-  haze). (History: dn1x4_blocks_c3_full, these blocks plus 20,000 extra charged cells with the
-  charge term weighted 2x, tied dn1x4_cat on detection, was calibrated with no offset and spread
-  16-64k e- charge wider, 4.4/4.7/3.8% vs 3.2/3.6/2.7% U/V/Y; the extras and the weight are gone.)
-* the train split is the FM's identity-hash HOLDOUT; the run's weight is its last checkpoint
-  (``model/last``). No in-training evaluation and no best-checkpoint selection: the scoring
-  below is what decides.
+  likelihood, so presence is calibrated on natural cells;
+* the data: ``$HELIX_SCRATCH/data_1x4_f3``, the corpus and its 1 x 4 truth as one run::
+
+      data_1x4_f3/coeff -> $HELIX_CORPUS_ROOT/coeff_tpc_f3
+      data_1x4_f3/cells/j000000/sim_wire_cells_<k>.h5    (summed exactly from the 1 x 1 truth
+                                                          beside each shard, build_truth.py --from)
+
+  its run list the corpus's own (``_calib/RUNS.txt``);
+* ``checkpoint_decoder``: the head recomputes its attention blocks in the backward (the same
+  numbers; a 1 x 4 event's ~150k query cells otherwise run a 40 GB A100 out of memory);
+* the train split is the FM's identity-hash HOLDOUT; the run's weight is ``model/last``. No
+  in-training evaluation: ``python -m helix.eval <this run> --out e.json`` scores it.
 
 Label efficiency: ``data.train.n_events=N`` trains on a fixed, nested random subset of the train
-split (``data.train.subset_seed``); raise ``epoch`` with it, since the length is in epochs. The
-evaluation protocol (1,024 events, 16 epochs, 4 ranks) is ``ft_eval.py`` on this base. Scoring is
-``python -m helix.eval <this run> --out e.json`` (its ``model/last``; ``--weights best`` reads an
-older run's ``model_best.pth``).
+split (``data.train.subset_seed``); raise ``epoch`` with it, since the length is in epochs.
 
     scripts/submit.sh denoise --resources.nnodes 4 [-- key=value ...]
 """
 from helix.paths import root as _root                            # noqa: E402
+from helix.data.verify import corpus_runs as _corpus_runs       # noqa: E402
 
 _base_ = ["./fm.py"]
 
@@ -57,6 +54,7 @@ model = dict(
     lr_head=1e-2,
     lin_amp_scale=30.0,
     support_min_q=_SUPPORT_MIN_Q,
+    checkpoint_decoder=True,
     compile_blocks=True,
 )
 optimizer = dict(lr=3e-3)
@@ -67,7 +65,9 @@ scheduler = dict(_delete_=True, type="WarmupCosineLR", warmup="auto", floor=0.02
 _tokenize = dict(type="CoeffTokenize", part="coeff", cfg="model")
 _collect = dict(type="CoeffCollect", part="coeff")
 data = dict(
-    train=dict(modalities=("coeff", "cells"), cells_columns=("key", "q"), n_events=None, subset_seed=0,
+    train=dict(data_root=str(_root("HELIX_SCRATCH") / "data_1x4_f3"),
+               split=_corpus_runs(str(_root("HELIX_CORPUS").parent)),
+               modalities=("coeff", "cells"), cells_columns=("key", "q"), n_events=None, subset_seed=0,
                transform=[_tokenize, dict(type="DenoiseBlocks", part="coeff", n_blocks=2000,
                                           support_min_q=_SUPPORT_MIN_Q), _collect]),
 )
@@ -85,4 +85,4 @@ hooks = [                                   # the order is fm.py's, and why
     dict(type="StepWatchdog", timeout=300),     # a stuck rank dumps its stacks before NCCL's 600 s
 ]
 
-del _root, _tokenize, _collect, _SUPPORT_MIN_Q
+del _root, _corpus_runs, _tokenize, _collect, _SUPPORT_MIN_Q

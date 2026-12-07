@@ -24,10 +24,8 @@ from helix.model.schedule import param_group_ratios
 
 
 def check_world(cfg, world):
-    """Refuse a run whose global batch or rank count does not fit its config: exactly one event
-    per rank (``FMTrainer.build_train_loader``), and, where a config fixes it, the rank count
-    itself (``required_world_size``: a protocol whose length is in epochs is a fixed number of
-    steps only at one world size -- configs/pimm/ft_eval.py)."""
+    """Refuse a run whose global batch does not fit its rank count: exactly one event per rank
+    (``FMTrainer.build_train_loader``)."""
     per_gpu = cfg.batch_size // world
     if per_gpu != 1:
         raise ValueError(
@@ -35,10 +33,6 @@ def check_world(cfg, world):
             f"The FM requires exactly 1: it has no event separation, so a larger per-GPU batch "
             f"trains attention ACROSS unrelated events without failing. Set batch_size to the "
             f"number of ranks (scripts/submit.sh appends batch_size=<nodes x GPUs>).")
-    req = getattr(cfg, "required_world_size", None)
-    if req is not None and world != int(req):
-        raise ValueError(f"world_size={world}, but this config fixes required_world_size={req}: its "
-                         f"length (epochs x events / ranks) is the protocol only there.")
 
 
 @TRAINERS.register_module()

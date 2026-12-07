@@ -95,9 +95,18 @@ def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
     assert a[a.index("--norm-sigma") + 1] == str(out / "_calib" / "norm_sigma_global.npy")
 
 
-@pytest.mark.parametrize("study", sorted(p.name for p in (H / "configs" / "sweeps").glob("*.yaml")))
-def test_sweep_renders_every_arm_of_every_study(study, tmp_path, env, monkeypatch, capsys):
-    """scripts/sweep.py --dry-run on each study file: every arm reaches submit.sh with a config that
+#: A study as scripts/sweep.py reads it: two arms of the stable phase, each cooled, each evaluated.
+STUDY = dict(
+    config="fm", submit=["--resources.nnodes", "4"], overrides={"epoch": 4},
+    arms={"bs0": {"overrides": {"model.block_scales": 0}}, "bs3": {"overrides": {"model.block_scales": 3}}},
+    then=dict(config="fm_cooldown", suffix="_cool", overrides={"model.init": "$HELIX_EXP/{run}"}),
+    after_each=dict(command="python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json",
+                    time="02:00:00"),
+)
+
+
+def test_sweep_renders_every_arm_of_a_study(tmp_path, env, monkeypatch, capsys):
+    """scripts/sweep.py --dry-run on a study file: every arm reaches submit.sh with a config that
     exists and its overrides; a ``then`` stage keeps its arm's overrides under its own run name; each
     ``after_each`` job takes the site's eval resources and its arm's last run name."""
     sys.path.insert(0, str(H / "scripts"))
@@ -111,7 +120,8 @@ def test_sweep_renders_every_arm_of_every_study(study, tmp_path, env, monkeypatc
         monkeypatch.delenv(k)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    path = H / "configs" / "sweeps" / study
+    path = tmp_path / "study.yaml"
+    path.write_text(yaml.safe_dump(STUDY))
     spec = yaml.safe_load(path.read_text())
     monkeypatch.setattr(sys, "argv", ["sweep.py", str(path), "--dry-run"])
     sweep.main()

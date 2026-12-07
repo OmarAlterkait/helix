@@ -204,8 +204,7 @@ def test_configs_are_world_size_free():
     on the submitting host as on the job."""
     for path in sorted(pathlib.Path(CONFIG).parent.glob("*.py")):
         src = path.read_text()
-        # read at load: the env var or a helper call. A declared ``required_world_size`` (checked by
-        # FMTrainer at run time, configs/pimm/ft_eval.py) is a constant, not a read.
+        # read at load: the env var or a helper call.
         assert "WORLD_SIZE" not in src and "world_size(" not in src, path.name
         tree = ast.parse(src)
         vals = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign)
@@ -419,120 +418,80 @@ def test_init_warm_starts_from_a_runs_last_and_is_not_reread(tmp_path):
     assert model_config(cool) == model_config(_config())
 
 
-@pimm_required
-@pytest.mark.parametrize("arm", ("fm_merged", "fm_pw8"))
-def test_a_pilot_arm_and_its_cooldown_read_one_tokenizer(arm):
-    """A pilot arm states its tokenizer in its stable config and again in its cooldown's (a list
-    entry, which neither a base nor a key=value override can change), and its model's slot count
-    and per-slot band from it. All agree -- as FMTrainer (``check_tokenizers``) and Coeff-FM's
-    ``init`` check at run time -- and the cooldown starts from the arm's own stable run."""
-    from pimm.utils.config import Config
-
-    from helix.integrations.pimm.trainer import check_tokenizers
-    from helix.model import build_fm
-    from helix.paths import SiteError
-
-    d = pathlib.Path(CONFIG).parent
-    try:
-        stable, cool = (Config.fromfile(str(d / f"{n}.py")) for n in (arm, f"{arm}_cooldown"))
-    except (SiteError, FileNotFoundError) as exc:
-        pytest.skip(f"config needs a root this site does not configure: {exc}")
-    toks = [[t["cfg"] for t in c.data["train"]["transform"] if t["type"] == "CoeffTokenize"]
-            for c in (stable, cool)]
-    assert len(toks[0]) == 1 and toks[0] == toks[1]
-    assert pathlib.Path(cool.model["init"]).name == arm and cool.data["train"]["max_len"]
-    for c in (stable, cool):
-        m = build_fm(dict(n_slot=c.model["n_slot"], slot_band=c.model["slot_band"],
-                          n_band=c.model["n_band"], n_plane=6, n_bins=8, d=32, blocks=1,
-                          dec_blocks=1, heads=2))
-        check_tokenizers(c.data, m)
-
-
-F3_ARMS = ("fm_f3_loc", "fm_f3_ms", "fm_f3_merged_loc", "fm_f3_merged_ms")
-
-
-def _f3_configs(arm, tmp_path=None):
-    """``(stable, cooldown)`` of a format-3 arm through pimm's own loader; with ``tmp_path``, each
-    also dumped as pimm writes ``config.py`` and read back (what a resumed link reads)."""
+def _fm_configs(tmp_path=None):
+    """``(fm, fm_cooldown)`` through pimm's own loader; with ``tmp_path``, each also dumped as pimm
+    writes ``config.py`` and read back (what a resumed link reads)."""
     from pimm.utils.config import Config
 
     from helix.paths import SiteError
 
     d = pathlib.Path(CONFIG).parent
     try:
-        cfgs = [Config.fromfile(str(d / f"{n}.py")) for n in (arm, f"{arm}_cooldown")]
+        cfgs = [Config.fromfile(str(d / f"{n}.py")) for n in ("fm", "fm_cooldown")]
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root or corpus this site does not have: {exc}")
     if tmp_path is not None:
         out = []
         for i, c in enumerate(cfgs):
-            c.dump(str(tmp_path / f"{arm}_{i}.py"))
-            out.append(Config.fromfile(str(tmp_path / f"{arm}_{i}.py")))
+            c.dump(str(tmp_path / f"fm_{i}.py"))
+            out.append(Config.fromfile(str(tmp_path / f"fm_{i}.py")))
         cfgs = out
     return cfgs
 
 
 @pimm_required
-@pytest.mark.parametrize("arm", F3_ARMS)
-def test_a_format3_arm_reaches_the_model_with_its_mask_range(arm, tmp_path):
-    """The format-3 arms set ``mask_ratio=(0.5, 0.95)`` in the CONFIG FILE (a ``key=value`` list
-    override is rewritten by the launcher; a config file is not). Through pimm's loader, through
-    its ``config.py`` dump and read-back, and through ``resolved_config.json`` (JSON: a list), the
-    range reaches build_fm as two numbers, in the stable config and its cooldown alike; the
-    cooldown also reads the stable arm's tokenizer, masking and corpus, from its own run."""
+def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
+    """fm.py sets ``mask_ratio=(0.5, 0.95)`` in the CONFIG FILE (a ``key=value`` list override is
+    rewritten by the launcher; a config file is not). Through pimm's loader, through its
+    ``config.py`` dump and read-back, and through ``resolved_config.json`` (JSON: a list), the range
+    reaches build_fm as two numbers, in the stable config and its cooldown alike; the cooldown also
+    reads the stable run's tokenizer, masking and corpus, and starts from its own stable run."""
     import json
 
     from pimm.engines._train_utils import _to_plain_data
 
+    from helix.data.bins import reference_name
     from helix.integrations.pimm.trainer import check_tokenizers
     from helix.model import build_fm
     from helix.model.checkpoint import model_config, tokenizer_config
 
     small = dict(n_plane=6, n_bins=8, d=32, blocks=1, dec_blocks=1, heads=2)
-    for cfgs in (_f3_configs(arm), _f3_configs(arm, tmp_path)):
+    plain = lambda c: json.loads(json.dumps(_to_plain_data(c), default=str))
+    for cfgs in (_fm_configs(), _fm_configs(tmp_path)):
         stable, cool = cfgs
         for c in (stable, cool):
             assert tuple(c.model["mask_ratio"]) == (0.5, 0.95)
-            plain = json.loads(json.dumps(_to_plain_data(c), default=str))
-            arch = model_config(plain)
-            m = build_fm(dict(arch, **small))
+            m = build_fm(dict(model_config(plain(c)), **small))
             assert m.mask_ratio == (0.5, 0.95) and all(isinstance(x, float) for x in m.mask_ratio)
-            assert (m.mask_mode, m.plane_frac) == ("block", 0.1)
-            assert m.block_scales == (3 if arm.endswith("_ms") else 0)
+            assert (m.mask_mode, m.plane_frac, m.block_scales) == ("block", 0.1, 3)
             check_tokenizers(c.data, m)
-            assert tokenizer_config(plain) == tokenizer_config(json.loads(json.dumps(_to_plain_data(stable),
-                                                                                     default=str)))
+            assert tokenizer_config(plain(c)) == tokenizer_config(plain(stable))
+            assert tokenizer_config(plain(c)).tt == 32
             tr = c.data["train"]
             assert pathlib.Path(tr["data_root"]).name == "coeff_tpc_f3" and tr["split_role"] == "train"
             assert dict(tr["holdout"]["fractions"]) == dict(train=0.95, val=0.03, probe=0.02)
-            assert pathlib.Path(c.model["bins"]).name == "coeff_bins_f3_j000000_noisy.pt"
-        assert stable.epoch == 8 and cool.epoch == 1 and cool.data["train"]["max_len"] == 76000
-        assert pathlib.Path(cool.model["init"]).name == arm
-        assert pathlib.Path(stable.save_path).name == arm and pathlib.Path(cool.save_path).name == f"{arm}_cooldown"
-        merged = "merged" in arm
-        assert (tokenizer_config(json.loads(json.dumps(_to_plain_data(stable), default=str))).tt is not None) == merged
+            assert pathlib.Path(c.model["bins"]).name == f"{reference_name()}.pt"
+        assert stable.epoch == 16 and cool.epoch * cool.data["train"]["max_len"] == 303_820
+        assert pathlib.Path(cool.model["init"]).name == "fm"
+        assert pathlib.Path(stable.save_path).name == "fm" and pathlib.Path(cool.save_path).name == "fm_cooldown"
 
 
 @pimm_required
-def test_the_format3_hooks_are_fm_pys_but_a_kept_save_per_epoch():
-    """fm_f3_loc.py restates fm.py's hook list (a list is replaced, not merged) to change one
-    thing: the saver keeps ``iter_<N>.pth`` once per epoch. Everything else must stay fm.py's."""
+def test_the_saver_keeps_one_checkpoint_per_epoch():
+    """fm.py's saver keeps ``iter_<N>.pth`` once per epoch (the cooldown branches start from them);
+    the variants take fm.py's hook list rather than restating it."""
     from pimm.utils.config import Config
 
     from helix.paths import SiteError
 
     d = pathlib.Path(CONFIG).parent
     try:
-        base, f3 = Config.fromfile(str(d / "fm.py")), Config.fromfile(str(d / "fm_f3_loc.py"))
+        base = Config.fromfile(str(d / "fm.py"))
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root or corpus this site does not have: {exc}")
-    saver = lambda hs: [dict(h) for h in hs if h["type"] == "CheckpointSaverIteration"]
-    rest = lambda hs: [dict(h) for h in hs if h["type"] != "CheckpointSaverIteration"]
-    assert rest(f3.hooks) == rest(base.hooks)
-    assert [h["type"] for h in f3.hooks] == [h["type"] for h in base.hooks]
-    assert saver(f3.hooks) == [dict(type="CheckpointSaverIteration", save_freq="epoch",
-                                    save_iter_checkpoints=True)]
-    for n in F3_ARMS[1:] + tuple(f"{a}_cooldown" for a in F3_ARMS):
+    assert [dict(h) for h in base.hooks if h["type"] == "CheckpointSaverIteration"] == [
+        dict(type="CheckpointSaverIteration", save_freq="epoch", save_iter_checkpoints=True)]
+    for n in ("fm_cooldown", "fm_smoke"):
         assert "hooks" not in _config_names(d / f"{n}.py"), n
 
 

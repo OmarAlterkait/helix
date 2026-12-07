@@ -847,28 +847,13 @@ def test_resolve_exp_relocates_another_sites_run(tmp_path, monkeypatch):
         resolve_exp(rec, override=str(tmp_path / "nope"))
 
 
-def test_the_ft_eval_config_is_the_protocol_and_needs_four_ranks(monkeypatch):
-    """configs/pimm/ft_eval.py: 1,024 labelled events for 16 epochs at one event per rank is 4,096
-    steps only on 4 ranks, so any other world size is refused rather than run at another length."""
+def test_one_event_per_rank_is_enforced():
+    """The global batch is the rank count: any other per-GPU batch is refused."""
     import importlib.util
     if importlib.util.find_spec("pimm") is None:
         pytest.skip("pimm not importable in this env")
-    from pimm.utils.config import Config
-    from helix.paths import SiteError
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs", "pimm", "ft_eval.py")
-    try:
-        cfg = Config.fromfile(path)
-    except (SiteError, FileNotFoundError, SystemExit) as exc:
-        pytest.skip(f"config needs a root this site does not configure: {exc}")
-    t, m = cfg.data["train"], cfg.model
-    assert (t["n_events"], t["subset_seed"], cfg.epoch) == (1024, 0, 16) and cfg.required_world_size == 4
-    assert m["type"] == "Coeff-Denoise" and m["lin_amp_scale"] == 0.0 and "dist" not in m
-    assert m["pretrained"] and not m["freeze_encoder"]                  # the frozen diagnostic is an override
     from helix.integrations.pimm.trainer import check_world
-    check_world(dict_cfg(batch_size=4, required_world_size=4), 4)
-    for ws in (2, 16):
-        with pytest.raises(ValueError, match="required_world_size"):
-            check_world(dict_cfg(batch_size=ws, required_world_size=4), ws)
+    check_world(dict_cfg(batch_size=4), 4)
     with pytest.raises(ValueError, match="events per GPU"):
         check_world(dict_cfg(batch_size=8), 4)
 

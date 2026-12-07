@@ -224,9 +224,9 @@ def test_a_merged_denoiser_reads_back_and_predicts_every_covered_cell(mrun, samp
 
 
 # ------------------------------------------------------------------------------------ the config
-def test_the_f3_config_is_the_recipe_on_the_merged_fm_and_the_f3_data():
-    """configs/pimm/denoise_f3.py: denoise.py's recipe, its FM the merged-token format-3 cooldown,
-    its data the format-3 corpus with the 1 x 4 truth, the decoder checkpointed."""
+def test_the_config_is_the_recipe_on_the_cooled_fm_and_the_1x4_data():
+    """configs/pimm/denoise.py: its FM the cooled FM run, its data the corpus with the 1 x 4 truth
+    (its run list the corpus's own), the decoder checkpointed."""
     import importlib.util
     if importlib.util.find_spec("pimm") is None:
         pytest.skip("pimm not importable in this env")
@@ -234,16 +234,10 @@ def test_the_f3_config_is_the_recipe_on_the_merged_fm_and_the_f3_data():
     from helix.paths import SiteError
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
-        cfg = Config.fromfile(os.path.join(root, "configs", "pimm", "denoise_f3.py"))
-        base = Config.fromfile(os.path.join(root, "configs", "pimm", "denoise.py"))
+        cfg = Config.fromfile(os.path.join(root, "configs", "pimm", "denoise.py"))
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root this site does not configure: {exc}")
     m, dd = cfg.model, cfg.data["train"]
-    assert m["fm"].endswith("/fm_f3_merged_loc_cooldown") and m["checkpoint_decoder"] is True
+    assert m["fm"].endswith("/fm_cooldown") and m["checkpoint_decoder"] is True
     assert dd["data_root"].endswith("/data_1x4_f3") and list(dd["split"]) == ["j000000"]
-    assert cfg.save_path.endswith("/denoise_f3")
-    for k in ("type", "pretrained", "freeze_encoder", "lr_head", "lin_amp_scale", "support_min_q"):
-        assert m[k] == base.model[k], k
-    assert m["support_min_q"] == 25.0
-    assert dd["transform"] == base.data["train"]["transform"] and dd["holdout"] == base.data["train"]["holdout"]
-    assert (cfg.epoch, cfg.optimizer, cfg.scheduler, cfg.hooks) == (base.epoch, base.optimizer, base.scheduler, base.hooks)
+    assert cfg.save_path.endswith("/denoise") and m["support_min_q"] == 25.0

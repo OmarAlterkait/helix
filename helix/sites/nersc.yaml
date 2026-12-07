@@ -20,10 +20,11 @@ roots:
   # the per-rank index build is ~1,580 file opens EACH, so the filesystem under
   # it stops being a detail.
   #
+  # The corpus is coeff_tpc_f3 (doraemon_2026_f3_10k group j000000; its 1 x 1 truth beside each shard).
   # $SCRATCH is purged on inactivity; the durable copy stays on $CFS. Re-stage by copying it back:
-  # rsync -a $CFS/m5238/users/oalter/coeff_tpc_d1m/ $SCRATCH/coeff_tpc_d1m/
+  # rsync -a $CFS/m5238/users/oalter/coeff_tpc_f3/ $SCRATCH/coeff_tpc_f3/
   HELIX_CORPUS_ROOT:   $SCRATCH
-  HELIX_CORPUS:        $SCRATCH/coeff_tpc_d1m/j000000
+  HELIX_CORPUS:        $SCRATCH/coeff_tpc_f3/j000000
   # The JAXTPC campaign the corpus is built from (doraemon_2026_f3_10k, format 3): its data directory,
   # copied from S3DF by Globus 2026-12-02 (task 89947430-ee4b-11f1-9995-0affc602d875): jaxtpc_wire,
   # supera_wire and the edep-sim *_step.h5 files of group j000000 (not *_mctruth.h5).
