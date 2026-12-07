@@ -21,7 +21,7 @@ not in the repo):
       command: python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json
       time: "02:00:00"
     after_all:                          # optional: one job once every arm has succeeded
-      command: python scripts/compare.py {runs}
+      command: python -m helix.eval heldout {runs} --out $HELIX_EXP/<study>.heldout.json
 
 Each arm goes through scripts/submit.sh (so through pimm's launcher, site facts and all) as run
 ``<arm>`` under $HELIX_EXP. The ``after_*`` commands run in the container (scripts/helix_run.sh) as
@@ -30,7 +30,7 @@ job: submitit requeues a preempted chain under the same job id, so the dependenc
 whole chain. ``then`` is submitted the same way, behind its arm, with the study's and the arm's
 overrides carried over (a cooldown keeps its arm's LR and seed) under its own. In ``then`` overrides ``{run}`` is
 the arm's first run; in ``after_*`` commands ``{run}`` is the arm's LAST run (its ``then`` run if
-there is one) and ``{runs}`` all of them, space-separated. ``$VARS`` in overrides expand from the
+there is one) and ``{runs}`` the run directories of all of them, space-separated. ``$VARS`` in overrides expand from the
 site environment (scripts/helix_env.sh).
 """
 import argparse
@@ -157,7 +157,7 @@ def main():
     if study.get("after_all"):
         deps = [j for j in jobs.values() if j]
         submit_after(study["after_all"], deps, f"{os.path.splitext(os.path.basename(a.study))[0]}-after",
-                     dict(runs=" ".join(jobs)), env, a.dry_run)
+                     dict(runs=" ".join(os.path.join(env.get("HELIX_EXP", "."), t) for t in jobs)), env, a.dry_run)
 
 
 if __name__ == "__main__":

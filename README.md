@@ -33,7 +33,7 @@ evaluation `.[pimm]` plus a pimm checkout, and the truth step `.[probe]`.
     scripts/submit.sh fm --resources.nnodes 4                   # pretrain: 16 epochs, stable phase
     scripts/submit.sh fm_cooldown --resources.nnodes 4          # then the 20 % cooldown branch
     scripts/helix_run.sh python -m helix.eval heldout $HELIX_EXP/fm_cooldown --out heldout.json
-    sbatch -A <account> scripts/card.sh $HELIX_EXP/fm_cooldown card.json   # the probe card
+    scripts/card.sh $HELIX_EXP/fm_cooldown card.json            # the probe card (submits itself)
     scripts/submit.sh denoise --resources.nnodes 4              # the denoiser on the cooled FM
     scripts/helix_run.sh python -m helix.eval $HELIX_EXP/denoise --out eval.json
 

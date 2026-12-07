@@ -207,9 +207,10 @@ events and masks:
 `total`, `occ`, `val`, and `reducible` over the noise floor (null on another corpus or event
 count).
 
-The probe card (2 GPUs, ~25 min at d1024; the `#SBATCH` lines are in the script):
+The probe card (~17 min at d1024; it submits itself as one job of the site's `eval` kind, log in
+`<out>.work/card-<jobid>.out`, `CARD_TIME` its wall time):
 
-    sbatch -A $HELIX_SLURM_EVAL_ACCOUNT scripts/card.sh $HELIX_EXP/fm_cooldown $HELIX_EXP/fm_cooldown/card.json
+    scripts/card.sh $HELIX_EXP/fm_cooldown $HELIX_EXP/fm_cooldown/card.json
     scripts/card.sh RUN out.json --baselines          # + the untrained and raw-input arms (once per architecture)
     scripts/helix_run.sh python -m helix.eval pairs A.work B.work --out a_vs_b.json
 

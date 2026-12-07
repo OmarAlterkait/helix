@@ -32,7 +32,7 @@ source scripts/helix_env.sh && $HELIX_PYTHON -m helix.paths   # FIRST: site, roo
 scripts/helix_run.sh python -m pytest tests -q
 scripts/submit.sh fm --resources.nnodes 4                     # training, through pimm submit, on the host
 scripts/helix_run.sh python -m helix.eval heldout RUN --out h.json   # FM: held-out nats (an A100)
-sbatch -A <account> scripts/card.sh RUN card.json             # FM: the probe card
+scripts/card.sh RUN card.json                                 # FM: the probe card (submits itself)
 scripts/helix_run.sh python -m helix.eval RUN --out e.json    # denoiser
 ```
 
