@@ -6,7 +6,7 @@ torch = pytest.importorskip("torch")
 
 from helix.model import build_fm                                   # noqa: E402
 from helix.model.blocks import apply_rope_tables, rope_angles, rope_tables  # noqa: E402
-from helix.model.loss import losses_cat                            # noqa: E402
+from test_loss import losses_cat                                    # noqa: E402
 
 
 # ---- grouped attention -------------------------------------------------------------------
@@ -32,15 +32,14 @@ from helix.model.loss import losses_cat                            # noqa: E402
 F = torch.nn.functional
 
 
-SMALL = dict(n_slot=8, n_band=4, n_plane=6, d=64, blocks=4, dec_blocks=2,
-             heads=4, n_bins=16, gp=16, gd=32)
+SMALL = dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=4, dec_blocks=2,
+             n_bins=16, gp=16, gd=32)
 
 
 def make_batch(n_cells=96, n_slot=8, n_band=4, n_plane=6, seed=0):
     g = torch.Generator().manual_seed(seed)
     r = lambda *s: torch.rand(*s, generator=g)
     return dict(
-        band_id=torch.randint(0, n_band, (n_cells,), generator=g),
         plane_id=torch.randint(0, n_plane, (n_cells,), generator=g),
         t_phys=torch.randn(n_cells, generator=g) * 500,
         wire_pos=r(n_cells) * 1900,
@@ -77,8 +76,7 @@ def _rope_ref(x, ang_t, ang_w):
         v2 = torch.stack([-v[..., 1::2], v[..., 0::2]], -1).reshape_as(v)
         return v * c + v2 * s
     xt = rot(x[..., :h2], ang_t)
-    xw = rot(x[..., h2:], ang_w) if ang_w is not None else x[..., h2:]
-    return torch.cat([xt, xw], -1)
+    return torch.cat([xt, rot(x[..., h2:], ang_w)], -1)
 
 
 def _attn_groups(q, k, v, qgroups, kgroups):
@@ -98,8 +96,6 @@ def _chunks(order, g):
 def _qkn(blk, q, k):
     """QK-norm where the reference applies it: per head, before RoPE. The norm
     modules themselves are the block's -- what is under test is the placement."""
-    if blk.qn is None:
-        return q, k
     return blk.qn(q), blk.kn(k)
 
 
@@ -122,30 +118,25 @@ def _sched(m, plane, t, wire):
 def _angles_ref(m, B, sel):
     hd = m.d // m.heads
     at = rope_angles(B["t_phys"][sel], hd, *m.lam_t)
-    aw = rope_angles(B["wire_pos"][sel], hd, *m.lam_w) if m.wire_rope else None
+    aw = rope_angles(B["wire_pos"][sel], hd, *m.lam_w)
     return at, aw
 
 
-def _encode_ref(m, B, sel, layers=()):
+def _encode_ref(m, B, sel):
     at, aw = _angles_ref(m, B, sel)
     x = m._emb(B, None if isinstance(sel, slice) else sel)
-    out = {}
-    for i, (blk, (o, g, uw)) in enumerate(
-            zip(m.enc, _sched(m, B["plane_id"][sel], B["t_phys"][sel], B["wire_pos"][sel])), 1):
-        x = _self_ref(blk, x, at, aw if uw else None, o, g)
-        if i in layers:
-            out[i] = x
-    return x, out
+    for blk, (o, g) in zip(m.enc, _sched(m, B["plane_id"][sel], B["t_phys"][sel], B["wire_pos"][sel])):
+        x = _self_ref(blk, x, at, aw, o, g)
+    return x
 
 
 # ------------------------------------------------------------------ RoPE
 
-@pytest.mark.parametrize("wire", [True, False])
-def test_rope_tables_are_the_strided_formula_exactly(wire):
+def test_rope_tables_are_the_strided_formula_exactly():
     g = torch.Generator().manual_seed(1)
     x = torch.randn(50, 4, 16, generator=g)
     at = rope_angles(torch.randn(50, generator=g) * 500, 16)
-    aw = rope_angles(torch.rand(50, generator=g) * 1900, 16) if wire else None
+    aw = rope_angles(torch.rand(50, generator=g) * 1900, 16)
     assert torch.equal(apply_rope_tables(x, *rope_tables(at, aw)), _rope_ref(x, at, aw))
 
 
@@ -153,27 +144,33 @@ def test_rope_tables_are_the_strided_formula_exactly(wire):
 
 CASES = {
     "default": {},
-    "rope_split": dict(rope_split=True),
-    "no_wire_rope": dict(wire_rope=False),
     "6_blocks_wrap": dict(blocks=6),       # layouts cycle: block 4 follows block 3
     "2_blocks": dict(blocks=2),            # fewer blocks than layouts
-    "qk_norm": dict(qk_norm=True),
 }
 
 
 @pytest.mark.parametrize("kw", CASES.values(), ids=CASES.keys())
 @pytest.mark.parametrize("n_cells", [96, 100])          # 100: groups of unequal size
-def test_encode_layers_is_bit_exact(kw, n_cells):
-    """The probe reads these: every layer, every token, no masking."""
+def test_encode_is_bit_exact(kw, n_cells):
+    """The card reads these: the final layer, every token, no masking."""
     B, m = make_batch(n_cells=n_cells), _model(**kw)
-    layers = set(range(1, len(m.enc) + 1))
     with torch.no_grad():
-        got = m.encode_layers(B, layers)
-        x, ref = _encode_ref(m, B, slice(None), layers)
-        assert set(got) == set(ref) == layers
-        for k in layers:
-            assert torch.equal(got[k], ref[k]), f"layer {k}"
-        assert torch.equal(m.encode(B), x)
+        assert torch.equal(m.encode(B), _encode_ref(m, B, slice(None)))
+
+
+def test_encode_layers_are_the_stream_after_each_block():
+    """Layer-wise probes read these: block k's output, every token, no masking; the last is encode."""
+    B, m = make_batch(n_cells=100), _model(blocks=6)
+    at, aw = _angles_ref(m, B, slice(None))
+    x, ref = m._emb(B, None), {}
+    with torch.no_grad():
+        for k, (blk, (o, g)) in enumerate(zip(m.enc, _sched(m, B["plane_id"], B["t_phys"], B["wire_pos"])), 1):
+            x = ref[k] = _self_ref(blk, x, at, aw, o, g)
+        got = m.encode_layers(B, [2, 4, 6])
+        assert set(got) == {2, 4, 6} and all(torch.equal(got[k], ref[k]) for k in got)
+        assert torch.equal(got[6], m.encode(B))
+    with pytest.raises(ValueError, match="blocks 1..6"):
+        m.encode_layers(B, [7])
 
 
 def test_masked_only_is_the_masked_rows():
@@ -189,15 +186,19 @@ def test_masked_only_is_the_masked_rows():
 # ------------------------------------------------------------ objective
 
 def _dense(m, B, mask):
-    occ, val = m.raw_heads(B, mask)
-    o, v, n = losses_cat(occ, val, B, mask, m.bin_edges)
+    x = m.forward_feat(B, mask)
+    occ = m.occ_head(x) * m.readout_mult
+    val = (m.val_head(x) * m.readout_mult).view(-1, m.n_slot, m.n_bins)
+    o, v, n = losses_cat(occ, val, B, mask, m.bin_edges, m.slot_band)
     return (o + v) / n, o / n, v / n
 
 
-def test_loss_matches_the_dense_objective_within_summation_order():
-    """Same pairs, same sum, different accumulation order: a tolerance, and a
-    tight one, because nothing else may differ."""
+def test_the_sparse_objective_is_the_dense_one_in_value_and_gradient():
+    """Same pairs, same sum, different fp32 accumulation order: a tolerance, and a tight one,
+    because nothing else may differ. The gradient is what training consumes, so it is checked too."""
     B, m = make_batch(), _model()
+    m.slot_band = torch.arange(m.n_slot) % 4                # every band's edges, each its own
+    m.set_bins(torch.linspace(-6, 6, m.n_bins + 1)[None] * torch.tensor([1.0, 0.5, 0.25, 2.0])[:, None])
     mask = _mask(B["n_cells"])
     with torch.no_grad():
         got = m(B, tok_mask=mask)
@@ -206,23 +207,15 @@ def test_loss_matches_the_dense_objective_within_summation_order():
         r, g = float(ref[k]), float(got[k])
         assert abs(g - r) <= 1e-5 * max(abs(r), 1.0), f"{k}: {r} vs {g}"
 
-
-def test_gradients_match_the_dense_objective():
-    """The gradient is what training consumes, so it is the thing to check."""
-    B, m = make_batch(), _model()
-    mask = _mask(B["n_cells"])
-
     def grads(loss_fn):
         m.zero_grad(set_to_none=True)
         loss_fn().backward()
-        return {n: p.grad.detach().clone() for n, p in m.named_parameters()
-                if p.grad is not None}
+        return {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
 
     a = grads(lambda: _dense(m, B, mask)[0])
     b = grads(lambda: m(B, tok_mask=mask)["loss"])
     assert set(a) == set(b)
-    worst = max(float((a[k] - b[k]).abs().max() / a[k].abs().max().clamp(min=1e-12))
-                for k in a)
+    worst = max(float((a[k] - b[k]).abs().max() / a[k].abs().max().clamp(min=1e-12)) for k in a)
     assert worst < 1e-4, f"max relative gradient difference {worst}"
 
 
@@ -232,16 +225,17 @@ def test_fm_keys_names_every_option_build_fm_consumes():
     """The training entry point validates config keys against this set."""
     from helix.model.fm import fm_keys
     k = fm_keys()
-    assert {"compile_blocks", "gp", "gd", "rope_split", "wire_rope", "d", "mask_ratio"} <= k
-    assert not ({"self", "args", "kw", "fast_path"} & k)
+    assert {"compile_blocks", "gp", "gd", "gdec", "d", "mask_ratio"} <= k
+    assert not ({"self", "args", "kw"} & k)
 
 
 def test_training_entry_point_refuses_an_unknown_model_key():
     """A key build_fm would ignore must fail the training build, not train the default."""
     pytest.importorskip("pimm")
     from helix.integrations.pimm import build_coeff_fm
+    edges = torch.linspace(-6, 6, SMALL["n_bins"] + 1).repeat(SMALL["n_band"], 1).numpy()
     with pytest.raises(TypeError, match="fast_path"):
-        build_coeff_fm(**SMALL, fast_path=True)
+        build_coeff_fm(bins=dict(edges=edges), **SMALL, fast_path=True)
 
 
 def test_compile_blocks_selects_the_compiled_blocks():
@@ -284,22 +278,16 @@ def test_activation_checkpointing_gives_the_same_gradients():
     assert all(torch.allclose(a[k], b[k], atol=1e-6, rtol=1e-5) for k in a)
 
 
-def test_qk_norm_is_off_by_default_and_bounds_the_logits():
-    """Off: no norm parameters. On: each head's query and key have unit RMS
-    before RoPE, whatever the projection bias -- which is the point, since the
-    late qkv biases grew 7 -> 18 in 47k steps."""
-    base = _model()
-    assert all(blk.qn is None for blk in list(base.enc) + list(base.dec))
-    assert not any("qn." in n or "kn." in n for n, _ in base.named_parameters())
-    m = _model(qk_norm=True)
-    assert all(blk.qn is not None for blk in list(m.enc) + list(m.dec))
+def test_qk_norm_bounds_the_logits():
+    """Each head's query and key have unit RMS before RoPE, whatever the projection bias."""
+    m = _model()
+    assert m.heads == m.d // 64 and all(blk.hd == 64 for blk in list(m.enc) + list(m.dec))
     blk = m.enc[0]
     with torch.no_grad():
         blk.qkv.bias.fill_(50.0)
         q = blk.qkv(torch.randn(7, m.d)).chunk(3, -1)[0].view(7, blk.h, blk.hd)
         rms = blk.qn(q).pow(2).mean(-1).sqrt()
     assert torch.allclose(rms, torch.ones_like(rms), atol=1e-3)
-    assert "qk_norm" in __import__("helix.model.fm", fromlist=["fm_keys"]).fm_keys()
 
 
 def test_permute_backward_matches_autograd():
@@ -345,14 +333,6 @@ def _exact_mask(n):
     return torch.arange(n) % 3 != 0
 
 
-def test_fused_qk_needs_qk_norm_and_hd64():
-    m = _vl_model(qk_norm=True)                         # SMALL has head dim 16
-    m.fused_qk = True
-    B = make_batch(**EXACT)
-    with pytest.raises(ValueError, match="fused_qk"):
-        m.forward_feat(B, _exact_mask(EXACT["n_cells"]))
-
-
 @cuda
 def test_flash_varlen_matches_the_per_group_reference():
     from helix.model.blocks import _vl_attn
@@ -386,10 +366,10 @@ def test_flash_varlen_handles_uneven_and_empty_query_groups():
 
 @cuda
 def test_fused_qk_matches_the_unfused_path_on_gpu():
-    kw = dict(d=256, heads=4, qk_norm=True)                  # head dim 64
+    kw = dict(d=256)
     a = _vl_model(**kw).cuda().train()
     b = _vl_model(**kw).cuda().train()
-    b.load_state_dict(a.state_dict()); b.fused_qk = True
+    b.load_state_dict(a.state_dict()); a.fused_qk, b.fused_qk = False, True
     B = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in make_batch(n_cells=400).items()}
     m = (torch.arange(400) % 4 != 0).cuda()
     out = []
@@ -445,9 +425,8 @@ def test_normrope_kernel_matches_the_reference(mode, parts):
 
 
 def test_fused_qk_model_runs_on_cpu_through_the_reference_path():
-    a = _vl_model(qk_norm=True, heads=1)          # hd 64: fused_qk is accepted
-    b = _vl_model(qk_norm=True, heads=1)
-    b.load_state_dict(a.state_dict()); b.fused_qk = True
+    a, b = _vl_model(), _vl_model()
+    b.load_state_dict(a.state_dict()); a.fused_qk, b.fused_qk = False, True
     B = make_batch(**EXACT); m = _exact_mask(EXACT["n_cells"])
     with torch.no_grad():
         torch.testing.assert_close(b.forward_feat(B, m), a.forward_feat(B, m))

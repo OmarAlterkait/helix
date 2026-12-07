@@ -3,10 +3,10 @@
 #
 #   scripts/submit.sh CONFIG [--recipe preempt|interactive|PATH] [pimm submit flags...] [-- key=value ...]
 #
-#   scripts/submit.sh fm --resources.nnodes 4                      # FM stable phase, 16 GPUs, preempt chain
-#   scripts/submit.sh fm_cooldown --chain.jobs 1
+#   scripts/submit.sh fm                                           # FM stable phase, 4 nodes, preempt chain
+#   scripts/submit.sh fm_cooldown -- model.init=fm@last           # its cooldown branch
 #   scripts/submit.sh denoise --run.name denoise_full
-#   scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 2 --dry-run
+#   scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 1 --dry-run
 #
 # CONFIG is a file under configs/pimm/ (fm, fm_cooldown, fm_smoke, denoise) or a
 # path. The run is $HELIX_EXP/<run name>, the name defaulting to CONFIG: other
@@ -139,13 +139,26 @@ RUN=$HELIX_EXP/$NAME
 # nothing reads WORLD_SIZE at config load. Appended last, so they win; not part of WHAT, which
 # already records the topology. (FMTrainer scales the peak LR from the same world size.)
 W=$((NN * NP))
-BATCH=(batch_size=$W batch_size_val=$W batch_size_test=$W "num_worker=$((W * ${HELIX_SLURM_TRAIN_WORKERS_PER_GPU:-4}))")
+BATCH=(batch_size=$W "num_worker=$((W * ${HELIX_SLURM_TRAIN_WORKERS_PER_GPU:-4}))")
 if [ "$seen" = 1 ]; then REST+=("${BATCH[@]}"); else REST+=(-- "${BATCH[@]}"); fi
 DRY=0; case " ${REST[*]} " in *" --dry-run "*) DRY=1 ;; esac
+# One exception: a larger `epoch=` continues the stable phase (its LR is constant, so a longer run
+# is the same run, resumed from model/last).
+epoch_of() { sed -n 's/.*\(^\| \)epoch=\([0-9][0-9]*\)\( .*\|$\)/\2/p' <<< "$1"; }
+no_epoch() { sed 's/\(^\| \)epoch=[0-9][0-9]*\( \|$\)/\1/; s/ *$//' <<< "$1"; }
 if [ "$DRY" = 0 ] && [ -s "$RUN/submit.cmd" ] && [ "$(cat "$RUN/submit.cmd")" != "$WHAT" ]; then
-  echo "submit.sh: $RUN is a run of: $(cat "$RUN/submit.cmd")" >&2
-  echo "           not of:            $WHAT  (pass --run.name for a new run)" >&2
-  exit 2
+  OLD=$(cat "$RUN/submit.cmd"); NEW_E=$(epoch_of "$WHAT")
+  OLD_E=$(epoch_of "$OLD")
+  [ -n "$OLD_E" ] || OLD_E=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["epoch"])' \
+                             "$RUN/resolved_config.json" 2>/dev/null)
+  if [ "$(no_epoch "$OLD")" = "$(no_epoch "$WHAT")" ] && [ -n "$NEW_E" ] && [ -n "$OLD_E" ] \
+     && [ "$NEW_E" -gt "$OLD_E" ]; then
+    echo "submit.sh: $NAME continues from epoch $OLD_E to $NEW_E" >&2
+  else
+    echo "submit.sh: $RUN is a run of: $OLD" >&2
+    echo "           not of:            $WHAT  (pass --run.name for a new run; only a larger epoch= continues one)" >&2
+    exit 2
+  fi
 fi
 
 # A run with a checkpoint resumes. pimm resumes a chain's later links, but its FIRST link takes the

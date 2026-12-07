@@ -20,10 +20,11 @@ roots:
   # the per-rank index build is ~1,580 file opens EACH, so the filesystem under
   # it stops being a detail.
   #
+  # The corpus is coeff_tpc_f3 (doraemon_2026_f3_10k group j000000; its 1 x 1 truth beside each shard).
   # $SCRATCH is purged on inactivity; the durable copy stays on $CFS. Re-stage by copying it back:
-  # rsync -a $CFS/m5238/users/oalter/coeff_tpc_d1m/ $SCRATCH/coeff_tpc_d1m/
+  # rsync -a $CFS/m5238/users/oalter/coeff_tpc_f3/ $SCRATCH/coeff_tpc_f3/
   HELIX_CORPUS_ROOT:   $SCRATCH
-  HELIX_CORPUS:        $SCRATCH/coeff_tpc_d1m/j000000
+  HELIX_CORPUS:        $SCRATCH/coeff_tpc_f3/j000000
   # The JAXTPC campaign the corpus is built from (doraemon_2026_f3_10k, format 3): its data directory,
   # copied from S3DF by Globus 2026-12-02 (task 89947430-ee4b-11f1-9995-0affc602d875): jaxtpc_wire,
   # supera_wire and the edep-sim *_step.h5 files of group j000000 (not *_mctruth.h5).
@@ -153,10 +154,11 @@ scheduler:
     # configs/launch/interactive.yaml's QOS (fast to grant, 4 h, two jobs per user); a site
     # without one cannot use that recipe (scripts/submit.sh says so).
     interactive_qos: interactive
-  # Jobs after training (scripts/sweep.py's after_each / after_all). helix.eval needs one A100
-  # and peaked near 56 GB of host memory at S3DF (4113 probe events; ~25 GB of floor features
-  # at FIT_ROWS = 1M) -- exactly shared's cap for one GPU (32 cores, 56G; see corpus), so two
-  # GPUs' share: 64 cores, 112G. `shared`, not preempt: a preempted evaluation starts over.
+  # Jobs after training (scripts/sweep.py's after_each / after_all): held-out nats (one A100)
+  # and the probe card (scripts/card.sh). The card on two GPUs extracts on one while the uprobe
+  # runs on the other (12G per extraction rank + 60G), then fits (80G): two GPUs' share of
+  # shared, 64 cores and 112G (d1024: ~25 min with --baselines). `shared`, not preempt: a
+  # preempted evaluation starts over.
   eval:
     account: m5238_g
     constraint: gpu

@@ -1,56 +1,55 @@
-"""The along-wire probe (``uprobe``): an MLP fitted in memory on FROZEN encoder features.
+"""Frozen-feature probes: a head fitted in memory on FROZEN encoder features, the probe card's
+machinery (:mod:`helix.eval.card`).
 
-The one frozen-feature key kept (docs/STATUS.md): it measures 3D information --
-the coordinate a single wire plane cannot fix -- not detection, and it is the only frozen key
-that has ordered pretraining arms. It stays beside the fine-tune (:mod:`helix.eval.denoise`)
-until that key is shown to rank arms the same way.
+:func:`fit_probe` fits one head (one linear layer, or an MLP) on training rows and selects it on
+held-out training events; :func:`balanced_accuracy` scores a classifier. :class:`UProbe` is the
+card's along-wire probe: the coordinate along a wire, per patch, from one plane's tokens.
 
-Nonlinear on purpose: a linear (ridge) readout of the same features measured within-group R^2
-0.30 vs 0.53 along the wire (0.01 vs 0.48 on the Y view). Its known weakness is the converse:
-thousands of columns that carry nothing drown a weak signal, so the trained arm is compared with
-references that are not a fit of another encoder (geometry alone, the raw tokenizer inputs).
+Arms (:data:`ARMS`), compared on the same rows:
 
-Protocol, the same for every arm:
+  geo        the layout columns alone (geometry: plane, mean wire and tick, presence bits)
+  trained    the FM run's encoder features (+ the same columns)
+  untrained  the SAME architecture with random weights (:func:`untrained_model`), the same
+             tokenizer: what architecture + probe give for free
+  raw        the covering tokens' raw tokenizer inputs (``inp``, ``occ``): what the input carries
 
-* rows are split by EVENT, never by row (rows of one event are not independent): the first
-  :func:`split_events` events are fitted on, the rest scored. They come in that order, so the
-  metric fits once the training events are in and scores each later event as it arrives,
-  holding only its predictions;
-* the fit sees at most :data:`FIT_ROWS` rows, an equal seeded sample of each training event
-  (:func:`fit_rows`), so its memory and time do not grow with the split; every scored row is
-  scored;
-* inside the training events the last ~10% are held out for early stopping on the pooled
-  within-group R^2 (:func:`group_r2`): selection by MSE halts a head that has only learned which
-  (event, plane) a row belongs to, and almost all of ``u``'s variance is between groups;
-* every input column -- features and ``extra`` (presence bits, geometry) alike -- is
-  STANDARDISED from the training rows: one massive-activation channel (measured: 4836 against a
-  next-largest 462) otherwise sets the input scale, and ``extra`` left in its own units next to
-  thousands of unit-variance features is ignored (the random arm scored 0.005 with geometry
-  columns that alone score 0.121). A column constant over the training rows is centred, not
-  scaled, and no column is scaled by more than 1e3;
+Protocol:
+
+* rows are split by EVENT, never by row (rows of one event are not independent); inside the
+  training events the last ~10% are held out for early stopping on the reported metric: for a
+  regression with ``group`` the pooled within-group R^2 (:func:`group_r2`), for a classifier
+  (``n_classes``) the balanced accuracy, its loss cross-entropy weighted by inverse class
+  frequency, so a rare class is not traded away for the common ones;
+* every input column -- features and ``extra`` alike -- is STANDARDISED from the training rows
+  (one massive-activation channel otherwise sets the input scale, and ``extra`` in its own units
+  beside thousands of unit-variance features is ignored). A column constant over the training
+  rows is centred, not scaled, and no column is scaled by more than 1e3;
 * the budget is in EPOCHS (at least :data:`MIN_STEPS` steps), so a larger split does not train
-  the head less; seeded;
-* every arm is fitted ``probe_seeds`` times on the same rows, seeds ``seed + k``. The numbers
-  with their bootstrap interval are seed ``seed``'s; beside them ``seed_mean`` /
-  ``seed_half_range``, (max - min) / 2 over the fits -- the probe's own variance, which an event
-  bootstrap of one fitted probe leaves out.
+  the head less; seeded.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import time
+
 import numpy as np
 
-from helix.data.cells import grid_of, unkey
+from helix.data.cells import MOTIF_NAMES, PID_NAMES, grid_of, unkey
 from helix.model.cells_join import cell_inputs
 from helix.eval.events import VIEWS, bootstrap
 
-#: Fraction of the evaluated events the probe is fitted on; the rest are scored.
+#: The arms (module docstring), the references trained is compared with, and the arms that read
+#: per-token features.
+ARMS = ("geo", "trained", "untrained", "raw")
+REFS = ("geo", "untrained", "raw")
+FEATURE_ARMS = ("trained", "untrained", "raw")
+#: The particle-class tasks: the cells record's track column and its class names.
+TASKS = {"motif": ("trk_motif", MOTIF_NAMES), "pid": ("trk_pid", PID_NAMES)}
+#: Fraction of the probe events :class:`UProbe` is fitted on; the rest are scored.
 TRAIN_FRAC = 2 / 3
-#: Rows one probe is fitted on, at most. A row holds n_bands x d float16 features (6 KB at
-#: 4 x 768), so ~6 GB per probe; an event has ~9k patch rows (SBND campaign), so the budget binds
-#: from ~110 training events on.
+#: Rows :class:`UProbe` is fitted on, at most (an equal seeded sample of each training event).
 FIT_ROWS = 1_000_000
 EPOCHS, MIN_STEPS, BATCH, LR = 6, 300, 4096, 1e-3
 CHUNK = 16384                       # rows per inference / statistics chunk
@@ -58,14 +57,43 @@ CHUNK = 16384                       # rows per inference / statistics chunk
 
 @dataclass
 class ProbeContext:
-    """What the probe is built from: the run, the encoder it probes, how many leading events it
-    fits on, the seeds, and how many fits per arm."""
+    """What :class:`UProbe` is built from: the run, the encoder it probes and the same
+    architecture untrained (:func:`untrained_model`), how many leading events it fits on, the
+    seed, the bootstrap and the arms."""
     run: object
     model: object
+    untrained: object
     n_train: int
     seed: int = 0
     n_boot: int = 200
-    probe_seeds: int = 2
+    arms: tuple = ARMS               # a subset of ARMS: "trained" always; "untrained" needs ``untrained``
+
+    def __post_init__(self):
+        self.arms = tuple(self.arms)
+        if "trained" not in self.arms or set(self.arms) - set(ARMS):
+            raise ValueError(f"arms={self.arms}: a subset of {ARMS} holding 'trained'")
+
+    @property
+    def refs(self):
+        """The references in :attr:`arms` (the ``d_over_<ref>`` differences)."""
+        return tuple(a for a in REFS if a in self.arms)
+
+    @property
+    def feature_arms(self):
+        """The arms in :attr:`arms` that read features."""
+        return tuple(a for a in FEATURE_ARMS if a in self.arms)
+
+
+def untrained_model(run, seed):
+    """The run's architecture (:func:`helix.model.checkpoint.build_model` of its recorded config)
+    with its own random initial weights, drawn under ``seed`` without touching the global RNG,
+    frozen on the run's device: the ``untrained`` arm."""
+    import torch
+    from helix.model.checkpoint import _frozen, build_model
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(int(seed))
+        model = build_model(run.config, n_bins=getattr(run.model, "fm", run.model).n_bins)
+    return _frozen(model, next(run.model.parameters()).device)
 
 
 def split_events(n_events):
@@ -83,13 +111,14 @@ def fit_rows(n, n_train, rng):
 
 
 def gather(feats, idx):
-    """Per row, the features of its covering token in each band, concatenated -> (n, nb * d)
-    float16 on the features' device; zeros where a band has no token (``idx == -1``; the caller
-    carries the absence as presence bits)."""
+    """Per row, the features of its covering token -> (n, d) float16 on the features' device:
+    band 0's column of ``idx`` (a token holds every band, so the columns name the same token but
+    near its edge); zeros where there is no token (``idx == -1``; the caller carries the absence as
+    presence bits)."""
     import torch
-    idx = torch.as_tensor(np.asarray(idx, np.int64), device=feats.device)
+    idx = torch.as_tensor(np.asarray(idx, np.int64), device=feats.device)[:, :1]
     X = feats.half()[idx.clamp(min=0)] * (idx >= 0)[..., None]
-    return X.reshape(idx.shape[0], idx.shape[1] * feats.shape[1])
+    return X.reshape(idx.shape[0], feats.shape[1])
 
 
 def plane_group(e, g):
@@ -115,25 +144,13 @@ def group_r2(p, y, group):
     return keys, np.bincount(inv, (dy - dp) ** 2, G), np.bincount(inv, dy * dy, G)
 
 
-def seed_spread(points):
-    """Over the probe seeds: ``{"seed_mean": {k: mean}, "seed_half_range": {k: (max - min) / 2}}``
-    of each key's point value, one dict per seed -- the fit's own variance, which the event
-    bootstrap (one fitted probe, resampled events) does not contain."""
-    out = {"seed_mean": {}, "seed_half_range": {}}
-    for k in points[0]:
-        v = np.array([p[k] for p in points], np.float64)
-        ok = v[np.isfinite(v)]
-        out["seed_mean"][k] = round(float(ok.mean()), 4) if len(ok) else float("nan")
-        out["seed_half_range"][k] = round(float(ok.max() - ok.min()) / 2, 4) if len(ok) else float("nan")
-    return out
-
-
 class Probe:
-    """A fitted regression head: ``predict(X, extra) -> np.ndarray``. ``X`` (n, d) features (zero
-    columns for a geometry-only arm) and ``extra`` (n, k): torch on any device, or numpy."""
+    """A fitted head: ``predict(X, extra) -> np.ndarray`` (a classifier's: the class). ``X`` (n, d)
+    features (zero columns for a geometry-only arm) and ``extra`` (n, k): torch on any device, or
+    numpy."""
 
-    def __init__(self, net, mu, sd, device):
-        self.net, self.mu, self.sd, self.device = net, mu, sd, device
+    def __init__(self, net, mu, sd, device, n_classes=None):
+        self.net, self.mu, self.sd, self.device, self.n_classes = net, mu, sd, device, n_classes
         self.val_score = None
 
     def inputs(self, X, extra):
@@ -141,20 +158,27 @@ class Probe:
         A = extra if isinstance(extra, torch.Tensor) else torch.from_numpy(np.asarray(extra, np.float32))
         return (torch.cat([X.to(self.device).float(), A.to(self.device).float()], 1) - self.mu) / self.sd
 
-    def predict(self, X, extra):
+    def _out(self, X, extra, f):
         import torch
         with torch.no_grad():
-            out = [self.net(self.inputs(X[s:s + CHUNK], extra[s:s + CHUNK])).float().squeeze(-1).cpu()
+            out = [f(self.net(self.inputs(X[s:s + CHUNK], extra[s:s + CHUNK])).float()).cpu()
                    for s in range(0, len(extra), CHUNK)]
-        return torch.cat(out).numpy() if out else np.zeros(0, np.float32)
+        return torch.cat(out).numpy() if out else np.zeros(0, np.int64 if self.n_classes else np.float32)
+
+    def predict(self, X, extra):
+        return self._out(X, extra, (lambda o: o.argmax(1)) if self.n_classes else (lambda o: o.squeeze(-1)))
 
 
-def fit_probe(X, extra, y, event, *, group=None, seed=0, device=None):
+def fit_probe(X, extra, y, event, *, group=None, n_classes=None, seed=0, device=None, linear=False,
+              rows=None):
     """Fit the probe head on training rows.
 
-    ``X``: (n, d) features (torch, CPU; d = 0 for geometry alone); ``extra``: (n, k) float32
-    appended to them; ``y``: (n,) target; ``event``: (n,) event index; ``group``: (n,) int --
-    select on the within-group R^2 rather than validation MSE.
+    ``X``: (n, d) features (torch, on any device; d = 0 for geometry alone); ``extra``: (n, k) float32
+    appended to them; ``y``: (n,) target -- a class index with ``n_classes``; ``event``: (n,)
+    event index; ``group``: (n,) int -- select on the within-group R^2 rather than validation
+    MSE. A classifier selects on, and reports as ``val_score``, the balanced accuracy. ``linear``:
+    one linear layer instead of the MLP. ``rows``: the indices of the rows to fit on (default all),
+    so a subset needs no copy of ``X``.
     """
     import torch
     import torch.nn as nn
@@ -162,33 +186,45 @@ def fit_probe(X, extra, y, event, *, group=None, seed=0, device=None):
 
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
-    event = np.asarray(event)
-    y = np.asarray(y, np.float32)
-    n = len(y)
+    y = np.asarray(y, np.int64 if n_classes else np.float32)
+    rows = np.arange(len(y)) if rows is None else np.asarray(rows, np.int64)
+    event = np.asarray(event)[rows]
+    n = len(rows)
     A = torch.as_tensor(np.asarray(extra, np.float32))
+    Xg, Ag = X.to(dev), A.to(dev)
     s1 = torch.zeros(X.shape[1] + A.shape[1], dtype=torch.float64, device=dev)
     s2 = torch.zeros_like(s1)
     for s in range(0, n, CHUNK):                             # chunked: no float copy of the matrix
-        c = torch.cat([X[s:s + CHUNK].to(dev).double(), A[s:s + CHUNK].to(dev).double()], 1)
+        ix = torch.as_tensor(rows[s:s + CHUNK], device=dev)
+        c = torch.cat([Xg[ix].double(), Ag[ix].double()], 1)
         s1 += c.sum(0)
         s2 += (c * c).sum(0)
     mu = (s1 / n).float()
     sd = (s2 / n - (s1 / n) ** 2).clamp(min=0).sqrt().float()
     sd = torch.where(sd > 1e-6, sd.clamp(min=1e-3), torch.ones_like(sd))
-    net = nn.Sequential(nn.Linear(X.shape[1] + extra.shape[1], 1024), nn.GELU(), nn.Linear(1024, 512),
-                        nn.GELU(), nn.Linear(512, 1)).to(dev)
-    probe = Probe(net, mu, sd, dev)
+    din, k = X.shape[1] + A.shape[1], n_classes or 1
+    net = (nn.Linear(din, k) if linear else
+           nn.Sequential(nn.Linear(din, 1024), nn.GELU(), nn.Linear(1024, 512), nn.GELU(), nn.Linear(512, k))).to(dev)
+    probe = Probe(net, mu, sd, dev, n_classes)
 
     evs = np.unique(event)
     if len(evs) < 2:
         raise ValueError("a probe fit needs rows from at least 2 events (one held out to stop on)")
     va = np.isin(event, evs[-max(1, int(round(0.1 * len(evs)))):])
-    tri, vai = np.nonzero(~va)[0], np.nonzero(va)[0]
-    Xg, Ag = X.to(dev), A.to(dev)
+    tri, vai = rows[~va], rows[va]
     yg = torch.from_numpy(y).to(dev)
+    if n_classes:
+        cnt = np.bincount(y[tri], minlength=n_classes).astype(np.float64)
+        wcls = torch.as_tensor(np.where(cnt > 0, cnt.sum() / np.maximum(cnt, 1) / n_classes, 0.0),
+                               dtype=torch.float32, device=dev)
+        loss_fn = lambda out, t: F.cross_entropy(out, t, weight=wcls)              # noqa: E731
+    else:
+        loss_fn = lambda out, t: F.mse_loss(out.squeeze(-1), t)                    # noqa: E731
 
     def score():
         p = probe.predict(Xg[vai], Ag[vai])
+        if n_classes:
+            return balanced_accuracy(p, y[vai], n_classes)
         if group is None:
             return -float(np.mean((p - y[vai]) ** 2))
         _, sse, sst = group_r2(p, y[vai], np.asarray(group)[vai])
@@ -202,7 +238,7 @@ def fit_probe(X, extra, y, event, *, group=None, seed=0, device=None):
     best, best_sd = -np.inf, None
     for s in range(steps):
         b = tri_d[torch.randint(len(tri_d), (BATCH,), device=dev)]
-        loss = F.mse_loss(net(probe.inputs(Xg[b], Ag[b])).squeeze(-1), yg[b])
+        loss = loss_fn(net(probe.inputs(Xg[b], Ag[b])), yg[b])
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -213,26 +249,61 @@ def fit_probe(X, extra, y, event, *, group=None, seed=0, device=None):
                 best, best_sd = v, {k: t.clone() for k, t in net.state_dict().items()}
     if best_sd is None:
         raise ValueError("probe: no validation score at any check (a validation set with no "
-                         "variance, or a NaN loss)")
+                         "variance or no class, or a NaN loss)")
     net.load_state_dict(best_sd)
     probe.val_score = float(best)
     return probe
 
 
-def fit_seeds(ctx, X, extra, y, event, **kw):
-    """The probe fitted ``ctx.probe_seeds`` times on the same rows, seeds ``ctx.seed + k``; the
-    first is the fit every number with an interval comes from."""
-    return [fit_probe(X, extra, y, event, seed=ctx.seed + k, **kw) for k in range(max(1, int(ctx.probe_seeds)))]
+def balanced_accuracy(p, y, n_classes, w=None):
+    """The mean over the classes present in ``y`` of each one's recall (rows weighted by ``w``,
+    default 1): every class counts the same however rare. NaN without rows."""
+    y, hit = np.asarray(y, np.int64), (np.asarray(p) == np.asarray(y)).astype(np.float64)
+    w = np.ones(len(y)) if w is None else np.asarray(w, np.float64)
+    n_c, h_c = np.bincount(y, w, n_classes), np.bincount(y, w * hit, n_classes)
+    return float(np.mean(h_c[n_c > 0] / n_c[n_c > 0])) if (n_c > 0).any() else float("nan")
 
 
-def arm_features(ev, model, arm):
-    """Per token, what arm ``arm`` reads: the encoder's features or the raw tokenizer inputs."""
-    return ev.raw_inputs() if arm == "raw" else ev.features(model)
+def arm_rows(ev, ctx, arm, idx):
+    """What arm ``arm`` reads for rows of covering tokens ``idx`` (n, n_bands): the trained or
+    untrained encoder's features of each, or their raw tokenizer inputs, :func:`gather`-ed; zero
+    columns for ``geo``. Each encoder encodes the event once (:meth:`helix.eval.events.Event.
+    features` caches per model) however many probes read it."""
+    import torch
+    if arm == "geo":
+        return torch.zeros((len(idx), 0))
+    feats = ev.raw_inputs() if arm == "raw" else ev.features(ctx.model if arm == "trained" else ctx.untrained)
+    return gather(feats, idx)
 
 
-def seed_name(arm, k):
-    """The key of seed ``k``'s predictions of ``arm``: the arm itself for the first seed."""
-    return arm if k == 0 else f"{arm}.s{k}"
+SCORE_CHUNK = 65536             # rows gathered at once when scoring: peak memory independent of event size
+
+
+def score_rows(ev, ctx, arm, idx, extra, fns):
+    """``[fn(X, extra) for fn in fns]`` over all rows of covering tokens ``idx``, gathered and
+    scored :data:`SCORE_CHUNK` rows at a time: a 1x1-truth event has millions of signal cells, and
+    gathering them in one go needs more GPU memory than the encoder (a 10.5 GiB block on format 3)."""
+    out = [[] for _ in fns]
+    for s in range(0, len(idx), SCORE_CHUNK):
+        X = arm_rows(ev, ctx, arm, idx[s:s + SCORE_CHUNK])
+        for o, fn in zip(out, fns):
+            o.append(fn(X, extra[s:s + SCORE_CHUNK]))
+        del X
+    return [np.concatenate(o) if o else fn(arm_rows(ev, ctx, arm, idx[:0]), extra[:0]) for o, fn in zip(out, fns)]
+
+
+def to_device(chunks, ctx):
+    """The training events' row chunks (float16, CPU) stacked into one matrix on the probed
+    encoder's device, each chunk freed as it moves: no second host copy of up to ~6 GB."""
+    import torch
+    dev = next(ctx.model.parameters()).device
+    out = torch.empty((sum(len(x) for x in chunks), chunks[0].shape[1]), dtype=chunks[0].dtype, device=dev)
+    i = 0
+    while chunks:
+        x = chunks.pop(0)
+        out[i:i + len(x)] = x.to(dev)
+        i += len(x)
+    return out
 
 
 # ---- uprobe ----------------------------------------------------------------------------------
@@ -244,7 +315,6 @@ def seed_name(arm, k):
 ALONGWIRE = np.array([[-0.5, np.sqrt(3) / 2], [-0.5, -np.sqrt(3) / 2], [-1.0, 0.0]] * 2)
 DOM_THRESHOLD = 0.5
 WIRE_SCALE, TICK_SCALE = 2000.0, 4321.0          # the geometry columns' units
-UPROBE_ARMS = ("geo", "trained", "raw")
 
 
 def u_of(gid, y, z):
@@ -301,29 +371,27 @@ class UProbe:
     charge-weighted mean ``u`` over its DOMINANT cells (``dom_frac >= 0.5``); a patch with none is
     dropped, and so are cells no token covers.
 
-    Three arms, all with the geometry columns (plane one-hot, mean wire, mean tick, presence bits)
-    appended: ``geo`` (those alone -- the reference; it includes drift time, so any ``u`` leaking
-    through timing is already in it), ``trained`` and ``raw`` (the covering tokens' raw tokenizer
-    inputs). Scored with ``r2``: the pooled R^2 WITHIN each (event, plane)
+    The arms (:data:`ARMS`), all with the geometry columns (plane one-hot, mean wire, mean tick,
+    presence bits) appended: ``geo`` is those alone -- it includes drift time, so any ``u``
+    leaking through timing is already in it. Scored with ``r2``: the pooled R^2 WITHIN each (event, plane)
     (:func:`group_r2`), so the coarse between-event and between-plane structure
     any position-only baseline reproduces is removed (97.4% of ``u``'s variance is between groups)
     while a prediction of the wrong scale is still charged (a correlation is not: geometry alone
     has within-group r 0.15 but R^2 0.03); also per view. ``r2_ev`` weighs every (event, plane)
     group equally (each group's sums divided by its row count) where ``r2`` pools rows.
-    ``d_over_geo`` = trained - geo and ``d_over_raw`` = trained - raw, bootstrapped paired.
+    ``d_over_<ref>`` = trained - ref, bootstrapped paired.
     """
     name = "uprobe"
 
     def __init__(self, ctx):
         self.ctx = ctx
         self.n_planes = int(ctx.run.config["model"]["n_plane"])
-        self.fit = dict(y=[], geo=[], grp=[], e=[], trained=[], raw=[])   # the training events' fit rows
+        self.fit = dict(y=[], geo=[], grp=[], e=[], **{a: [] for a in self.ctx.feature_arms})   # the training events' fit rows
         self.probes, self.n_fit, self.n_patch = None, None, 0
-        self.p = {}                                                       # the scored events', per seed name
+        self.p = {}                                                       # the scored events', per arm
         self.y, self.grp = [], []
 
     def add(self, ev):
-        import torch
         c = self.ctx
         idx, _ = cell_inputs(ev.cells["key"], ev.cell_key, ev.band_lengths, c.run.tokenizer, ev.grid)
         pr = patch_rows(ev.cells, idx, self.n_planes)
@@ -340,13 +408,12 @@ class UProbe:
             f = self.fit
             f["y"].append(pr["y"][keep]); f["geo"].append(pr["geo"][keep]); f["grp"].append(grp[keep])
             f["e"].append(np.full(len(keep), ev.index))
-            for a in ("trained", "raw"):
-                f[a].append(gather(arm_features(ev, c.model, a), pr["tok"][keep]).cpu())
+            for a in self.ctx.feature_arms:
+                f[a].append(arm_rows(ev, c, a, pr["tok"][keep]).cpu())
             return
-        for a in UPROBE_ARMS:
-            X = torch.zeros((n, 0)) if a == "geo" else gather(arm_features(ev, c.model, a), pr["tok"])
-            for k, probe in enumerate(self.probes[a]):
-                self.p.setdefault(seed_name(a, k), []).append(probe.predict(X, pr["geo"]))
+        for a in self.ctx.arms:
+            pd, = score_rows(ev, c, a, pr["tok"], pr["geo"], [self.probes[a].predict])
+            self.p.setdefault(a, []).append(pd)
         self.y.append(pr["y"]); self.grp.append(grp)
 
     def _fit(self):
@@ -354,12 +421,14 @@ class UProbe:
         f, self.fit = self.fit, None
         if not f["y"]:
             raise ValueError("uprobe: no patch with a dominant cell in any training event")
+        t0 = time.time()
         y, geo, grp, e = (np.concatenate(f[k]) for k in ("y", "geo", "grp", "e"))
         self.probes, self.n_fit = {}, len(y)
-        for a in UPROBE_ARMS:
-            X = torch.zeros((len(y), 0)) if a == "geo" else torch.cat(f.pop(a))
-            self.probes[a] = fit_seeds(self.ctx, X, geo, y, e, group=grp)
+        for a in self.ctx.arms:
+            X = torch.zeros((len(y), 0)) if a == "geo" else to_device(f.pop(a), self.ctx)
+            self.probes[a] = fit_probe(X, geo, y, e, group=grp, seed=self.ctx.seed)
             del X
+        self.fit_seconds = round(time.time() - t0, 1)
 
     def result(self):
         c = self.ctx
@@ -377,36 +446,30 @@ class UProbe:
             d = (w * sst)[s].sum()
             return float(1 - (w * sse)[s].sum() / d) if d else float("nan")
 
-        def stat_for(k):
-            def stat(m):
-                r = {}
-                for a in UPROBE_ARMS:
-                    sse, sst, ge, gv = terms[seed_name(a, k)]
-                    w, w_ev = m[ge], m[ge] / n_g
-                    r[a], r[f"{a}_ev"] = r2(w, sse, sst), r2(w_ev, sse, sst)
-                    for v in range(3):
-                        r[f"{a}_{VIEWS[v]}"] = r2(w, sse, sst, gv == v)
-                        r[f"{a}_ev_{VIEWS[v]}"] = r2(w_ev, sse, sst, gv == v)
-                for ref in ("geo", "raw"):
-                    r[f"d_over_{ref}"] = r["trained"] - r[ref]
-                    r[f"d_over_{ref}_ev"] = r["trained_ev"] - r[f"{ref}_ev"]
-                return r
-            return stat
+        def stat(m):
+            r = {}
+            for a in self.ctx.arms:
+                sse, sst, ge, gv = terms[a]
+                w, w_ev = m[ge], m[ge] / n_g
+                r[a], r[f"{a}_ev"] = r2(w, sse, sst), r2(w_ev, sse, sst)
+                for v in range(3):
+                    r[f"{a}_{VIEWS[v]}"] = r2(w, sse, sst, gv == v)
+                    r[f"{a}_ev_{VIEWS[v]}"] = r2(w_ev, sse, sst, gv == v)
+            for ref in self.ctx.refs:
+                r[f"d_over_{ref}"] = r["trained"] - r[ref]
+                r[f"d_over_{ref}_ev"] = r["trained_ev"] - r[f"{ref}_ev"]
+            return r
 
-        b = bootstrap(stat_for(0), len(evs), c.n_boot, c.seed)
-        n_seeds = len(self.probes["trained"])
-        spread = seed_spread([stat_for(k)(np.ones(len(evs), np.int64)) for k in range(n_seeds)])
-        out = dict(n_train_events=c.n_train, n_fit_rows=self.n_fit, n_patch=self.n_patch, probe_seeds=n_seeds)
+        b = bootstrap(stat, len(evs), c.n_boot, c.seed)
+        out = dict(n_train_events=c.n_train, n_fit_rows=self.n_fit, n_patch=self.n_patch,
+                   fit_seconds=getattr(self, "fit_seconds", None))
 
         def rename(a, key):                       # the stat's key of arm a -> the reported name
             return "r2" + key[len(a):]
-        for a in UPROBE_ARMS:
+        for a in self.ctx.arms:
             ks = [k for k in b if k == a or k.startswith(a + "_")]
-            out[a] = dict({rename(a, k): b[k] for k in ks}, val_r2=round(self.probes[a][0].val_score, 4),
-                          val_r2_seeds=[round(p.val_score, 4) for p in self.probes[a]],
-                          **{s: {rename(a, k): spread[s][k] for k in ks} for s in spread})
+            out[a] = dict({rename(a, k): b[k] for k in ks}, val_r2=round(self.probes[a].val_score, 4))
         for k in b:
             if k.startswith("d_over_"):
                 out[k] = b[k]
-        out.update({s: {k: v for k, v in spread[s].items() if k.startswith("d_over_")} for s in spread})
         return out

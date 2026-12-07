@@ -15,21 +15,14 @@ out-of-tree hook, which ``pimm.utils.config.Config.fromfile`` already honours::
                           allow_failed_imports=False)
 
 That keeps the dependency pointing one way — helix knows how to plug into pimm,
-pimm knows nothing about helix — so this survives pimm's own churn (its
-``migration/warpconvnet`` branch is mid-flight) without a PR into a framework
-that serves many detectors, and without adding helix to its CI.
-
-When that migration lands, its registry resolves plain import paths
-(``type: "helix.model.fm:FMModel"``), and the MODELS entry below becomes
-unnecessary. The DATASETS entry and CoeffCollect stay, because they adapt rather
-than merely name.
+pimm knows nothing about helix — with no PR into a framework that serves many detectors.
 
 Importing this needs pimm AND pimm-data installed; helix's own DSP, tokenizer and
 model do not.
 
 The ``Coeff-FM`` and ``Coeff-Denoise`` MODELS entries are defined here. Submodules: ``data``
 (dataset + terminal transform), ``trainer`` (``FMTrainer`` + the schedules),
-``hooks`` (provenance, the finite guard, the step watchdog). Importing this package registers
+``hooks`` (provenance, the finite guard, the step watchdog, the timed save). Importing this package registers
 all of them, because ``custom_imports`` names this path and nothing else.
 
 There is no in-training evaluation: validation loss does not rank representations, so a run
@@ -38,8 +31,8 @@ is scored afterwards (``python -m helix.eval``, and a fine-tune) from its ``mode
 
 from helix.data.denoise import DenoiseBlocks
 from helix.integrations.pimm.data import CoeffCollect, CoeffTPCDataset
-from helix.integrations.pimm.hooks import (FiniteGuard, HelixPathBootstrap, HelixProvenance,
-                                           StepWatchdog)
+from helix.integrations.pimm.hooks import (FiniteGuard, HelixProvenance, StepWatchdog,
+                                           TimedCheckpointSaver)
 from helix.integrations.pimm.trainer import (FMTrainer, WarmupCosineLR,
                                              WSDCooldownLR, WSDStableLR)
 from helix.model.tokenize import CoeffTokenize
@@ -49,7 +42,7 @@ __all__ = ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect", "CoeffTPCDataset", 
            "CoeffDenoise", "build_coeff_fm",
            "FMTrainer", "WarmupCosineLR",
            "WSDStableLR", "WSDCooldownLR", "FiniteGuard", "StepWatchdog", "HelixProvenance",
-           "HelixPathBootstrap"]
+           "TimedCheckpointSaver"]
 
 
 @MODELS.register_module("Coeff-FM")
@@ -61,20 +54,25 @@ class CoeffFM:
     ``obj_cls(**args)``. ``__new__`` returns the ``FMModel`` itself, so a config gets a model
     rather than a wrapper.
 
-    ``init`` names an FM run (or one checkpoint of it) whose weights -- its ``model/last`` by
-    default -- are loaded into the freshly built model before training: a warm start
-    (``configs/pimm/fm_cooldown.py``, a sweep's ``then:``). Not pimm's ``weight=``, for the reason
-    on :class:`CoeffDenoise`: that is what pimm's ``scripts/train.sh`` sets on every resumed link,
-    so it cannot also carry the initialisation. A resumed link builds from ``init`` and then
-    loads its own checkpoint over it. Reading the run back ignores ``init``
+    ``init`` (``<run>@epoch<k>`` or ``<run>@last``, :func:`helix.model.checkpoint.init_point`)
+    names the FM run and epoch whose weights are loaded into the freshly built model before
+    training: a warm start (``configs/pimm/fm_cooldown.py``, a sweep's ``then:``). The model is
+    built with that run's architecture, whatever this config's says. Not pimm's ``weight=``, for
+    the reason on :class:`CoeffDenoise`: that is what pimm's ``scripts/train.sh`` sets on every
+    resumed link, so it cannot also carry the initialisation. A resumed link builds from ``init``
+    and then loads its own checkpoint over it. Reading the run back ignores ``init``
     (:func:`helix.model.checkpoint.model_config`): its weights are the run's own.
     """
 
     def __new__(cls, bins=None, init=None, **cfg):
-        model = build_coeff_fm(bins=bins, **cfg)
-        if init:
-            from helix.model.checkpoint import load_run
-            model.load_state_dict(load_run(init, device="cpu").model.state_dict(), strict=True)
+        if not init:
+            return build_coeff_fm(bins=bins, **cfg)
+        from helix.model.checkpoint import init_point, load_run, model_config
+        p = init_point(init)
+        model = build_coeff_fm(bins=bins, **dict(cfg, **model_config(p.config)))
+        run = load_run(p.weights, device="cpu")
+        model.check_tokenizer(run.tokenizer)        # a cooldown reads tokens as its stable run did
+        model.load_state_dict(run.model.state_dict(), strict=True)
         return model
 
 
@@ -88,7 +86,6 @@ def build_coeff_fm(bins=None, **cfg):
     from helix.model import build_fm
     from helix.model.checkpoint import apply_bins
 
-    model = build_fm(cfg)              # raises on a key it does not know
     if bins is None:
         raise ValueError(
             "no bin edges were supplied. They are TRAINING-SET STATISTICS, not learned "
@@ -97,6 +94,11 @@ def build_coeff_fm(bins=None, **cfg):
     if isinstance(bins, str):
         from helix.data.bins import load
         bins = load(bins)
+    import numpy as np
+    k = int(np.shape(bins["edges"])[-1]) - 1       # the table's bin count: edges - 1
+    if cfg.setdefault("n_bins", k) != k:
+        raise ValueError(f"n_bins={cfg['n_bins']}, but the bin table has {k} bins: the table sets it")
+    model = build_fm(cfg)              # raises on a key it does not know
     apply_bins(model, bins)
     return model
 

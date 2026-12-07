@@ -49,25 +49,20 @@ class CoeffCollect:
     Deliberately does NOT emit ``offset``. pimm's ``run_step`` does
     ``if "offset" in input_dict: input_dict["coord"].shape[0]`` — an offset
     without a ``coord`` raises KeyError *after* the forward. The FM has no
-    ``coord`` and, having no event separation, requires ``batch_size=1`` anyway
-    (see docs/ARCHITECTURE.md §7).
+    ``coord`` and takes one event per rank anyway.
+
+    Of the top level it carries ``name`` and ``ident`` (run, source_file, event): the event's
+    identity, which pimm's collate keeps (str lists stay lists, the int becomes a tensor).
     """
 
     scope = "sample"
 
     #: int/scalar sample fields that must not reach the model as 0-d tensors
     DROP = ("n_cells",)
+    KEEP = ("name", "ident")
 
-    # 'ident' is kept by DEFAULT. CoeffCollect rebuilds `out` from scratch and
-    # copies only `keep` from the top level, so without it the source identity
-    # pimm-data attaches — (run, source_file, event), the thing that lets a
-    # probe reach simulation truth without rebuilding the corpus — would never
-    # reach a batch. pimm's collate handles it: str lists stay lists, the int
-    # becomes a tensor.
-    def __init__(self, part="coeff", keys=None, keep=("name", "ident")):
+    def __init__(self, part="coeff"):
         self.part = part
-        self.keys = tuple(keys) if keys else None
-        self.keep = tuple(keep)
 
     def __call__(self, data):
         import numpy as np
@@ -82,11 +77,9 @@ class CoeffCollect:
         for k, v in sub.items():
             if k.startswith("_") or k in self.DROP:
                 continue
-            if self.keys is not None and k not in self.keys:
-                continue
             if isinstance(v, np.ndarray):
                 out[k] = torch.from_numpy(np.ascontiguousarray(v))
-        for k in self.keep:                     # carry the event id for seeding/logging
+        for k in self.KEEP:
             if k in data:
                 out[k] = data[k]
         return out
@@ -109,17 +102,15 @@ class CoeffTPCDataset(Dataset):
     ``n_wires``, ``band_lengths``, ``norm_sigma``), so a DataLoader worker is
     self-sufficient.
 
-    **batch_size must be 1.** The FM has no event separation — attention runs
-    over whatever tokens it receives — so a larger batch silently trains a model
-    whose tokens attend across unrelated events. See ``docs/ARCHITECTURE.md §7``.
+    **One event per rank.** The FM has no event separation — attention runs over whatever
+    tokens it receives — so a larger per-rank batch silently trains a model whose tokens attend
+    across unrelated events (``FMTrainer`` refuses it).
     """
 
     def __init__(self, transform=None, **kw):
         super().__init__()
         from helix.data import CoeffTPCDataset as _DS
-        # Everything but the transform passes straight through, so a parameter added to the
-        # inner dataset needs no change here. The wrapper used to restate the signature, and
-        # each omission (event_range, then holdout/split_role) failed only at trainer build.
+        # Everything but the transform passes straight through to the inner dataset.
         if "modalities" in kw:
             kw["modalities"] = tuple(kw["modalities"])        # a config's list, the reader's tuple
         self._inner = _DS(transform=None, **kw)

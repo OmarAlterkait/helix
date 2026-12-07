@@ -1,5 +1,5 @@
 #!/bin/bash
-# A corpus from one source through helix.build (`python -m helix.build SOURCE`: sim, sbnd, goop, a
+# A corpus from one source through helix.build (`python -m helix.build SOURCE`: sim, sbnd, a
 # module:Class, or the path of any script ending in helix.build.main(Source)), on the site's scheduler (helix/sites/<site>.yaml,
 # scheduler.corpus) and in its container (scripts/helix_run.sh).
 #
@@ -25,7 +25,7 @@ set -euo pipefail
 H=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$H/scripts/helix_env.sh"
 CMD=${1:?usage: corpus.sh plan|calibrate|build|all|task SOURCE OUT [RUN_DIR...]}
-SOURCE=${2:?source: sim, sbnd, goop, module:Class or a build script}
+SOURCE=${2:?source: sim, sbnd, module:Class or a build script}
 OUT=${3:?output corpus root}
 shift 3
 CAL=$OUT/_calib

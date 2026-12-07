@@ -1,9 +1,10 @@
 """Build shards: the events of a source through the TPC chain and the optical codec.
 
-A source is a small class that only reads, kept next to its reader: :class:`SimSource` here (the
-JAXTPC campaign, :mod:`helix.tpc.io`; here rather than there because it densifies with pimm-data,
-which ``helix.tpc`` may not import), ``SBNDSource`` in :mod:`helix.tpc.io_sbnd`, ``GoopSource``
-in :mod:`helix.optical.goop` (:data:`SOURCES`). The command line names one:
+A source is a small class that only reads; the readers are in :mod:`helix.tpc`. The sources are
+here (:data:`SOURCES`): :class:`SimSource` (the JAXTPC campaign, :mod:`helix.tpc.io`; it densifies
+with pimm-data, which ``helix.tpc`` may not import) and :class:`SBNDSource` (extracted SBND files,
+:mod:`helix.tpc.io_sbnd`, with their optical waveforms, which ``helix.tpc`` does not read). The
+command line names one:
 
     python -m helix.build SOURCE --input FILE [FILE ...] --output DIR/PREFIX --device cuda \\
         [--first 0] [--count N | --spread N] [--events-per-shard 100] [--shard-start K] \\
@@ -11,7 +12,7 @@ in :mod:`helix.optical.goop` (:data:`SOURCES`). The command line names one:
         [--optical-config ...] [--no-optical] [--workers 4] [--deflate 4] [--events-log F] [--profile]
     python -m helix.build SOURCE plan OUT RUN_DIR... [--events-per-task 500] [--events-per-shard 100]
 
-``SOURCE`` is a :data:`SOURCES` name (sim, sbnd, goop) or ``module:Class``; :func:`main` gives
+``SOURCE`` is a :data:`SOURCES` name (sim, sbnd) or ``module:Class``; :func:`main` gives
 the same command line to any source class. ``scripts/corpus.sh`` runs a whole corpus of it on
 the site's scheduler. A source:
 
@@ -20,8 +21,8 @@ the site's scheduler. A source:
   (its input files in a run directory);
 * ``source.events(indices, workers)`` yields per event a dict: ``ident`` (run, source_file, event,
   ...), the TPC input as ``readout`` (adc, pedestal, present: :meth:`TPCChain.process_event`) or
-  ``planes`` ({gid: image}: :meth:`TPCChain.process_planes`), optionally ``clean`` (noise-free
-  planes, not written), ``optical`` ({system: waveforms}) and ``truth`` ({name: array});
+  ``planes`` ({gid: image}: :meth:`TPCChain.process_planes`), and ``optical`` ({system:
+  waveforms});
 * ``source.shard_attrs()``: dict(noise=, provenance=) the coeff shards record about the input;
 * for a TPC: ``chain_config(overrides)`` and ``bind(chain)``; for optical: ``optical_chain(overrides)``;
 * optionally ``file_plan(path, events_per_shard)`` -> ``(events, first shard)``: plan one task per
@@ -69,12 +70,6 @@ def normalization_table(events) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------------- shards
-def _stack_padded(arrays):
-    """Stack arrays of one rank, each axis zero-padded to the largest."""
-    shape = np.max([a.shape for a in arrays], axis=0)
-    return np.stack([np.pad(a, [(0, s - n) for s, n in zip(shape, a.shape)]) for a in arrays])
-
-
 class ShardWriter:
     """Shard k of PREFIX per ``events_per_shard`` events: coeff and optical files."""
 
@@ -86,9 +81,9 @@ class ShardWriter:
         self._reset()
 
     def _reset(self):
-        self.noisy, self.seeds, self.truth, self.ow, self.n = [], [], {}, None, 0
+        self.noisy, self.seeds, self.ow, self.n = [], [], None, 0
 
-    def add(self, ce, ores, ident, truth):
+    def add(self, ce, ores, ident):
         from helix.optical.shard import OpticalWriter
         if ce is not None:
             self.noisy.append(ce); self.seeds.append(ident.get("noise_seed", -1))
@@ -96,8 +91,6 @@ class ShardWriter:
             if self.ow is None:
                 self.ow = OpticalWriter(self.path("optical") + ".part", level=self.deflate)
             self.ow.add(ores, **{k: v for k, v in ident.items() if k != "noise_seed"})
-        for name, arr in (truth or {}).items():
-            self.truth.setdefault(name, []).append(np.asarray(arr))
         self.n += 1
         if self.n >= self.eps:
             self.close()
@@ -124,8 +117,6 @@ class ShardWriter:
             p = self.path("coeff") + ".part"
             write_coeff_shard(p, self.noisy, **kw); audit_shard(p); self._done("coeff")
         if self.ow is not None:
-            for name, arrs in self.truth.items():
-                self.ow.f.create_dataset(f"truth/{name}", data=_stack_padded(arrs))
             self.ow.close(); self._done("optical")
         if self.n:
             self.k += 1
@@ -214,7 +205,7 @@ def build(source, prefix, *, indices, chain=None, ochain=None, events_per_shard=
             ce = tpc_chain.coeff_event(chain, res, run=idn["run"], source_file=idn["source_file"], event=idn["event"])
             kept.append(sum(int(r["n_kept"]) for r in res))
         if calibrate is None:
-            q.put((ce, ores, idn, ev.get("truth")))
+            q.put((ce, ores, idn))
         else:
             cal.append(ce)
         for r in ores:
@@ -376,8 +367,7 @@ def main(Source, argv=None, prog=None):
 
 
 #: The sources by name: ``python -m helix.build NAME`` builds from ``module:Class``.
-SOURCES = {"sim": "helix.build:SimSource", "sbnd": "helix.tpc.io_sbnd:SBNDSource",
-           "goop": "helix.optical.goop:GoopSource"}
+SOURCES = {"sim": "helix.build:SimSource", "sbnd": "helix.build:SBNDSource"}
 
 
 def source(name):
@@ -428,7 +418,7 @@ def _sha256(path):
 
 
 class SimSource:
-    """The sensor files of one campaign group: noisy planes (on the device) and the noise-free planes."""
+    """The sensor files of one campaign group: noisy, digitized planes (on the device)."""
 
     systems = ()
     dataset = "sim_wire"
@@ -524,12 +514,11 @@ class SimSource:
                 wire = torch.cat(w_l)
                 grids = densify(wire, torch.cat(t_l), torch.cat(v_l), torch.cat(p_l),
                                 torch.tensor([wire.numel()], dtype=torch.long, device=dev), self.reg)
-                clean = {int(g): x[0].clone() for g, x in grids.items()}
                 grids = noise.add_intrinsic_noise(grids, self.reg, seeds=[seed], incoherent=True, coherent=True,
                                                   series_spectrum=self.spectrum, group_size=self.group_size)
                 grids = noise.digitize(grids, {int(g): layout.pedestal(gmap[int(g)]) for g in grids}, n_bits=12)
                 yield dict(ident=dict(run=self.run, source_file=Path(path).name, event=ev, noise_seed=seed),
-                           planes={int(g): x[0] for g, x in grids.items()}, clean=clean)
+                           planes={int(g): x[0] for g, x in grids.items()})
         finally:
             for h in handles.values():
                 h.close()
@@ -545,6 +534,47 @@ class SimSource:
                     seed_formula="blake2b(run/source_file/ev{event})",
                     sim=dict(campaign=self.campaign, jaxtpc=sorted(self.commits)))
         return dict(noise=noise, provenance=prov)
+
+
+
+class SBNDSource:
+    """Extracted SBND files: the TPC readout and the PMT / X-ARAPUCA waveforms."""
+
+    systems = ("pmt", "xarapuca")
+    dataset = "sbnd"
+    pattern = "*.h5"
+
+    def __init__(self, files, device, optical=True):
+        self.files, self.device = sorted(files), device
+        self.systems = SBNDSource.systems if optical else ()
+        from helix.tpc.io_sbnd import SBNDEvents
+        self.n = len(SBNDEvents(self.files))
+
+    def __len__(self):
+        return self.n
+
+    def chain_config(self, overrides):
+        from helix.tpc.chain import make_config
+        return make_config(overrides)
+
+    def bind(self, chain):
+        pass
+
+    def optical_chain(self, overrides):
+        from helix.optical.codec import OpticalChain
+        return OpticalChain(overrides, device=self.device)
+
+    def events(self, indices, workers):
+        from helix.tpc.io_sbnd import loader
+        for ev in loader(self.files, workers=workers, indices=indices, optical_kinds=self.systems):
+            m = ev["meta"]
+            yield dict(ident=dict(run=str(m["run"]), source_file=Path(m["file"]).name, event=int(m["event"]),
+                                  subrun=int(m["subrun"]), time=float(m["time"])),
+                       readout=(ev["adc"], ev["pedestal"], ev["present"]),
+                       optical={s: ev[s] for s in self.systems})
+
+    def shard_attrs(self):
+        return dict(noise=None, provenance=None)
 
 
 if __name__ == "__main__":

@@ -9,42 +9,10 @@ CADENCE
 Applied at run time: a config writes ``"auto"`` and FMTrainer fills it from the run's own step
 count (``iters_per_epoch * epoch``), so no config carries a step count or a training-set size.
 
-WHY THIS IS A MODULE AND NOT THREE LINES IN A CONFIG
-----------------------------------------------------
-It was three lines in a config. Then it was three lines in TWO configs, because
-the eight-run config has a different ``N_TRAIN_EVENTS`` and therefore recomputes
-``STEPS``, and the cadences were copied along with it. Fixing one left the other
-shadowing it, which is how a fix gets applied and has no effect.
-
-WHAT WAS WRONG WITH THE OLD RULE
---------------------------------
-All three cadences were a FRACTION of ``STEPS`` with a small floor::
-
-    WARMUP     = max(100, 0.0040 * STEPS)
-    EVAL_EVERY = max( 50, 0.0099 * STEPS)
-    SAVE_EVERY = max( 50, 0.0020 * STEPS)
-
-and ``STEPS = n_train_events * epochs // batch_size`` SHRINKS as the batch grows.
-So every cadence tightened with batch size until the floors took over, inverting
-what each one is for. Over the eight-run corpus at 25 epochs:
-
-===== ========= ============ ==============
-  B       STEPS       warmup      save_freq
-===== ========= ============ ==============
-    4   938,993        3,756          1,878
-   16   234,748          939            469
-  128    29,343   100 (floor)            59
-  512     7,335   100 (floor)     50 (floor)
-===== ========= ============ ==============
-
-At B=512 that is 100 warmup steps at an 8x learning rate on a cold 12-block
-transformer, and a checkpoint every 50 steps -- about every 13 seconds, with all
-ranks barriered while rank 0 serially removes the previous one. A fraction of a
-batch-dependent quantity is not a cadence.
-
-Each quantity below is derived from the thing that actually determines it, and
-none of them depends on batch size except through the step budget they are
-capped by.
+Each cadence is derived from what determines it -- warmup from the width and the run's length
+(:func:`warmup_steps`), checkpoint spacing from the cost of a save against the cost of a step
+(:func:`save_every`) -- never as a fraction of a batch-dependent step count, which would tighten
+with the batch until the floors took over.
 
 muP
 ===
@@ -121,6 +89,51 @@ def save_every(steps, ckpt_seconds=CKPT_SECONDS, step_seconds=STEP_SECONDS, over
     # bound cost ends up producing nothing.
     ceiling = max(1, steps // MIN_SAVES)
     return min(max(floor, max(1, steps // target_count)), ceiling)
+
+
+# ---- batch-size scaling ----------------------------------------------------------------------
+#
+# The peak LR scales as sqrt(batch) (FMTrainer's ``scaled_lr``; the batch is the world size), and
+# the rest of the optimizer follows the batch too, so a run at another GPU count is the same
+# optimizer PER EVENT (hparams/LIT_REVIEW.md, 2026-12-03), for
+# kappa = world / lr_ref_world:
+#
+# * beta2 -> beta2 ** kappa: the second moment's half-life stays fixed in events (0.95 -> 0.987
+#   at kappa = 1/4). beta1 and eps are unchanged.
+# * weight_decay -> weight_decay * sqrt(kappa): lr * wd per step then scales as kappa, so the
+#   AdamW decay timescale is fixed in events (0.05 -> 0.025 at kappa = 1/4).
+# * every length -- warmup, checkpoint spacing -- is in events: a config's step count is at
+#   lr_ref_world ranks, and steps = events / world. (A run's length is in events already:
+#   epochs over ``data.train.n_events``, or an ``events`` budget; and so is a cooldown's.)
+# * a weight EMA, if one is ever added, would need rho -> rho ** kappa.
+#
+# At kappa = 1 every value is the config's. A config with ``lr_ref_world=None`` (an absolute LR:
+# the denoiser's) moves nothing.
+
+
+def sde_kappa(world, ref_world):
+    """``world / ref_world``: the batch relative to the one a config's hyperparameters are for."""
+    if not ref_world:
+        raise ValueError("the sde rule needs lr_ref_world: the batch the hyperparameters "
+                         "were set at")
+    return float(world) / float(ref_world)
+
+
+def sde_adamw(betas, eps, weight_decay, kappa):
+    """``(betas, eps, weight_decay)`` at ``kappa`` times the reference batch (the rule above):
+    beta1 and eps as given, beta2 ** kappa, weight_decay * sqrt(kappa)."""
+    b1, b2 = (float(b) for b in betas)
+    if not 0.0 <= b2 < 1.0:
+        raise ValueError(f"beta2={b2}: needs 0 <= beta2 < 1")
+    wd = None if weight_decay is None else float(weight_decay) * kappa ** 0.5
+    return (b1, b2 ** kappa), eps, wd
+
+
+def sde_steps(ref_steps, kappa):
+    """A length of ``ref_steps`` steps at the reference batch, in steps at ``kappa`` times it: the
+    same number of events. 0 stays 0; anything else is at least one step."""
+    ref_steps = int(ref_steps)
+    return 0 if ref_steps <= 0 else max(1, round(ref_steps / kappa))
 
 
 # ---- muP -------------------------------------------------------------------------------------

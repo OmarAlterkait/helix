@@ -131,11 +131,11 @@ def test_example_config_declares_the_custom_import():
 # than hardcoding means the test tracks pimm: a field added upstream shows up here
 # as a failure rather than as a launch-time surprise.
 #
-# The config is deliberately self-contained (no `_base_`), because `_base_` paths
-# resolve relative to the config file and inheriting pimm's default_runtime from a
-# config living in helix would need a brittle cross-repository relative path.
+# fm.py inherits pimm's default_runtime (an absolute `_base_` through HELIX_PIMM_ROOT) and
+# writes only what differs, so the names it defines are its own and the runtime's.
 
 TRAIN_PY = os.path.join(PIMM, "pimm/engines/train.py")
+RUNTIME_PY = os.path.join(PIMM, "configs/_base_/default_runtime.py")
 DEFAULTS_PY = os.path.join(PIMM, "pimm/engines/defaults.py")
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "configs", "pimm", "fm.py")
@@ -170,7 +170,7 @@ def _trainer_reads(path):
 @pimm_src
 def test_config_defines_everything_the_trainer_reads():
     required = _trainer_reads(TRAIN_PY) - DERIVED
-    have = _config_names(CONFIG)
+    have = _config_names(CONFIG) | _config_names(RUNTIME_PY)
     missing = sorted(required - have)
     assert not missing, (
         f"configs/pimm/fm.py is missing {missing}. pimm's Trainer "
@@ -204,25 +204,24 @@ def test_configs_are_world_size_free():
     on the submitting host as on the job."""
     for path in sorted(pathlib.Path(CONFIG).parent.glob("*.py")):
         src = path.read_text()
-        # read at load: the env var or a helper call. A declared ``required_world_size`` (checked by
-        # FMTrainer at run time, configs/pimm/ft_eval.py) is a constant, not a read.
+        # read at load: the env var or a helper call.
         assert "WORLD_SIZE" not in src and "world_size(" not in src, path.name
         tree = ast.parse(src)
         vals = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign)
                 for t in n.targets if isinstance(t, ast.Name)}
-        for key in ("batch_size", "batch_size_val", "batch_size_test"):
-            v = vals.get(key)
-            if path.name == "fm.py":
-                assert v is not None, f"fm.py does not set {key}"
-            assert v is None or (isinstance(v, ast.Constant) and v.value == 1), \
-                f"{path.name}: {key} must be 1 (one rank's batch) or inherited"
+        v = vals.get("batch_size")
+        if path.name == "fm.py":
+            assert v is not None, "fm.py does not set batch_size"
+        assert v is None or (isinstance(v, ast.Constant) and v.value == 1), \
+            f"{path.name}: batch_size must be 1 (one rank's batch) or inherited"
+        assert "batch_size_val" not in vals and "batch_size_test" not in vals, path.name   # pimm's None: 1 per rank
 
 
 def test_submit_appends_the_world_size_as_training_overrides():
     """scripts/submit.sh turns nodes x GPUs into the batch overrides, after `--`, last."""
     src = (pathlib.Path(CONFIG).parent.parent.parent / "scripts" / "submit.sh").read_text()
     assert "W=$((NN * NP))" in src
-    for key in ("batch_size=$W", "batch_size_val=$W", "batch_size_test=$W", "num_worker=$((W *"):
+    for key in ("batch_size=$W", "num_worker=$((W *"):
         assert key in src, key
     assert 'REST+=(-- "${BATCH[@]}")' in src and 'REST+=("${BATCH[@]}")' in src
 
@@ -246,23 +245,6 @@ def test_config_declares_the_custom_import():
     assert "allow_failed_imports=False" in src, (
         "a failed adapter import must be loud — otherwise the first symptom is "
         "'CoeffTokenize is not in the transforms registry'")
-
-
-@pimm_src
-def test_hooks_exclude_the_ones_that_do_not_fit():
-    """pimm's default hook list carries SemSegEvaluator, and MAEEvaluator is the
-    tempting reuse. Neither fits this model, and both are opt-in — so the config
-    must not quietly inherit or add them."""
-    src = pathlib.Path(CONFIG).read_text()
-    # AST, not substring: the module docstring explains WHY there is no _base_,
-    # and a text search happily matches that explanation.
-    assert "_base_" not in _config_names(CONFIG), (
-        "config gained a _base_; if it inherits pimm's default_runtime it also "
-        "inherits SemSegEvaluator in hooks")
-    hooks_src = src[src.index("hooks = ["):] if "hooks = [" in src else ""
-    for bad in ("SemSegEvaluator", "MAEEvaluator"):
-        assert bad not in hooks_src, f"{bad} does not fit the coeff FM"
-    assert "CheckpointSaver" in hooks_src, "a run with no checkpointing is a trap"
 
 
 def test_no_config_evaluates_during_training():
@@ -299,8 +281,8 @@ def test_categorical_head_from_scratch_needs_explicit_bins(tmp_path):
     torch = pytest.importorskip("torch")
     from helix.model import build_fm
 
-    m = build_fm(dict(n_slot=8, n_band=4, n_plane=6, d=32, blocks=1,
-                      dec_blocks=1, heads=4, n_bins=16))
+    m = build_fm(dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=1,
+                      dec_blocks=1, n_bins=16))
     # The buffer EXISTS (persistent, so it rides in the state_dict and a
     # checkpoint no longer needs a sidecar) but is unset — NaN, which cannot be
     # mistaken for data. Absence was the old contract; the sentinel is the new
@@ -398,25 +380,143 @@ def test_the_fm_variants_inherit_the_base_hooks():
 
 
 @pimm_required
-def test_init_warm_starts_from_a_runs_last_and_is_not_reread(tmp_path):
-    """``Coeff-FM``'s ``init`` loads an FM run's ``model/last`` into the freshly built model (the
-    cooldown's warm start, in place of pimm's weight=), and reading the warm-started run back
-    builds its architecture without touching ``init`` -- whose run may be gone by then."""
+def test_init_warm_starts_from_an_epoch_of_a_run_and_is_not_reread(tmp_path):
+    """``Coeff-FM``'s ``init`` (``<run>@epoch<k>`` / ``<run>@last``) loads that epoch's
+    ``iter_<N>.pth`` into a model of the init run's architecture (the cooldown's warm start, in
+    place of pimm's weight=); the branch point knows its step and events; a missing epoch or a bare
+    path is refused; and reading the warm-started run back builds its architecture without
+    touching ``init`` -- whose run may be gone by then."""
+    import json
     torch = pytest.importorskip("torch")
-    from test_eval import SMALL, _config, _same, _write_run
+    from test_eval import SMALL, _config, _model, _same, _write_run
 
     import helix.integrations.pimm  # noqa: F401
-    from helix.model.checkpoint import model_config
+    from helix.model.checkpoint import init_point, model_config
     from pimm.models.builder import MODELS
 
-    raw, ema = _write_run(tmp_path / "stable")
+    raw = _write_run(tmp_path / "stable")                      # iter_3.pth: epoch 1
+    c = json.load(open(tmp_path / "stable" / "resolved_config.json"))
+    json.dump(dict(c, epoch=2, batch_size=4), open(tmp_path / "stable" / "resolved_config.json", "w"))
+    later = _model(2)
+    torch.save({"state_dict": later.state_dict()}, tmp_path / "stable" / "model" / "iter_6.pth")
     bins = dict(edges=raw.bin_edges.clone())
-    m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=str(tmp_path / "stable"), **SMALL))
-    assert _same(m, raw) and not _same(m, ema)
+    p = init_point(f"{tmp_path / 'stable'}@epoch1")
+    assert (p.epoch, p.step, p.world, p.events) == (1, 3, 4, 12)
+    small = dict(SMALL, d=SMALL["d"] * 2)                       # this config's width yields to the run's
+    m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=f"{tmp_path / 'stable'}@epoch1", **small))
+    assert _same(m, raw) and not _same(m, later)
+    m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=f"{tmp_path / 'stable'}@last", **SMALL))
+    assert _same(m, later) and init_point(f"{tmp_path / 'stable'}@last").step == 6
+    with pytest.raises(FileNotFoundError, match="epochs saved"):
+        init_point(f"{tmp_path / 'stable'}@epoch3")
+    with pytest.raises(ValueError, match="@epoch"):
+        init_point(str(tmp_path / "stable"))
     cool = _config()
-    cool["model"]["init"] = str(tmp_path / "gone")
+    cool["model"]["init"] = str(tmp_path / "gone") + "@last"
     assert "init" not in model_config(cool)
     assert model_config(cool) == model_config(_config())
+
+
+def _fm_configs(tmp_path=None):
+    """``(fm, fm_cooldown)`` through pimm's own loader; with ``tmp_path``, each also dumped as pimm
+    writes ``config.py`` and read back (what a resumed link reads)."""
+    from pimm.utils.config import Config
+
+    from helix.paths import SiteError
+
+    d = pathlib.Path(CONFIG).parent
+    try:
+        cfgs = [Config.fromfile(str(d / f"{n}.py")) for n in ("fm", "fm_cooldown")]
+    except (SiteError, FileNotFoundError) as exc:
+        pytest.skip(f"config needs a root or corpus this site does not have: {exc}")
+    if tmp_path is not None:
+        out = []
+        for i, c in enumerate(cfgs):
+            c.dump(str(tmp_path / f"fm_{i}.py"))
+            out.append(Config.fromfile(str(tmp_path / f"fm_{i}.py")))
+        cfgs = out
+    return cfgs
+
+
+@pimm_required
+def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
+    """fm.py sets ``mask_ratio=(0.5, 0.95)`` in the CONFIG FILE (a ``key=value`` list override is
+    rewritten by the launcher; a config file is not). Through pimm's loader, through its
+    ``config.py`` dump and read-back, and through ``resolved_config.json`` (JSON: a list), the range
+    reaches build_fm as two numbers, in the stable config and its cooldown alike; the cooldown also
+    reads the stable run's tokenizer, masking and corpus, and starts from its own stable run."""
+    import json
+
+    from pimm.engines._train_utils import _to_plain_data
+
+    from helix.data.bins import reference_name
+    from helix.integrations.pimm.trainer import check_tokenizers
+    from helix.model import build_fm
+    from helix.model.checkpoint import tokenizer_config
+
+    small = dict(n_plane=6, n_bins=8, d=64, blocks=1, dec_blocks=1)
+    plain = lambda c: json.loads(json.dumps(_to_plain_data(c), default=str))
+    for cfgs in (_fm_configs(), _fm_configs(tmp_path)):
+        stable, cool = cfgs
+        for c in (stable, cool):
+            assert tuple(c.model["mask_ratio"]) == (0.5, 0.95)
+            m = build_fm(dict({k: tuple(v) if isinstance(v, list) else v for k, v in plain(c)["model"].items()
+                               if k not in ("type", "bins", "init")}, **small))
+            assert m.mask_ratio == (0.5, 0.95) and all(isinstance(x, float) for x in m.mask_ratio)
+            assert (m.mask_mode, m.plane_frac, m.block_scales) == ("block", 0.1, 3)
+            check_tokenizers(c.data, m)
+            assert tokenizer_config(plain(c)) == tokenizer_config(plain(stable))
+            assert tokenizer_config(plain(c)).tt == 32
+            tr = c.data["train"]
+            assert pathlib.Path(tr["data_root"]).name == "coeff_tpc_f3" and tr["split_role"] == "train"
+            assert dict(tr["holdout"]["fractions"]) == dict(train=0.95, val=0.03, probe=0.02)
+            assert pathlib.Path(c.model["bins"]).name == f"{reference_name()}.pt"
+        assert stable.epoch == 16 and cool.cooldown_frac == 0.2 and not cool.model.get("init")
+        assert pathlib.Path(stable.save_path).name == "fm" and pathlib.Path(cool.save_path).name == "fm_cooldown"
+
+
+@pimm_required
+def test_the_saver_keeps_one_checkpoint_per_epoch():
+    """fm.py's saver keeps ``iter_<N>.pth`` once per epoch (the cooldown branches start from them);
+    the variants take fm.py's hook list rather than restating it."""
+    from pimm.utils.config import Config
+
+    from helix.paths import SiteError
+
+    d = pathlib.Path(CONFIG).parent
+    try:
+        base = Config.fromfile(str(d / "fm.py"))
+    except (SiteError, FileNotFoundError) as exc:
+        pytest.skip(f"config needs a root or corpus this site does not have: {exc}")
+    assert [dict(h) for h in base.hooks if h["type"] == "CheckpointSaverIteration"] == [
+        dict(type="CheckpointSaverIteration", save_freq="epoch", save_iter_checkpoints=True)]
+    for n in ("fm_cooldown", "fm_smoke"):
+        assert "hooks" not in _config_names(d / f"{n}.py"), n
+
+
+@pimm_required
+@pytest.mark.parametrize("epochs,per_epoch", [(8, 5937), (1, 4750), (3, 7)])
+def test_save_freq_epoch_saves_once_per_epoch(epochs, per_epoch):
+    """FMTrainer resolves ``save_freq="epoch"`` to one epoch's steps (and ``"auto"`` as before),
+    so CheckpointSaverIteration's ``step % save_freq`` fires exactly at every epoch end."""
+    import logging
+    from types import SimpleNamespace
+
+    from pimm.utils.config import ConfigDict
+
+    from helix.integrations.pimm.trainer import FMTrainer
+    from helix.model import schedule
+
+    hooks = [dict(type="CheckpointSaverIteration", save_freq="epoch", save_iter_checkpoints=True),
+             dict(type="CheckpointSaverIteration", save_freq="auto")]
+    fake = SimpleNamespace(cfg=ConfigDict(dict(epoch=epochs, hooks=hooks, scheduler=dict(warmup=10))),
+                           model=SimpleNamespace(d=64, d_base=64), logger=logging.getLogger("t"),
+                           hooks=None, _total_steps=lambda: per_epoch * epochs)
+    FMTrainer._resolve_cadence(fake)
+    assert fake.cfg.hooks[0]["save_freq"] == per_epoch
+    assert fake.cfg.hooks[1]["save_freq"] == schedule.save_every(per_epoch * epochs)
+    fires = [s for s in range(1, per_epoch * epochs + 1) if s % fake.cfg.hooks[0]["save_freq"] == 0]
+    assert fires == [per_epoch * (k + 1) for k in range(epochs)]
 
 
 def test_training_runs_a_pinned_pimm():

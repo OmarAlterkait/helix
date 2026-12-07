@@ -3,7 +3,7 @@
   helix.core    — the coefficient shard codec, the wavelet transform, robust statistics
   helix.tpc     — the wire-plane chain (helix.tpc.chain.TPCChain): coherent noise removal and
                   wavelet threshold
-  helix.optical — optical waveforms (SBND PMT / X-ARAPUCA, goop): one codec, optical shards
+  helix.optical — optical waveforms (SBND PMT / X-ARAPUCA): one codec, optical shards
   helix.build   — any source's events through both into shards (python -m helix.build sim)
   helix.data    — the coeff corpus as a pimm-data family, its truth and its verifier
   helix.model   — the coefficient foundation model and its tokenizer

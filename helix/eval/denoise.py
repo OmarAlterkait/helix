@@ -1,10 +1,6 @@
 """The evaluation of a fine-tuned denoiser: detection (on the windows and per cell), charge, and
 the presence probability's calibration.
 
-The primary evaluation of a pretrained encoder is a fixed-budget FINE-TUNE (``configs/pimm/
-ft_eval.py``: the denoiser trained on 1,024 labelled events), scored here; the same protocol
-with ``model.freeze_encoder=True`` is the frozen diagnostic. One scoring path for both.
-
 The metric needs only a predictor, ``predict(event, keys) -> (y, logit[, q_mean[, y_sd]])`` per
 fine-cell key: ``y`` the point estimate of ``log1p(q / Q0)`` given charge, ``logit`` the presence
 log-odds, ``q_mean`` the MEAN charge (e-) given charge (default ``Q0 expm1(y)``) and ``y_sd`` the
@@ -13,7 +9,7 @@ predictive width of y given charge (default NaN). A cell no token covers is ``y 
 (``configs/pimm/denoise.py``).
 
 Definitions. ``q`` is a cell's truth charge (e-); a cell is CHARGED when ``q > presence_q`` (the
-training's presence label, 25 e-; the simulation's own per-sample cut on d1m); ``p =
+run's head threshold ``support_min_q``, 25 e-: the training's presence label); ``p =
 sigmoid(logit)``. Per cell, two charge estimates and one comparison:
 
   call        ``q_call = Q0 expm1(y)`` where ``p > CALL_P`` (0.5, the presence decision), else 0:
@@ -25,9 +21,9 @@ sigmoid(logit)``. Per cell, two charge estimates and one comparison:
   log ratio   ``log(max(pred, F) / max(q, F))``, ``F = presence_q``: a charge at or below the
               label's own zero counts as it, so a miss and a false call are finite
 
-The NATURAL COVERED CELLS are every fine cell inside a token's footprint (:func:`covered_cells`);
-6.5% of them are charged on d1m. They are represented by every charged covered cell (weight 1)
-and a uniform sample of ``empty_frac`` of the others (weight ``1 / empty_frac``, drawn with
+The NATURAL COVERED CELLS are every fine cell inside a token's footprint (:func:`covered_cells`).
+They are represented by every charged covered cell (weight 1) and a uniform sample of
+:data:`EMPTY_FRAC` of the others (weight ``1 / EMPTY_FRAC``, drawn with
 ``[seed, event, 1]``). No window selection enters a per-cell number.
 
 Detection
@@ -75,8 +71,8 @@ windows, the per-cell detection and the closure; the charge tables are point val
 
 ``dump_cells``: a directory each event's per-cell outputs are written to (:meth:`Denoise.dump`).
 
-The truth: cells-3 ``q`` is the hits file's electrons, cut per sample by the simulation (25 e- on
-d1m); the output records the cut (``truth`` in :func:`helix.eval.evaluate`'s JSON). One noise
+The truth: the cells record's ``q`` is the hits file's electrons, cut per sample by the
+simulation (JAXTPC's 10 e- on f3); the output records the cut (``truth`` in :func:`helix.eval.evaluate`'s JSON). One noise
 realisation per event, the corpus's own, as on real data: nothing is redrawn.
 """
 
@@ -87,16 +83,14 @@ import os
 import numpy as np
 
 from helix.core.xp import namespace
-from helix.data.cells import Q0, Grid, fkey, unkey
-from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, covering_tokens
+from helix.data.cells import Q0, Grid, unkey
+from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, covering_tokens, footprint_cells
 from helix.eval.events import HEADLINE, LEVEL, PAD, SECONDARY, VIEWS, Scored, amplitude, bootstrap, cell_charge
 
 #: Truth-charge bins of the diagnostic (e-), from the presence label; the last is open.
 TRUTH_BINS = (25.0, 1e3, 4e3, 16e3, 64e3, 256e3, np.inf)
 #: Bins of the CALLED charge (e-) of the charge accuracy, from the presence label; the last is open.
 PRED_BINS = (25.0, 100.0, 500.0, 1e3, 2e3, 4e3, 16e3, 64e3, np.inf)
-#: The presence label's charge (e-): ``q > PRESENCE_Q``, the denoiser's training definition.
-PRESENCE_Q = 25.0
 #: The presence decision: a cell is called charged when ``p > CALL_P``.
 CALL_P = 0.5
 #: The share of the uncharged covered cells sampled per event (each weighted by its inverse).
@@ -181,39 +175,6 @@ def covered_cells(ev, cfg):
     return namespace(ck).numpy(footprint_cells(ck, ev.band_lengths, cfg, ev.grid))
 
 
-def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
-    """Every fine cell (on ``grid``) of a token's footprint in its band -- the token's wires, and
-    the ticks its taus round from, within one cell -- for which
-    :func:`helix.model.cells_join.covering_tokens` (``cell_inputs``' own lookup) finds a token;
-    sorted, unique. ``cell_key``: the tokens' keys, numpy or a tensor (answered in kind,
-    :mod:`helix.core.xp`). A cell beyond every footprint (before or past the readout, which
-    ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell. ``tokens``: the
-    footprints of these tokens (keys) only; a cell is still covered by any token of ``cell_key``."""
-    from helix.model.tokenize import tick_of_tau, unpack_cell_key
-    xp = namespace(cell_key)
-    g, b, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
-    if not xp.size(g):
-        return xp.full(0, 0, xp.int64)
-    grid = Grid(*grid)
-    FW, FT = grid.fw, grid.ft
-    nwc = -(-cfg.pw // FW)
-    cand = []
-    for band in xp.numpy(xp.unique(b)).tolist():
-        s = b == band
-        gg = g[s]
-        lo = tick_of_tau(xp.astype(tb[s] * cfg.pt, xp.float64) - 0.5, gg, xp.full(tuple(gg.shape), band, xp.int64), cfg)
-        nt = int(np.ceil(cfg.pt * (1 << int(cfg.lev[band])) / FT)) + 3      # the span, +-1 cell
-        ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
-        fw0 = wb[s] * cfg.pw // FW
-        cand.append(fkey(gg[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],
-                         ft0[:, None, None] + xp.arange(nt)[None, None, :]).reshape(-1))
-    cand = xp.unique(xp.concat(cand))
-    step = 4_000_000                                  # bounds covering_tokens' temporaries
-    keep = xp.concat([(covering_tokens(cand[i:i + step], cell_key, band_lengths, cfg, grid) >= 0).any(1)
-                      for i in range(0, xp.size(cand), step)])
-    return cand[keep]
-
-
 def activity_class(keys, pos_keys, grid, near=None):
     """Per cell of ``keys`` (on ``grid``): 0 if it is one of ``pos_keys`` (the charged cells),
     else its distance stratum to the nearest of them on its plane -- 1 ``adjacent`` (within one
@@ -244,6 +205,74 @@ def activity_class(keys, pos_keys, grid, near=None):
             return S[i + a + 1, j + b + 1] - S[i - a, j + b + 1] - S[i + a + 1, j - b] + S[i - a, j - b]
         out[m] = np.where(occ[i, j] > 0, 0, np.where(box(1, 1) > 0, 1, np.where(box(rw, rt) > 0, 2, 3)))
     return out
+
+
+def view_of(keys):
+    """The view (0 U, 1 V, 2 Y) of each cell key."""
+    return (unkey(np.asarray(keys, np.int64))[0] % 3).astype(np.int64)
+
+
+def natural_cells(ev, cfg, seed, presence_q, empty_frac=EMPTY_FRAC):
+    """The natural covered cells of an event as the per-cell numbers sample them (module
+    docstring): ``(K, ck, cq, cov, sk, scls)`` -- every covered cell (:func:`covered_cells`), the
+    charged cells (``q > presence_q``) and their charge, which of those are covered, the uniform
+    sample of ``empty_frac`` of the uncharged covered cells (drawn with ``[seed, event, 1]``) and
+    its distance strata (:func:`activity_class`)."""
+    K = covered_cells(ev, cfg)
+    keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
+    pos = q > presence_q
+    ck, cq = keys[pos], q[pos]
+    ek = K[~np.isin(K, ck)]
+    sk = ek[np.random.default_rng([seed, ev.index, 1]).random(len(ek)) < empty_frac]
+    return K, ck, cq, np.isin(ck, K), sk, activity_class(sk, ck, ev.grid)
+
+
+def detection_hist(cview, clg, sview, scls, slg, empty_frac):
+    """One event's log-odds histograms, ``(3 views, 1 + len(STRATA), bins)`` float32: row 0 the
+    covered charged cells (log-odds ``clg``, views ``cview``, weight 1), then each distance stratum
+    of the sampled uncharged ones (``slg``, ``sview``, ``scls``; weight ``1 / empty_frac``)."""
+    nb, ns = len(LOGIT_CENTERS), 1 + len(STRATA)
+    H = np.bincount((np.asarray(cview) * ns) * nb + np.searchsorted(LOGIT_EDGES, clg, side="right"),
+                    minlength=3 * ns * nb).astype(np.float64)
+    H += np.bincount((np.asarray(sview) * ns + scls) * nb + np.searchsorted(LOGIT_EDGES, slg, side="right"),
+                     minlength=3 * ns * nb) / empty_frac
+    return H.reshape(3, ns, nb).astype(np.float32)
+
+
+#: The per-cell numbers' groups: pooled over views, then each view; and their key suffix.
+GROUPS = (("all", None),) + tuple((VIEWS[v], v) for v in range(3))
+
+
+def _sfx(name):
+    return "" if name == "all" else f"_{name}"
+
+
+def _pick(a, v):
+    return a.sum(0) if v is None else a[v]
+
+
+def detection_ap(h):
+    """The per-cell average precisions of summed histograms ``h`` (:func:`detection_hist`):
+    ``ap`` (against every uncharged cell) and ``ap_<stratum>``, pooled and per view."""
+    r = {}
+    for name, v in GROUPS:
+        hv, t = _pick(h, v), _sfx(name)
+        r[f"ap{t}"] = average_precision(hv[0], hv[1:].sum(0))
+        for j, st in enumerate(STRATA):
+            r[f"ap_{st}{t}"] = average_precision(hv[0], hv[1 + j])
+    return r
+
+
+def prevalence(h):
+    """The AP of an uninformative score for each :func:`detection_ap` key, ``prevalence...``."""
+    r = {}
+    for name, v in GROUPS:
+        hv, t = _pick(h, v), _sfx(name)
+        P = hv[0].sum()
+        r[f"prevalence{t}"] = _ratio(P, P + hv[1:].sum())
+        for j, st in enumerate(STRATA):
+            r[f"prevalence_{st}{t}"] = _ratio(P, P + hv[1 + j].sum())
+    return r
 
 
 def wsummary(x, w=None):
@@ -325,21 +354,20 @@ def head_charge(head, out):
 def head_chunk(head, batch, device, frac=0.5):
     """Cells per :class:`helix.model.denoise.CellDecoder` call with cells grouped by neighbourhood
     (its ``group``): ``frac`` of the device's free memory (2 GiB on a CPU) over a cell's peak
-    footprint in its forward -- its covering tokens' raw inputs, 3 x n_bands x 2 n_slot fp32; each
-    block's attention scores in their four precisions, 12 bytes x heads x (n_bands n_nbr + 1); and
+    footprint in its forward -- its covering token's raw inputs, 3 x 2 n_slot fp32; each
+    block's attention scores in their four precisions, 12 bytes x heads x (n_nbr + 1); and
     its residual stream and MLP, 16 x proj fp32 -- plus 2 KiB for its inputs, their construction and
     its share of its group's keys and values."""
     import torch
     L, P = head.pos.shape
-    per_cell = 12 * head.heads * L + 64 * P + 24 * head.n_bands * batch["inp"].shape[1] + 2048
+    per_cell = 12 * head.heads * L + 64 * P + 24 * batch["inp"].shape[1] + 2048
     free = torch.cuda.mem_get_info(device)[0] if torch.device(device).type == "cuda" else 2 ** 31
     return max(1, int(frac * free) // per_cell)
 
 
-def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
+def load_denoiser(path, device=None, *, fm=None, chunk=None):
     """``(predict, tokenizer)`` from a denoiser run (``configs/pimm/denoise.py``): its run
-    directory -- ``weights`` ``"last"`` (the end of the fixed budget, default) or ``"best"`` (the
-    lowest validation loss) -- or one checkpoint in it (:func:`helix.model.checkpoint.load_run`;
+    directory (its ``model/last``, the end of the fixed budget) or one checkpoint in it (:func:`helix.model.checkpoint.load_run`;
     ``fm`` relocates its FM run). ``predict(ev, keys) -> (y, logit, q_mean, y_sd)`` (module
     docstring); the event is encoded once (:meth:`helix.eval.events.Event.features`, cached for
     this encoder) however many calls read it. ``predict.provenance`` is that run's,
@@ -349,12 +377,14 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
     and ``cell_neighbors`` once per neighbourhood, ``cell_groups``) are built on the model's device
     and the head runs over them ``chunk`` cells at a time, default :func:`head_chunk` (sized to the
     device's free memory), each neighbourhood's keys and values built once per chunk; one copy
-    back."""
+    back. One column (band 0's, the head's: :mod:`helix.model.cells_join`), and a
+    cell is covered when any band's column finds a token, as :func:`footprint_cells` (the cells
+    ``DenoiseBlocks`` trains on) has it."""
     import torch
-    from helix.eval.recon import autocast
+    from helix.eval.events import autocast
     from helix.model.checkpoint import load_run
 
-    run = load_run(path, weights, device=device, fm=fm)
+    run = load_run(path, device=device, fm=fm)
     model, cfg = run.model, run.tokenizer
     if not hasattr(model, "head"):
         raise ValueError(f"{path}: not a denoiser run (model type {run.config['model'].get('type')!r})")
@@ -372,13 +402,13 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
         step = chunk or head_chunk(model.head, ev.batch, dev)
         for s in range(0, n, step):
             k = keys[s:s + step]
-            idx, aux = cell_inputs(k, ck, ev.band_lengths, cfg, grid)
-            ok = (idx >= 0).any(1)
+            idx, aux = cell_inputs(k, ck, ev.band_lengths, cfg, grid, one=True)
+            ok = (covering_tokens(k, ck, ev.band_lengths, cfg, grid) >= 0).any(1)   # any band's column
             if not bool(ok.any()):
                 continue
             at = s + torch.nonzero(ok).squeeze(1)
-            rep, group = cell_groups(k[ok], ev.band_lengths, cfg, grid)
-            nbr = cell_neighbors(k[ok][rep], ck, ev.band_lengths, cfg, grid)     # one per neighbourhood
+            rep, group = cell_groups(k[ok], ev.band_lengths, cfg, grid, one=True)
+            nbr = cell_neighbors(k[ok][rep], ck, ev.band_lengths, cfg, grid, one=True)   # one per neighbourhood
             feats = ev.features(model.fm)                            # what DenoiseModel.outputs encodes
             with torch.no_grad(), autocast(dev):
                 out = model.head(feats, idx[ok], aux[ok], nbr, ev.batch, group=group)
@@ -391,69 +421,6 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
     return predict, cfg
 
 
-def sub_cells(keys, coarse, fine):
-    """``(n, m)``: the keys, on the ``fine`` grid, of the ``m`` sub-cells of each cell of ``keys``
-    (on the ``coarse`` grid, each side a multiple of ``fine``'s), wire-major."""
-    coarse, fine = Grid(*coarse), Grid(*fine)
-    if coarse.fw % fine.fw or coarse.ft % fine.ft:
-        raise ValueError(f"a {coarse} cell is not a whole number of {fine} cells")
-    nw, nt = coarse.fw // fine.fw, coarse.ft // fine.ft
-    g, w, t = unkey(np.asarray(keys, np.int64))
-    i, j = np.meshgrid(np.arange(nw), np.arange(nt), indexing="ij")
-    return fkey(g[:, None], w[:, None] * nw + i.ravel()[None], t[:, None] * nt + j.ravel()[None])
-
-
-def _log_sigmoid(x):
-    return -np.logaddexp(0.0, -x)
-
-
-def coarsen(predict, fine):
-    """A predictor on a truth grid coarser than ``fine``, the grid ``predict`` was trained on (its
-    run's truth): each cell's prediction is aggregated from its sub-cells' (:func:`sub_cells`),
-    treating them as independent given the event --
-
-      presence  noisy-OR, ``P = 1 - prod(1 - p_i)``, returned as its log-odds (exact at any p_i)
-      q_mean    the mean of the summed charge given the cell is charged, ``sum p_i q_mean_i / P``
-      y         the same with each sub-cell's point charge ``Q0 expm1(y_i)``, as ``log1p(. / Q0)``
-      y_sd      NaN (the sum has no width here)
-
-    so the cell's expected charge ``P q_mean`` is its sub-cells' summed expected charge, and the
-    closure is the fine predictor's. A sub-cell no token covers is ``p_i = 0``; a cell none of
-    whose sub-cells is covered is uncovered (``y = 0``, :data:`UNCOVERED_LOGIT`). On ``fine``
-    itself it is ``predict``."""
-    fine = Grid(*fine)
-
-    def coarse(ev, keys, grid=None):
-        grid = ev.grid if grid is None else Grid(*grid)
-        keys = np.asarray(keys, np.int64)
-        if grid == fine:
-            return predict(ev, keys, grid=fine)
-        sk = sub_cells(keys, grid, fine)
-        n, m = sk.shape
-        r = predict(ev, sk.ravel(), grid=fine)
-        y, lg, qm = (np.asarray(r[i], np.float64).reshape(n, m) for i in range(3))
-        cov = lg > UNCOVERED_LOGIT
-        anyc = cov.any(1)
-        lp = np.where(cov, _log_sigmoid(lg), -np.inf)               # log p_i
-        s = np.where(cov, _log_sigmoid(-lg), 0.0).sum(1)            # log(1 - P) = sum log(1 - p_i)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            # log P: log(-expm1(s)); where 1 - P rounds to 1, log(sum p_i), its limit
-            logp = np.where(s < 0, np.log(-np.expm1(np.minimum(s, -1e-300))), np.logaddexp.reduce(lp, 1))
-            w = np.where(cov, np.exp(lp - logp[:, None]), 0.0)     # p_i / P
-        w = np.where(anyc[:, None], w, 0.0)
-        qp = Q0 * np.expm1(np.maximum(y, 0.0))
-        out_y = np.where(anyc, np.log1p((w * qp).sum(1) / Q0), 0.0).astype(np.float32)
-        out_l = np.where(anyc, logp - s, UNCOVERED_LOGIT).astype(np.float32)
-        out_q = np.where(anyc, (w * qm).sum(1), 0.0)
-        return out_y, out_l, out_q, np.full(n, np.nan)
-
-    for k in ("provenance", "run"):
-        if hasattr(predict, k):
-            setattr(coarse, k, getattr(predict, k))
-    coarse.grid = fine
-    return coarse
-
-
 class Denoise:
     """The denoiser's metric (module docstring): detection on the windows (``presence``,
     ``amplitude``, ``headline``) and ``cells`` -- per-cell detection, charge, closure and the
@@ -463,10 +430,7 @@ class Denoise:
     def __init__(self, ctx):
         self.ctx = ctx
         self.scored = Scored()
-        self.presence_q = float(getattr(ctx, "presence_q", PRESENCE_Q))
-        self.empty_frac = float(getattr(ctx, "empty_frac", EMPTY_FRAC))
-        if not 0 < self.empty_frac <= 1:
-            raise ValueError(f"empty_frac={self.empty_frac}: a share of the uncharged cells, in (0, 1]")
+        self.presence_q, self.empty_frac = float(ctx.presence_q), EMPTY_FRAC
         self.dump_dir = getattr(ctx, "dump_cells", None)
         if self.dump_dir:
             os.makedirs(self.dump_dir, exist_ok=True)
@@ -494,11 +458,9 @@ class Denoise:
         win = self._predict(ev, tr["wkey"])
         self.scored.add(ev, tr, {"presence": win[1], "amplitude": amplitude(ev, tr["wkey"])})
 
-        K = covered_cells(ev, cfg)
+        K, ck, cq, cov, sk, scls = natural_cells(ev, cfg, c.seed, pq, f)
         keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
-        pos = q > pq
-        ck, cq = keys[pos], q[pos]
-        cov, kept = np.isin(ck, K), np.isin(ck, ev.coeff_cells)
+        kept = np.isin(ck, ev.coeff_amp[0])
         y, lg = np.zeros(len(ck), np.float32), np.full(len(ck), UNCOVERED_LOGIT, np.float32)
         qm, sd = np.zeros(len(ck)), np.full(len(ck), np.nan)
         if cov.any():
@@ -507,23 +469,13 @@ class Denoise:
         qp = np.where(cov, Q0 * np.expm1(np.maximum(y.astype(np.float64), 0)), 0.0)
         qm = np.where(cov, qm, 0.0)
         called = cov & (p > CALL_P)
-        cview = (unkey(ck)[0] % 3).astype(np.int64)
+        cview = view_of(ck)
 
-        # a uniform sample of the covered cells without charge
-        ek = K[~np.isin(K, ck)]
-        sk = ek[np.random.default_rng([c.seed, ev.index, 1]).random(len(ek)) < f]
         sy, sl, sqm, ssd = self._predict(ev, sk)
         sq, sp = cell_charge(ev.cells, sk), sigmoid(sl)
-        scls = activity_class(sk, ck, ev.grid)
-        sview = (unkey(sk)[0] % 3).astype(np.int64)
+        sview = view_of(sk)
         sqp = Q0 * np.expm1(np.maximum(sy.astype(np.float64), 0))
-
-        nb, ns = len(LOGIT_CENTERS), 1 + len(STRATA)
-        H = np.bincount((cview[cov] * ns) * nb + np.searchsorted(LOGIT_EDGES, lg[cov], side="right"),
-                        minlength=3 * ns * nb).astype(np.float64)
-        H += np.bincount((sview * ns + scls) * nb + np.searchsorted(LOGIT_EDGES, sl, side="right"),
-                         minlength=3 * ns * nb) / f
-        self.hist.append(H.reshape(3, ns, nb).astype(np.float32))
+        self.hist.append(detection_hist(cview[cov], lg[cov], sview, scls, sl, f))
 
         bc = lambda v, x: np.bincount(v, x, 3)                                    # noqa: E731
         self.sums.append(np.stack([bc(unkey(keys)[0] % 3, q), bc(cview, p * qm), bc(sview, sp * sqm) / f], 1))
@@ -561,7 +513,7 @@ class Denoise:
         fl = np.zeros(len(key), np.uint8)
         fl[:len(ck)] |= F_CHARGED
         fl[np.isin(key, K)] |= F_COVERED
-        fl[np.isin(key, np.asarray(ev.coeff_cells, np.int64))] |= F_KEPT
+        fl[np.isin(key, np.asarray(ev.coeff_amp[0], np.int64))] |= F_KEPT
         fl[np.isin(key, wk)] |= F_WINDOW
         fl[len(ck):len(ck) + len(sk)] |= F_SAMPLED
         w = np.concatenate([cov.astype(np.float32), np.full(len(sk), 1.0 / self.empty_frac, np.float32),
@@ -585,19 +537,13 @@ class Denoise:
         out["_windows"] = self.scored.windows()          # popped by the CLI into <out>.windows.npz
         H = np.stack(self.hist).astype(np.float64)       # (events, 3, 1 + strata, bins)
         S = np.stack(self.sums)                          # (events, 3, 3)
-        groups = [("all", None)] + [(VIEWS[v], v) for v in range(3)]
-        sfx = lambda name: "" if name == "all" else f"_{name}"                   # noqa: E731
-        pick = lambda a, v: a.sum(0) if v is None else a[v]                       # noqa: E731
 
         def stat(m):
             m = np.asarray(m, np.float64)
             h, s = np.tensordot(m, H, 1), np.tensordot(m, S, 1)
-            r = {}
-            for name, v in groups:
-                hv, sv, t = pick(h, v), pick(s, v), sfx(name)
-                r[f"ap{t}"] = average_precision(hv[0], hv[1:].sum(0))
-                for j, st in enumerate(STRATA):
-                    r[f"ap_{st}{t}"] = average_precision(hv[0], hv[1 + j])
+            r = detection_ap(h)
+            for name, v in GROUPS:
+                hv, sv, t = _pick(h, v), _pick(s, v), _sfx(name)
                 r[f"ece{t}"] = hist_calibration(hv[0], hv[1:].sum(0))["ece"]
                 r[f"closure{t}"] = _ratio(sv[1] + sv[2], sv[0])
                 r[f"closure_on_empty{t}"] = _ratio(sv[2], sv[0])
@@ -605,116 +551,21 @@ class Denoise:
 
         b = bootstrap(stat, len(H), c.n_boot, c.seed, level=level)
         tot = H.sum(0)
-        det = {k: v for k, v in b.items() if k.startswith("ap")}
-        for name, v in groups:
-            hv, t = pick(tot, v), sfx(name)
-            P = hv[0].sum()
-            det[f"prevalence{t}"] = _ratio(P, P + hv[1:].sum())
-            for j, st in enumerate(STRATA):
-                det[f"prevalence_{st}{t}"] = _ratio(P, P + hv[1 + j].sum())
+        det = dict({k: v for k, v in b.items() if k.startswith("ap")}, **prevalence(tot))
 
         calib = dict(population="natural covered cells, importance-weighted",
-                     raw={name: hist_calibration(pick(tot, v)[0], pick(tot, v)[1:].sum(0)) for name, v in groups},
-                     ece={name: b[f"ece{sfx(name)}"] for name, _ in groups})
+                     raw={name: hist_calibration(_pick(tot, v)[0], _pick(tot, v)[1:].sum(0)) for name, v in GROUPS},
+                     ece={name: b[f"ece{_sfx(name)}"] for name, _ in GROUPS})
 
         chg = {k: np.concatenate(v) for k, v in self.chg.items()}
         emp = {k: np.concatenate(v) for k, v in self.emp.items()}
         charge = charge_tables(chg, emp, 1.0 / self.empty_frac, self.presence_q)
-        for name, _ in groups:
-            t = sfx(name)
+        for name, _ in GROUPS:
+            t = _sfx(name)
             charge[name]["closure"] = dict(pooled=b[f"closure{t}"], on_empty=b[f"closure_on_empty{t}"])
         out["cells"] = dict(n_events=len(H), n_charged=int(len(chg["q"])), presence_q=self.presence_q,
                             q_floor=self.presence_q, call_p=CALL_P, empty_frac=self.empty_frac,
                             level=level,
                             frac_uncovered=charge["all"]["frac_uncovered"],
                             detection=det, calibration=calib, charge=charge)
-        return out
-
-
-#: A bright parent of the sub-cell score: its truth charge (e-) at least this (the 2026-11 share
-#: review's selection, /pscratch/sd/o/oalter/helix_work/decide/denoise/share_probe.py).
-BRIGHT_Q = 5000.0
-
-
-class SubCell:
-    """How a fine-grid denoiser shares a coarse cell's charge over its sub-cells, against spreading
-    a coarse-grid denoiser's charge evenly over them.
-
-    Events carry the FINE truth (``ev.grid``, the ``fine`` predictor's grid); each fine cell's
-    parent is its cell on ``coarse`` (the coarse predictor's grid), with the summed truth charge
-    (:func:`helix.data.cells.aggregate`'s rule). Scored: every OCCUPIED sub-cell (q >
-    ``presence_q``) of every BRIGHT parent (q >= ``bright_q``) that the coarse predictor covers.
-    Per sub-cell, with ``pred`` floored at 1 e- as in that review::
-
-        err = |log(max(pred, 1) / q)|
-        fine         pred = Q0 expm1(y), the fine predictor's charge given presence
-        even         pred = Q0 expm1(y_parent) / m, the coarse predictor's spread over its m sub-cells
-        even_truth   pred = q_parent / m: the even spread of the TRUE parent charge (its floor)
-
-    ``result()``: per view and pooled, ``n`` and each arm's median ``err`` ([point, lo, hi] over an
-    event bootstrap), and ``even_over_fine`` = median even / median fine. Also the fine
-    predictor's ``frac_called`` (p > :data:`CALL_P`) on the scored sub-cells."""
-    ARMS = ("fine", "even", "even_truth")
-
-    def __init__(self, fine, coarse, coarse_grid, *, bright_q=BRIGHT_Q, presence_q=PRESENCE_Q, n_boot=200,
-                 seed=0, level=LEVEL):
-        self.fine, self.coarse, self.coarse_grid = fine, coarse, Grid(*coarse_grid)
-        self.bright_q, self.presence_q = float(bright_q), float(presence_q)
-        self.n_boot, self.seed, self.level = int(n_boot), int(seed), float(level)
-        self.rows = dict(ev=[], view=[], called=[], **{a: [] for a in self.ARMS})
-
-    def add(self, ev):
-        G, fg = self.coarse_grid, ev.grid
-        m = sub_cells(np.zeros(1, np.int64), G, fg).shape[1]
-        keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
-        g, w, t = unkey(keys)
-        par = fkey(g, w // (G.fw // fg.fw), t // (G.ft // fg.ft))
-        up, inv = np.unique(par, return_inverse=True)
-        inv = inv.ravel()
-        qpar = np.bincount(inv, q, len(up))
-        bright = np.nonzero(qpar >= self.bright_q)[0]
-        yc, lc = self.coarse(ev, up[bright], grid=G)[:2]
-        ok = np.zeros(len(up), bool)
-        ok[bright[np.asarray(lc) > UNCOVERED_LOGIT]] = True
-        even = np.zeros(len(up))
-        even[bright] = Q0 * np.expm1(np.maximum(np.asarray(yc, np.float64), 0)) / m
-        occ = (q > self.presence_q) & ok[inv]
-        if not occ.any():
-            return
-        yf, lf = self.fine(ev, keys[occ], grid=fg)[:2]
-        qo, po = q[occ], inv[occ]
-        err = lambda pred: np.abs(np.log(np.maximum(pred, 1.0) / qo)).astype(np.float32)   # noqa: E731
-        r = self.rows
-        r["fine"].append(err(Q0 * np.expm1(np.maximum(np.asarray(yf, np.float64), 0))))
-        r["even"].append(err(even[po]))
-        r["even_truth"].append(err(qpar[po] / m))
-        r["called"].append(sigmoid(np.asarray(lf, np.float64)) > CALL_P)
-        r["view"].append((g[occ] % 3).astype(np.uint8))
-        r["ev"].append(np.full(int(occ.sum()), ev.index, np.int64))
-
-    def result(self):
-        r = {k: np.concatenate(v) if v else np.zeros(0) for k, v in self.rows.items()}
-        evs, ev = np.unique(r["ev"].astype(np.int64), return_inverse=True)
-        out = dict(bright_q=self.bright_q, presence_q=self.presence_q, coarse_grid=str(self.coarse_grid),
-                   n_events=int(len(evs)), level=self.level)
-        if not len(evs):
-            return out
-        for name, v in [("all", None)] + [(VIEWS[j], j) for j in range(3)]:
-            sel = np.ones(len(ev), bool) if v is None else r["view"] == v
-            srt = {}
-            for a in self.ARMS:                                     # each arm's errors sorted, with their events
-                o = np.argsort(r[a][sel], kind="stable")
-                srt[a] = (r[a][sel][o], ev[sel][o])
-
-            def stat(mult, srt=srt):
-                res = {}
-                for a, (x, e) in srt.items():                       # the event-weighted median
-                    cw = np.cumsum(mult[e])
-                    res[a] = float(x[min(np.searchsorted(cw, 0.5 * cw[-1]), len(x) - 1)]) \
-                        if len(x) and cw[-1] > 0 else float("nan")
-                res["even_over_fine"] = res["even"] / res["fine"] if res["fine"] > 0 else float("nan")
-                return res
-            b = bootstrap(stat, len(evs), self.n_boot, self.seed, level=self.level)
-            out[name] = dict(n=int(sel.sum()), frac_called=_ratio(r["called"][sel].sum(), sel.sum()),
-                             median_abs_log_err={a: b[a] for a in self.ARMS}, even_over_fine=b["even_over_fine"])
         return out

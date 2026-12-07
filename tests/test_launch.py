@@ -52,6 +52,33 @@ def test_every_shell_script_parses(script):
     assert r.returncode == 0, r.stderr
 
 
+def test_interactive_flags_from_the_environment_are_a_list(env):
+    """``helix_env.sh`` exports ``interactive_flags`` as one comma string; read back it is the list."""
+    code = "from helix import paths; print(paths.container('interactive_flags')); paths.report()"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=H,
+                       env=dict(env, PYTHONPATH=str(H), HELIX_CONTAINER_INTERACTIVE_FLAGS="--gpu,--mpi"))
+    assert r.stdout.splitlines()[0] == "['--gpu', '--mpi']", r.stderr
+    assert any(l.strip().startswith("interactive:") and l.endswith("--gpu --mpi") for l in r.stdout.splitlines())
+
+
+@pytest.mark.parametrize("runtime", ["podman-hpc", "apptainer", "shifter", "none"])
+def test_helix_run_keeps_the_callers_pythonpath_after_the_checkouts(tmp_path, env, runtime):
+    """Under every runtime the job's PYTHONPATH is the checkouts, then the caller's: a pimm-data
+    working tree (``PYTHONPATH=<pimm-data>/src``) is imported ahead of the image's copy."""
+    out = tmp_path / "pp"
+    show = f'for a in "$@"; do case "$a" in PYTHONPATH=*) echo "${{a#PYTHONPATH=}}" > {out};; esac; done\n' \
+           f'[ -s {out} ] || echo "$PYTHONPATH" > {out}\n'
+    for rt in ("podman-hpc", "apptainer", "shifter"):
+        _stub(tmp_path / "bin" / rt, show)
+    cmd = _stub(tmp_path / "bin" / "showpp", f'echo "$PYTHONPATH" > {out}\n')
+    r = subprocess.run([str(H / "scripts" / "helix_run.sh"), cmd], capture_output=True, text=True,
+                       env=dict(env, HELIX_CONTAINER_RUNTIME=runtime, HELIX_INTERACTIVE="0",
+                                HELIX_ROOT=str(H), PYTHONPATH="/work/pimm-data/src"))
+    assert r.returncode == 0, r.stderr
+    pp = out.read_text().strip().split(":")
+    assert pp[-1] == "/work/pimm-data/src" and str(H) in pp[:-1]
+
+
 def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
     """plan -> build -> task, through helix_env.sh and helix_run.sh: a task file per sensor file,
     the array jobs cover every task exactly once when the plan is longer than one array, and an
@@ -95,9 +122,20 @@ def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
     assert a[a.index("--norm-sigma") + 1] == str(out / "_calib" / "norm_sigma_global.npy")
 
 
-@pytest.mark.parametrize("study", sorted(p.name for p in (H / "configs" / "sweeps").glob("*.yaml")))
-def test_sweep_renders_every_arm_of_every_study(study, tmp_path, env, monkeypatch, capsys):
-    """scripts/sweep.py --dry-run on each study file: every arm reaches submit.sh with a config that
+#: A study as scripts/sweep.py reads it: one named arm and a 2 x 1 grid of the stable phase, each
+#: cooled, each evaluated.
+STUDY = dict(
+    config="fm", submit=["--resources.nnodes", "4"], overrides={"epoch": 4},
+    arms={"bs0": {"overrides": {"model.block_scales": 0, "data.train.n_events": 1000}}},
+    grid={"model.block_scales": [2, 3], "seed": 7},
+    then=dict(config="fm_cooldown", suffix="_cool", overrides={"model.init": "{run}@last"}),
+    after_each=dict(command="python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json",
+                    time="02:00:00"),
+)
+
+
+def test_sweep_renders_every_arm_of_a_study(tmp_path, env, monkeypatch, capsys):
+    """scripts/sweep.py --dry-run on a study file: every arm reaches submit.sh with a config that
     exists and its overrides; a ``then`` stage keeps its arm's overrides under its own run name; each
     ``after_each`` job takes the site's eval resources and its arm's last run name."""
     sys.path.insert(0, str(H / "scripts"))
@@ -111,32 +149,64 @@ def test_sweep_renders_every_arm_of_every_study(study, tmp_path, env, monkeypatc
         monkeypatch.delenv(k)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    path = H / "configs" / "sweeps" / study
+    path = tmp_path / "study.yaml"
+    path.write_text(yaml.safe_dump(STUDY))
     spec = yaml.safe_load(path.read_text())
     monkeypatch.setattr(sys, "argv", ["sweep.py", str(path), "--dry-run"])
     sweep.main()
 
     subs = [ln.split() for ln in log.read_text().splitlines()]
     then = spec.get("then")
-    assert len(subs) == len(spec["arms"]) * (2 if then else 1)
+    arms = dict(spec["arms"], **sweep.grid_arms(spec["grid"]))
+    assert sorted(sweep.grid_arms(spec["grid"])) == ["block_scales2_seed7", "block_scales3_seed7"]
+    assert len(subs) == len(arms) * (2 if then else 1)
     by_name = {s[s.index("--run.name") + 1]: s for s in subs}
-    for tag, arm in spec["arms"].items():
-        stages = [(tag, spec["config"], {})]
+    for tag, arm in arms.items():
+        stages = [(tag, spec["config"], {}, False)]
         if then:
-            stages.append((tag + then.get("suffix", "_then"), then["config"], then.get("overrides") or {}))
-        for name, config, own in stages:
+            stages.append((tag + then.get("suffix", "_then"), then["config"], then.get("overrides") or {}, True))
+        for name, config, own, is_then in stages:
             s = by_name[name]
             assert s[0] == config and (H / "configs" / "pimm" / f"{config}.py").is_file()
             assert "--dry-run" in s
             ov = s[s.index("--") + 1:]
             for k, v in {**(spec.get("overrides") or {}), **((arm or {}).get("overrides") or {})}.items():
+                length = k == "epoch" or k.startswith("data.")
                 if k not in own:
-                    assert f"{k}={v}" in ov, (name, k)
+                    assert (f"{k}={v}" in ov) != (is_then and length), (name, k)      # a cooldown's length is its own
+            if is_then:
+                assert f"model.init={tag}@last" in ov
             assert not any("{run}" in x or "$HELIX" in x for x in ov), ov
     sb = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("+ sbatch")]
     if spec.get("after_each"):
-        assert len(sb) == len(spec["arms"])
-        for tag, ln in zip(spec["arms"], sb):
+        assert len(sb) == len(arms)
+        for tag, ln in zip(arms, sb):
             last = tag + then.get("suffix", "_then") if then else tag
             assert "--gpus=2" in ln and "--qos=shared" in ln and "--account=m5238_g" in ln
             assert f"/{last}" in ln and "{run}" not in ln
+
+
+def test_submit_continues_a_run_only_with_a_larger_epoch(tmp_path, env):
+    """scripts/submit.sh keeps a run name to one run (its config, overrides and topology); a
+    larger ``epoch=`` continues it (the stable phase resumed from model/last), any other change
+    is refused. pimm's launcher is a stub that prints a job id."""
+    real = sys.executable
+    py = _stub(tmp_path / "bin" / "launcher-python",
+               f'if [ "$1" = -m ]; then echo "job id: 7"; else exec {real} "$@"; fi\n')
+    e = dict(env, HELIX_PIMM_PYTHON=py, HELIX_PIMM_UNPINNED="1", HELIX_CONTAINER_RUNTIME="shifter")
+    sh = str(H / "scripts" / "submit.sh")
+
+    def submit(*over):
+        return subprocess.run([sh, "fm", "--run.name", "r", "--", *over], env=e, capture_output=True, text=True)
+
+    r = submit("epoch=16", "seed=3")
+    assert r.returncode == 0, r.stderr
+    import re
+    run = Path(re.search(r", exp (\S+)$", r.stderr, re.M).group(1)) / "r"
+    assert "epoch=16 seed=3" in (run / "submit.cmd").read_text()
+    assert submit("epoch=16", "seed=3").returncode == 0                 # the same run, resubmitted
+    r = submit("epoch=24", "seed=3")
+    assert r.returncode == 0 and "continues from epoch 16 to 24" in r.stderr, r.stderr
+    for bad in (("epoch=20", "seed=3"), ("epoch=32", "seed=4")):
+        r = submit(*bad)
+        assert r.returncode == 2 and "is a run of" in r.stderr, (bad, r.stderr)

@@ -7,16 +7,13 @@ and by helix's hooks, so nothing is exported or promoted first:
                              (the architecture, ``build_fm``), the train split's CoeffTokenize cfg
                              (the tokenizer), the corpus (data.train)
     model/last/weights.pth   pimm's split checkpoint: {state_dict}; its step is in
-                             model/last/trainer.dcp (``trainer.global_step``). THE weight set:
-                             a current run writes nothing else
+                             model/last/trainer.dcp (``trainer.global_step``). THE weight set
+    model/iter_N.pth         pimm's CheckpointSaver with save_iter_checkpoints: {state_dict}, one
+                             per save (fm.py: per epoch), the points a cooldown branches from
     provenance.json          HelixProvenance: one record per link (code, corpus identity, step)
 
-Older runs may also hold ``model/model_ema.pth`` (the retired WeightEMA hook: {state_dict, decay,
-step}), ``model/iter_N.pth`` and ``model/model_best.pth`` (pimm's CheckpointSaver: {state_dict});
-they stay readable.
-
-``load_run(path, weights="last")`` takes the run directory (``weights`` picks the last checkpoint,
-or an older run's EMA or best) or one of those weight files / the ``last`` directory, and returns a
+``load_run(path)`` takes the run directory (its ``model/last``) or one weight file / the ``last``
+directory, and returns a
 :class:`Run`: the model in eval mode with the bins it trained with (``bin_edges`` and the
 centroid tables are persistent buffers, so they ride in every weight file), the tokenizer's
 ``PatchConfig``, and the run's provenance.
@@ -27,8 +24,9 @@ is built on. A denoiser's architecture and tokenizer are that run's, so reading 
 the FM run's ``resolved_config.json`` too (its weights are the denoiser's own).
 
 A TRAINING run warm-starts through this loader: the ``Coeff-FM`` model key ``init``
-(``configs/pimm/fm_cooldown.py``) and a denoiser's encoder from its FM run
-(:func:`helix.model.denoise.build_denoise`) both read another run's ``last`` with it.
+(``configs/pimm/fm_cooldown.py``; ``<run>@epoch<k>`` or ``<run>@last``, :func:`init_point`) and a
+denoiser's encoder from its FM run (:func:`helix.model.denoise.build_denoise`) both read another
+run's weights with it.
 
 No pimm import: pimm is needed to write a run, not to read one.
 """
@@ -40,8 +38,6 @@ import os
 import re
 from dataclasses import dataclass, field
 
-WEIGHTS = ("last", "ema", "best")
-_WEIGHT_PATH = {"ema": "model_ema.pth", "last": "last", "best": "model_best.pth"}
 _CONFIG = "resolved_config.json"
 
 
@@ -68,31 +64,41 @@ def run_dir(path):
     raise FileNotFoundError(f"{p}: no {_CONFIG} in it or above it -- not inside a pimm run directory")
 
 
-#: Options a run's config may carry that the model no longer accepts, none of which changes what
-#: a run's weights compute now: partial decoding (``dec_frac``) and several masks per step
-#: (``n_masks``), both training-only; the denoiser's per-charged-cell loss (``per_charged``) and
-#: its charge term's weight (``charge_weight``), training-only, now the plain cross-entropy; the
-#: attention grouping (``groups``), only ever recorded as ``"event"``, the one grouping there is;
-#: whole-location masking mixed per step (``loc_frac``) and its length (``loc_ticks``),
-#: training-only, now ``mask_mode="block"``. (A run's data options, e.g. ``DenoiseBlocks``'
-#: retired ``n_charged``, are never rebuilt when reading it: only its CoeffTokenize is read.)
-RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "charge_weight", "groups", "loc_frac", "loc_ticks")
+#: Architecture options removed at the one value the model keeps (:mod:`helix.model.fm`): a run
+#: recording that value reads, any other value is refused -- its weights compute something else.
+#: RoPE by time AND wire in every layer; muP at base width 128, QK-norm, the MLP at 4 d, the RoPE
+#: wavelengths; ``heads`` is ``d / 64`` (checked apart: it depends on ``d``).
+RETIRED_ARCH = dict(rope_split=False, wire_rope=True, mup=True, qk_norm=True, d_base=128, ffn_mult=4,
+                    lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0))
+
+
+def _architecture(m, keys):
+    """The keys of the model section ``m`` that are architecture (``keys``), lists as tuples (JSON
+    has none). Reading a run needs only its architecture: every other key -- training policy
+    (masking, compilation, the warm start ``init``, the bins path: the bins ride in the weights),
+    including options since removed -- is ignored. A :data:`RETIRED_ARCH` key at any value but
+    the kept one is refused."""
+    m = {k: tuple(v) if isinstance(v, list) else v for k, v in m.items()}
+    kept = dict(RETIRED_ARCH, heads=int(m.get("d", 1024)) // 64)
+    for k, keep in kept.items():
+        if k in m and m[k] != keep:
+            raise ValueError(f"a run with {k}={m[k]!r}: that option was removed, only {k}={keep!r} "
+                             f"builds (helix.model.fm's fixed architecture)")
+    return {k: v for k, v in m.items() if k in keys}
+
+
+def arch_keys():
+    """The FM's architecture: the ``FMModel`` constructor's parameters."""
+    import inspect
+
+    from helix.model.fm import FMModel
+    return set(inspect.signature(FMModel.__init__).parameters) - {"self"}
 
 
 def model_config(config):
-    """``build_fm`` kwargs from a resolved config: the model section without the registry
-    selector, the bins table (the bins ride in the weights) and the warm start ``init`` (where
-    training STARTED; reloading it would read a second run, whose weights are overwritten
-    anyway), and without compilation (how the run executed, not what it learned). A run may
-    record a training option since removed (:data:`RETIRED_TRAIN_OPTS`); it never changed the
-    model outside training, so it is dropped."""
-    arch = {k: v for k, v in dict(config["model"]).items()
-            if k not in ("type", "bins", "init") + RETIRED_TRAIN_OPTS}
-    arch["compile_blocks"] = False
-    for k, v in arch.items():
-        if isinstance(v, list):                      # JSON has no tuple
-            arch[k] = tuple(v)
-    return arch
+    """``build_fm`` kwargs from a resolved config: the FM's architecture (:func:`_architecture`
+    of :func:`arch_keys`)."""
+    return _architecture(dict(config["model"]), arch_keys())
 
 
 def tokenizer_config(config):
@@ -108,38 +114,82 @@ def tokenizer_config(config):
     raise ValueError("the run's config has no CoeffTokenize in data.train.transform")
 
 
-def build_model(config):
+def build_model(config, n_bins=None):
     """A freshly initialised model of the run's architecture: an FM (no bins), or a denoiser on
-    its FM run's architecture (that run's weights NOT loaded)."""
+    its FM run's architecture (that run's weights NOT loaded). ``n_bins``: the FM's bin count where
+    the config does not record it (the bins table sets it when training; :func:`n_bins_of` reads
+    it from the weights)."""
     m = dict(config["model"])
     if m.get("type") == "Coeff-Denoise":
-        from helix.model.denoise import build_denoise
-        # Earlier denoiser runs record their charge head (``dist``) and whether charge was given
-        # presence (``cond_charge``). The categorical head is the one there is, and it only ever
-        # trained with cond_charge=True, so for a "cat" run neither says anything; the point and
-        # gauss heads were removed and are refused here. (A run from before ``dist`` existed, a
-        # point head, records neither: its 2-output readout does not load into the categorical's
-        # K + 1, and the strict load refuses it.)
-        dist = m.pop("dist", "cat")
-        if dist != "cat":
-            raise ValueError(f"a denoiser run with the {dist!r} charge head: that head was removed, "
-                             f"only the categorical head ('cat') builds")
-        kw = {k: v for k, v in m.items() if k not in ("type", "fm", "cond_charge") + RETIRED_TRAIN_OPTS}
-        return build_denoise(m["fm"], **dict(kw, pretrained=False, compile_blocks=False))
+        from helix.model.denoise import ARCH_KEYS, build_denoise
+        return build_denoise(m["fm"], **_architecture(m, ARCH_KEYS), pretrained=False, compile_blocks=False,
+                             n_bins=n_bins)
     from helix.model import build_fm
-    return build_fm(model_config(config))
+    arch = model_config(config)
+    arch.setdefault("n_bins", n_bins)
+    if arch["n_bins"] is None:
+        raise ValueError("the run records no n_bins and none was given (n_bins_of its weights)")
+    return build_fm(arch)
+
+
+def n_bins_of(state_dict):
+    """The FM's bin count from a state dict of an FM or a denoiser (its ``bin_edges``, K + 1)."""
+    for k in ("bin_edges", "fm.bin_edges"):
+        if k in state_dict:
+            return int(state_dict[k].shape[-1]) - 1
+    raise KeyError("no bin_edges in the state dict")
 
 
 def _read_config(path):
     return json.load(open(os.path.join(run_dir(path), _CONFIG)))
 
 
-def load_run(path, weights="last", *, device=None, fm=None):
-    """A :class:`Run` from a run directory, or from one weight file (or ``last`` directory) of it.
+@dataclass(frozen=True)
+class InitPoint:
+    """Where a branch starts: a run's checkpoint at the end of one of its epochs."""
+    run: str                        # the run directory
+    weights: str                    # its model/iter_<step>.pth
+    epoch: int                      # the epochs it had trained
+    step: int                       # its optimizer steps there
+    world: int                      # its ranks: one event per rank per step
+    config: dict                    # its resolved_config.json
 
-    ``weights``: ``"last"`` (``model/last``, the default), or an older run's ``"ema"``
-    (``model/model_ema.pth``) or ``"best"`` (``model/model_best.pth``), used when ``path`` is the run
-    directory; a weight file names itself. A missing one is an error, never a fallback to another.
+    @property
+    def events(self):
+        """The events it had trained on."""
+        return self.step * self.world
+
+
+def init_point(spec):
+    """``<run>@epoch<k>`` (the end of epoch k) or ``<run>@last`` (the end of the run: its
+    ``epoch``) -> :class:`InitPoint`. ``<run>`` is a run directory or a run name under
+    ``HELIX_EXP``. The run's saver keeps one ``iter_<N>.pth`` per epoch (``fm.py``), so epoch k
+    ends at ``k`` times the first one's step; a checkpoint that is not there is refused (for
+    ``@last``: the run has not finished)."""
+    run, sep, at = str(spec).rpartition("@")
+    m = re.fullmatch(r"epoch(\d+)", at)
+    if not sep or not run or not (at == "last" or m):
+        raise ValueError(f"model.init={spec!r}: write <run>@epoch<k> or <run>@last")
+    if not os.path.isabs(run) and not os.path.exists(run):
+        from helix.paths import root
+        run = str(root("HELIX_EXP") / run)
+    d = run_dir(run)
+    config = _read_config(d)
+    iters = sorted(int(x.group(1)) for x in (re.fullmatch(r"iter_(\d+)\.pth", f)
+                                              for f in os.listdir(os.path.join(d, "model"))) if x)
+    if not iters:
+        raise FileNotFoundError(f"{d}/model: no iter_<N>.pth (the per-epoch saves a branch starts from)")
+    k = int(config["epoch"]) if at == "last" else int(m.group(1))
+    step = k * iters[0]
+    path = os.path.join(d, "model", f"iter_{step}.pth")
+    if k < 1 or not os.path.isfile(path):
+        raise FileNotFoundError(f"{spec}: no {path} (epochs saved: {[n // iters[0] for n in iters]})")
+    return InitPoint(run=d, weights=path, epoch=k, step=step, world=int(config["batch_size"]), config=config)
+
+
+def load_run(path, *, device=None, fm=None):
+    """A :class:`Run` from a run directory (its ``model/last``), or from one weight file (or
+    ``last`` directory) of it. A missing one is an error, never a fallback to another.
     ``fm``: for a denoiser, where its FM run is at this site when the recorded ``model.fm`` (an
     absolute path) has moved -- its architecture and tokenizer are read from there.
     """
@@ -151,13 +201,10 @@ def load_run(path, weights="last", *, device=None, fm=None):
         config["model"]["fm"] = str(fm)
     p = os.path.abspath(str(path))
     if p == rd:
-        if weights not in WEIGHTS:
-            raise ValueError(f"weights={weights!r}: one of {WEIGHTS}")
-        p = os.path.join(rd, "model", _WEIGHT_PATH[weights])
+        p = os.path.join(rd, "model", "last")
         if not os.path.exists(p):
-            raise FileNotFoundError(f"{rd}: no {os.path.relpath(p, rd)} (weights={weights!r})")
-    name = os.path.basename(p)
-    kind = {v: k for k, v in _WEIGHT_PATH.items()}.get(name, name)
+            raise FileNotFoundError(f"{rd}: no model/last")
+    kind = os.path.basename(p)
     wfile = os.path.join(p, "weights.pth") if os.path.isdir(p) else p
     blob = torch.load(wfile, map_location="cpu", weights_only=False)
     sd = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob
@@ -169,8 +216,10 @@ def load_run(path, weights="last", *, device=None, fm=None):
         m = re.fullmatch(r"iter_(\d+)\.pth", os.path.basename(wfile))
         step = int(m.group(1)) if m else None
 
-    model = build_model(config)
+    model = build_model(config, n_bins=n_bins_of(sd))
     model.load_state_dict(sd, strict=True)
+    tokenizer = tokenizer_config(config)
+    getattr(model, "fm", model).check_tokenizer(tokenizer)          # a denoiser's encoder is an FM
     if hasattr(model, "bin_edges") and not torch.isfinite(model.bin_edges).all():
         raise ValueError(f"{wfile}: its bin_edges are unset -- these weights cannot be scored")
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -187,7 +236,7 @@ def load_run(path, weights="last", *, device=None, fm=None):
                             dataset_name=train.get("dataset_name"), holdout=train.get("holdout"),
                             identity=last.get("corpus")),
                 code={k: last.get(k) for k in ("helix", "pimm", "pimm_data")}, links=len(links))
-    return Run(model=_frozen(model, dev), tokenizer=tokenizer_config(config), config=config, provenance=prov)
+    return Run(model=_frozen(model, dev), tokenizer=tokenizer, config=config, provenance=prov)
 
 
 def _frozen(model, device):

@@ -1,12 +1,14 @@
 """The denoiser: its labels (helix.data.denoise.DenoiseBlocks), its model (helix.model.denoise) and
 reading its run back (helix.model.checkpoint.load_run, helix.eval.denoise.load_denoiser).
 
-Synthetic events (tests/test_eval.py's: cells truth + coefficients under it) and an FM run laid
-out as pimm writes one. Pinned: the transform's cells are the natural covered cells of whole
+Synthetic events (tests/test_eval.py's: cells truth + coefficients under it), with their truth on
+the production 1 x 4 grid, and an FM run laid out as pimm writes one. Pinned: a cell joins ONE
+token -- band 0's covering token, whose span holds the cell's centre tick -- and its
+neighbourhood tiles as the tokenizer tiles; the transform's cells are the natural covered cells of whole
 blocks, carry their full truth charge and a presence label at the support threshold, never depend
 on the truth, and are fixed by a seed; the
 model builds from an FM run with its architecture, tokenizer and (when pretrained) weights;
-``freeze_encoder`` leaves only the head trainable; the param groups cover exactly the trainable
+the param groups cover exactly the trainable
 parameters with the head at its own LR; the categorical head's targets, presence, point
 estimate and loss (the joint cross-entropy, reported as the chain rule's two factors) are what
 their docstrings say; a denoiser run
@@ -27,7 +29,8 @@ from helix.model import cells_join as J                             # noqa: E402
 from helix.data.denoise import DenoiseBlocks                        # noqa: E402
 from helix.model.denoise import (ENCODER_PREFIXES, CellDecoder, build_denoise, cat_edges,  # noqa: E402
                                  cat_mean, cat_nll, cat_presence_logit, cat_targets)
-from helix.model.tokenize import CoeffTokenize, PatchConfig, patch_config  # noqa: E402
+from helix.model.tokenize import (CoeffTokenize, PatchConfig, cell_key, patch_config,  # noqa: E402
+                                  pixel_cells, tick_of_tau, unpack_cell_key)
 from test_eval import GRID, SMALL, TOK, _DS, _sample, _same, _write_run  # noqa: E402
 
 CFG = patch_config(TOK)
@@ -36,18 +39,13 @@ CFG = patch_config(TOK)
 @pytest.fixture(scope="module")
 def fm_run(tmp_path_factory):
     d = tmp_path_factory.mktemp("fm")
-    last, _ = _write_run(d)
+    last = _write_run(d)
     return d, last
 
 
 @pytest.fixture(scope="module")
 def sample():
-    return _sample(np.random.default_rng(3), 0)
-
-
-@pytest.fixture(scope="module")
-def sample_1x4():
-    """The same event with its truth on a 1 x 4 grid (the coefficients are the same)."""
+    """One event, its truth on the production 1 x 4 grid."""
     return _sample(np.random.default_rng(3), 0, grid=C.Grid(1, 4))
 
 
@@ -65,8 +63,8 @@ def _inputs(B):
     """Per-cell ``(idx, aux, nbr)`` of the batch's cells ``q_key`` (cells_join, one row each)."""
     keys, ck = B["q_key"].numpy(), B["cell_key"].numpy()
     bl, grid = B["q_bl"].numpy(), C.Grid(*B["q_grid"].tolist())
-    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid)
-    return tuple(torch.from_numpy(a) for a in (idx, aux, J.cell_neighbors(keys, ck, bl, CFG, grid)))
+    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid, one=True)
+    return tuple(torch.from_numpy(a) for a in (idx, aux, J.cell_neighbors(keys, ck, bl, CFG, grid, one=True)))
 
 
 def _batch(s):
@@ -74,18 +72,84 @@ def _batch(s):
     return {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in s["coeff"].items() if isinstance(v, np.ndarray)}
 
 
+def _cells(s):
+    """The event's tokens and every natural covered cell of them on its truth's grid."""
+    t = CoeffTokenize(part="coeff", cfg=CFG)(dict(s))["coeff"]
+    ck, bl, grid = np.asarray(t["cell_key"]), np.asarray(t["_meta"]["band_lengths"]), s["cells"]["grid"]
+    return ck, bl, grid, J.footprint_cells(ck, bl, CFG, grid)
+
+
+# ------------------------------------------------------------------------------------ the join
+def test_a_cell_joins_the_token_whose_band0_span_holds_it(sample):
+    ck, bl, grid, keys = _cells(sample)
+    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid, one=True)
+    full, faux = J.cell_inputs(keys, ck, bl, CFG, grid)
+    assert idx.shape == (len(keys), 1) and aux.shape == (len(keys), 13)
+    np.testing.assert_array_equal(idx[:, 0], full[:, 0])                       # band 0's column
+    np.testing.assert_array_equal(aux, faux[:, [0] + list(range(4, 16))])      # its presence and offsets
+    np.testing.assert_array_equal(J.covering_tokens(keys, ck, bl, CFG, grid, one=True), idx)
+    # the token holds the cell: its plane, its wire block and, in band 0, the cell's centre tick
+    hit = idx[:, 0] >= 0
+    assert hit.mean() > 0.5
+    g, fw, ft = C.unkey(keys[hit])
+    w, t = fw * grid.fw, ft * grid.ft + grid.ft // 2
+    tg, wb, tb = unpack_cell_key(ck[idx[hit, 0]])
+    assert (tg == g).all() and (wb == w // CFG.pw).all()
+    tau0 = tb * CFG.n_tau[0] - CFG.shift[0]
+    lo = tick_of_tau(tau0 - 0.5, g, np.zeros_like(g), CFG)
+    hi = tick_of_tau(tau0 + CFG.n_tau[0] - 0.5, g, np.zeros_like(g), CFG)
+    assert (lo <= t + 1e-3).all() and (t < hi + 1e-3).all() and np.allclose(hi - lo, CFG.tt)
+    # the bands' spans differ near a token's edge: there D3 / D2 name the next token
+    pc = pixel_cells(g, w, t, bl, CFG)
+    assert ((pc[:, 2:] != pc[:, :1]).any(1)).mean() > 0.1
+
+
+def test_the_neighbourhood_tiles_by_the_token_geometry(sample):
+    """The neighbours are the (wire, tick) blocks around the covering one, tiled as the tokenizer
+    tiles (``tb * n_tau - shift``); a group's neighbourhood is each of its cells'."""
+    ck, bl, grid, keys = _cells(sample)
+    idx, _ = J.cell_inputs(keys, ck, bl, CFG, grid, one=True)
+    nbr = J.cell_neighbors(keys, ck, bl, CFG, grid, one=True)
+    assert nbr.shape == (len(keys), 1, 9) and np.array_equal(nbr[:, :, 4], idx)
+    g, fw, ft = C.unkey(keys)
+    pc = pixel_cells(g, fw * grid.fw, ft * grid.ft + grid.ft // 2, bl, CFG)[:, :1]
+    n_off = 0
+    for j, (dw, dt) in enumerate([(a, c) for a in (-1, 0, 1) for c in (-1, 0, 1)]):
+        hit = nbr[:, :, j] >= 0
+        _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
+        _, wb0, tb0 = unpack_cell_key(pc[hit])
+        assert np.array_equal(wb, wb0 + dw) and np.array_equal(tb, tb0 + dt)
+        n_off += int(hit.sum()) * (j != 4)
+    assert n_off > 0
+    for b in range(CFG.n_bands):          # block (wb, tb)'s key is its first coefficient's, in every band
+        tb = np.arange(1, 40)
+        k = cell_key(np.zeros_like(tb), np.full_like(tb, b), np.zeros_like(tb), tb * CFG.n_tau[b] - CFG.shift[b], CFG)
+        assert (unpack_cell_key(k)[2] == tb).all()
+    rep, group = J.cell_groups(keys, bl, CFG, grid, one=True)
+    np.testing.assert_array_equal(J.cell_neighbors(keys[rep], ck, bl, CFG, grid, one=True)[group], nbr)
+
+
+def test_the_torch_join_agrees_with_numpy(sample):
+    ck, bl, grid, keys = _cells(sample)
+    tk, tck = torch.from_numpy(keys), torch.from_numpy(ck)
+    for f in (lambda k, c: J.cell_inputs(k, c, bl, CFG, grid, one=True)[0],
+              lambda k, c: J.cell_neighbors(k, c, bl, CFG, grid, one=True)):
+        np.testing.assert_array_equal(f(tk, tck).numpy(), f(keys, ck))
+
+
 # ------------------------------------------------------------------------------------ transform
 def test_a_seed_fixes_the_draw_and_none_draws_afresh(sample):
     a, b = _blocks(sample, seed=0, n_blocks=5)["coeff"], _blocks(sample, seed=0, n_blocks=5)["coeff"]
-    for k in ("q_key", "q_y", "q_present"):
+    for k in ("q_key", "q_y"):
         np.testing.assert_array_equal(a[k], b[k])
     c, d = _blocks(sample, n_blocks=5)["coeff"], _blocks(sample, n_blocks=5)["coeff"]
     assert not np.array_equal(c["q_key"], d["q_key"])
 
 
-def test_support_threshold_decides_presence_not_the_target(sample):
-    """Presence counts a cell as charged only above ``support_min_q``; the charge target stays its
-    full charge, and the threshold is the evaluation's."""
+def test_the_head_s_threshold_decides_presence_not_the_target(fm_run, sample):
+    """The label is the cell's full charge; presence (cat's bin 0) is the head's ``support_min_q``,
+    the one threshold, which the loss and the evaluation both read."""
+    from helix.model.denoise import cat_nll
     cells = dict(sample["cells"])
     q = np.asarray(cells["q"], np.float64).copy()
     q[::3] = 10.0                                                      # a third of the charged cells below the cut
@@ -93,11 +157,24 @@ def test_support_threshold_decides_presence_not_the_target(sample):
     t = _blocks({**sample, "cells": cells}, seed=0, n_blocks=10**9)["coeff"]
     truth = dict(zip(cells["key"].tolist(), q.tolist()))
     tq = np.array([truth.get(k, 0.0) for k in t["q_key"].tolist()])
-    assert ((tq > 0) & (tq <= 25.0)).any()
+    assert ((tq > 0) & (tq <= 25.0)).any() and "q_present" not in t
     np.testing.assert_allclose(t["q_y"], np.log1p(tq / C.Q0).astype(np.float32))      # the full charge
-    np.testing.assert_array_equal(t["q_present"], (tq > 25.0).astype(np.float32))
-    from helix.eval.denoise import PRESENCE_Q
-    assert DenoiseBlocks().support_min_q == PRESENCE_Q == 25.0         # the cells-3 truth's cut, the eval's label
+    d, _ = fm_run
+    m = build_denoise(str(d), compile_blocks=False)
+    assert m.head.support_min_q == 25.0
+    B = _batch({"coeff": t})
+    seen = {}
+
+    def spy(logits, y, present, *rest):
+        seen["present"] = present
+        return cat_nll(logits, y, present, *rest)
+    import helix.model.denoise as MD
+    orig, MD.cat_nll = MD.cat_nll, spy
+    try:
+        m(B)
+    finally:
+        MD.cat_nll = orig
+    np.testing.assert_array_equal(seen["present"].numpy(), (tq > 25.0).astype(np.float32))
 
 
 def test_the_transform_needs_tokens_and_cells(sample):
@@ -121,45 +198,38 @@ def test_the_model_is_the_fm_runs_encoder(fm_run):
     assert not torch.isfinite(s.fm.bin_edges).any()                 # from scratch: nothing of the run
 
 
-def test_param_groups_and_freeze_encoder(fm_run):
+def test_param_groups(fm_run):
     d, _ = fm_run
-    for freeze in (False, True):
-        m = build_denoise(str(d), freeze_encoder=freeze, lr_head=7e-3, compile_blocks=False)
-        groups = m.param_groups(1e-3, weight_decay=0.05)
-        seen = [p for g in groups for p in g["params"]]
-        train = [p for p in m.parameters() if p.requires_grad]
-        assert len(seen) == len(train) and {id(p) for p in seen} == {id(p) for p in train}
-        assert {id(p) for p in groups[-1]["params"]} == {id(p) for p in m.head.parameters()}
-        assert groups[-1]["lr"] == 7e-3 and groups[-1]["weight_decay"] == 0.05
-        enc = [n for n, p in m.fm.named_parameters() if p.requires_grad]
-        if freeze:
-            assert not enc and len(groups) == 1
-        else:
-            assert enc and all(n.startswith(ENCODER_PREFIXES) for n in enc)
-            assert any(g["lr"] == 1e-3 / m.fm.m for g in groups[:-1])          # muP's hidden group
+    m = build_denoise(str(d), lr_head=7e-3, compile_blocks=False)
+    groups = m.param_groups(1e-3, weight_decay=0.05)
+    seen = [p for g in groups for p in g["params"]]
+    train = [p for p in m.parameters() if p.requires_grad]
+    assert len(seen) == len(train) and {id(p) for p in seen} == {id(p) for p in train}
+    assert {id(p) for p in groups[-1]["params"]} == {id(p) for p in m.head.parameters()}
+    assert groups[-1]["lr"] == 7e-3 and groups[-1]["weight_decay"] == 0.05
+    enc = [n for n, p in m.fm.named_parameters() if p.requires_grad]
+    assert enc and all(n.startswith(ENCODER_PREFIXES) for n in enc)
+    assert any(g["lr"] == 1e-3 / m.fm.m for g in groups[:-1])          # muP's hidden group
 
 
-@pytest.mark.parametrize("freeze", [False, True])
-def test_forward_backward_trains_what_it_should(fm_run, sample, freeze):
+def test_forward_backward_trains_what_it_should(fm_run, sample):
     d, _ = fm_run
     torch.manual_seed(0)
-    m = build_denoise(str(d), freeze_encoder=freeze, compile_blocks=False).train()
+    m = build_denoise(str(d), compile_blocks=False).train()
     out = m(_batch(_blocks(sample, seed=0, n_blocks=6)))
     assert set(out) == {"loss", "bce", "ce", "mse"} and torch.isfinite(out["loss"])
     out["loss"].backward()
     assert m.head.kv.weight.grad.abs().sum() > 0
-    g = m.fm.enc[0].qkv.weight.grad
-    assert (g is None) if freeze else (g.abs().sum() > 0)
+    assert m.fm.enc[0].qkv.weight.grad.abs().sum() > 0
     assert all(p.grad is None for n, p in m.fm.named_parameters() if n.startswith(("dec", "occ_head", "val_head")))
 
 
 # ------------------------------------------------------------------------------------ input-only cells
-@pytest.mark.parametrize("which", ["sample", "sample_1x4"])
-def test_blocks_are_the_natural_covered_cells(request, which):
+def test_blocks_are_the_natural_covered_cells(sample):
     """Every block drawn: exactly the event's covered cells, with their truth. Some drawn: a subset,
     whole blocks of it, fixed by the seed."""
-    from helix.eval.denoise import footprint_cells
-    s = request.getfixturevalue(which)
+    from helix.model.cells_join import footprint_cells
+    s = sample
     grid = s["cells"]["grid"]
     t = _blocks(s, seed=0, n_blocks=10**9)["coeff"]
     bl = np.asarray(s["coeff"]["_meta"]["band_lengths"])
@@ -168,7 +238,6 @@ def test_blocks_are_the_natural_covered_cells(request, which):
     truth = dict(zip(s["cells"]["key"].tolist(), s["cells"]["q"].tolist()))
     q = np.array([truth.get(k, 0.0) for k in full.tolist()])
     np.testing.assert_allclose(t["q_y"], np.log1p(q / C.Q0).astype(np.float32))
-    np.testing.assert_array_equal(t["q_present"], (t["q_y"] > np.log1p(25.0 / C.Q0)).astype(np.float32))
     a, b = (_blocks(s, seed=0, n_blocks=5)["coeff"]["q_key"] for _ in range(2))
     np.testing.assert_array_equal(a, b)
     assert 0 < len(a) < len(full) and np.isin(a, full).all()
@@ -184,7 +253,7 @@ def test_blocks_do_not_see_the_truth(sample):
     empty = {**sample, "cells": {**sample["cells"], "key": sample["cells"]["key"][:0], "q": sample["cells"]["q"][:0]}}
     t = _blocks(empty, seed=0, n_blocks=5)["coeff"]
     np.testing.assert_array_equal(t["q_key"], k)
-    assert not t["q_present"].any()
+    assert not t["q_y"].any()
 
 
 def test_the_loss_is_the_joint_cross_entropy():
@@ -198,19 +267,24 @@ def test_the_loss_is_the_joint_cross_entropy():
     torch.testing.assert_close(occ + val, _joint_ce(lg, y, present, edges, 0.3))
 
 
-def test_blocks_train_through_the_grouped_head(fm_run, sample_1x4):
-    """The join on the model's device gives per-cell inputs' own outputs; gradients reach encoder and head."""
+def test_blocks_train_through_the_grouped_head(fm_run, sample):
+    """The head reads one column (and its 3 x 3 neighbourhood); the join on the model's device gives
+    per-cell inputs' own outputs; gradients reach encoder and head."""
     d, _ = fm_run
-    B = _batch(_blocks(sample_1x4, seed=0, n_blocks=6))
+    B = _batch(_blocks(sample, seed=0, n_blocks=6))
     torch.manual_seed(0)
-    m = build_denoise(str(d), compile_blocks=False).train()
+    m = build_denoise(str(d), compile_blocks=False, checkpoint_decoder=True).train()
+    assert m.head.pos.shape[0] == 9 + 1 and m.head.q0[0].in_features == 13 + 2 * CFG.n_slot
+    idx, aux, nbr, group = m.join(B)
+    assert idx.shape == (len(B["q_key"]), 1) and aux.shape[1] == 13 and nbr.shape[1:] == (1, 9)
     out = m(B)
     out["loss"].backward()
     assert torch.isfinite(out["loss"]) and m.fm.enc[0].qkv.weight.grad.abs().sum() > 0
+    assert m.head.q0[0].weight.grad.abs().sum() > 0
     bl, grid, keys = B["q_bl"].numpy(), C.Grid(*B["q_grid"].tolist()), B["q_key"].numpy()
     ck = B["cell_key"].numpy()
-    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid)
-    nbr = J.cell_neighbors(keys, ck, bl, CFG, grid)
+    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid, one=True)
+    nbr = J.cell_neighbors(keys, ck, bl, CFG, grid, one=True)
     with torch.no_grad():
         y, lg = m.outputs(B, *(torch.from_numpy(a) for a in (idx, aux, nbr)))[:2]
         yg, lgg = m.outputs(B, *m.join(B))[:2]
@@ -222,12 +296,12 @@ def test_cell_decoder_survives_cells_with_no_tokens_and_is_unbounded():
     """No normalisation between the residual stream and the readout: a LayerNorm there capped the
     charge logit (M5d / M5dc saturated near 0.8M e- per cell)."""
     torch.manual_seed(0)
-    head = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32)
+    head = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32)
     n_tok = 50
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"]), occ=(torch.rand(n_tok, SMALL["n_slot"]) > 0.5).float())
-    idx = torch.randint(-1, n_tok, (20, 4)); nbr = torch.randint(-1, n_tok, (20, 4, 9))
+    idx = torch.randint(-1, n_tok, (20, 1)); nbr = torch.randint(-1, n_tok, (20, 1, 9))
     idx[:3] = -1; nbr[:3] = -1                                      # no token anywhere near
-    aux, feats = torch.randn(20, 52), torch.randn(n_tok, SMALL["d"])
+    aux, feats = torch.randn(20, 13), torch.randn(n_tok, SMALL["d"])
     with torch.no_grad():
         y1, p1, l1 = head(feats, idx, aux, nbr, B)
         assert torch.isfinite(y1).all() and torch.isfinite(p1).all()
@@ -240,13 +314,13 @@ def test_a_checkpointed_decoder_computes_and_trains_exactly_as_the_plain_one():
     """``checkpoint`` recomputes each block in the backward pass: the same outputs and the same
     gradients, for the head's own parameters and for the token features it reads."""
     torch.manual_seed(0)
-    plain = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
-    ckpt = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8,
+    plain = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
+    ckpt = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8,
                        checkpoint=True)
     ckpt.load_state_dict(plain.state_dict())
     n_tok = 50
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"]), occ=(torch.rand(n_tok, SMALL["n_slot"]) > 0.5).float())
-    idx = torch.randint(-1, n_tok, (30, 4)); nbr = torch.randint(-1, n_tok, (30, 4, 9)); aux = torch.randn(30, 52)
+    idx = torch.randint(-1, n_tok, (30, 1)); nbr = torch.randint(-1, n_tok, (30, 1, 9)); aux = torch.randn(30, 13)
     feats = torch.randn(n_tok, SMALL["d"])
     grads = []
     for head in (plain, ckpt):
@@ -271,17 +345,17 @@ def test_a_grouped_head_computes_and_trains_as_the_per_cell_one(checkpoint):
     larger than a tile, an empty group and one with no token near are among them."""
     from helix.model.denoise import GROUP_TILE
     torch.manual_seed(0)
-    kw = dict(n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
+    kw = dict(n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
     plain, grouped = CellDecoder(SMALL["d"], **kw), CellDecoder(SMALL["d"], **kw, checkpoint=checkpoint)
     grouped.load_state_dict(plain.state_dict())
     n_tok, n, G = 50, 150, 9
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"]), occ=(torch.rand(n_tok, SMALL["n_slot"]) > 0.5).float())
-    nbr_g = torch.randint(-1, n_tok, (G, 4, 9))
+    nbr_g = torch.randint(-1, n_tok, (G, 1, 9))
     nbr_g[1] = -1                                                   # no token anywhere near
     group = torch.randint(0, G - 1, (n,))                           # group G - 1 has no cell
     group[:2 * GROUP_TILE + 5] = 3                                  # one spans three tiles
     group = group[torch.randperm(n)]
-    idx, aux, feats = nbr_g[group][:, :, 4], torch.randn(n, 52), torch.randn(n_tok, SMALL["d"])
+    idx, aux, feats = nbr_g[group][:, :, 4], torch.randn(n, 13), torch.randn(n_tok, SMALL["d"])
     y, present = torch.rand(n) * 5, (torch.rand(n) > 0.5).float()
     res = []
     for head, nb, gr in ((plain, nbr_g[group], None), (grouped, nbr_g, group)):
@@ -324,13 +398,13 @@ def test_build_denoise_loads_a_pretrained_fm_into_the_amplitude_channel(fm_run, 
 # ----------------------------------------------------------------------------- the categorical head
 def _toy_head(seed=0, **kw):
     torch.manual_seed(seed)
-    head = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32, **kw)
+    head = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32, **kw)
     n_tok, n = 50, 64
     g = torch.Generator().manual_seed(1)
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"], generator=g),
              occ=(torch.rand(n_tok, SMALL["n_slot"], generator=g) > 0.5).float())
-    args = (torch.randn(n_tok, SMALL["d"], generator=g), torch.randint(0, n_tok, (n, 4), generator=g),
-            torch.randn(n, 52, generator=g), torch.randint(-1, n_tok, (n, 4, 9), generator=g), B)
+    args = (torch.randn(n_tok, SMALL["d"], generator=g), torch.randint(0, n_tok, (n, 1), generator=g),
+            torch.randn(n, 13, generator=g), torch.randint(-1, n_tok, (n, 1, 9), generator=g), B)
     return head, args
 
 
@@ -422,7 +496,7 @@ def _write_denoise_run(d, fm_dir, **model):
     """A denoiser run as pimm writes one: its config names the FM run and a tokenizer by
     reference; model/last/weights.pth holds its weights. ``model``: further model-section keys."""
     os.makedirs(os.path.join(d, "model", "last"), exist_ok=True)
-    cfg = {"model": {"type": "Coeff-Denoise", "fm": str(fm_dir), "pretrained": True, "freeze_encoder": False,
+    cfg = {"model": {"type": "Coeff-Denoise", "fm": str(fm_dir), "pretrained": True,
                      "lr_head": 1e-2, "compile_blocks": True, **model},
            "data": {"train": {"type": "CoeffTPCDataset", "data_root": "/nowhere", "split": ["run_x"],
                               "transform": [{"type": "CoeffTokenize", "part": "coeff", "cfg": "model"},
@@ -438,8 +512,8 @@ def _write_denoise_run(d, fm_dir, **model):
 
 def _model_logits(model, ev, keys, ok):
     """The presence logits of ``model`` on the covered ``keys``, straight from the model."""
-    idx, aux = J.cell_inputs(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid)
-    nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid)
+    idx, aux = J.cell_inputs(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)
+    nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)
     with torch.no_grad():
         return model.outputs(ev.batch, *(torch.as_tensor(a) for a in (idx, aux, nbr)))[1].numpy()
 
@@ -451,16 +525,14 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
 
     d, _ = fm_run
     m = _write_denoise_run(str(tmp_path), d)
-    r = load_run(tmp_path, "last", device="cpu")
+    r = load_run(tmp_path, device="cpu")
     assert _same(r.model, m) and r.tokenizer == CFG and r.provenance["weights"] == "last"
-    with pytest.raises(FileNotFoundError, match="model_ema"):
-        load_run(tmp_path, "ema", device="cpu")                    # a denoiser has no EMA
     predict, cfg = load_denoiser(str(tmp_path), "cpu")
     assert cfg == CFG and predict.run.tokenizer == CFG
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
     y, pr, qm, sd = predict(ev, keys)
-    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
+    ok = (J.covering_tokens(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid) >= 0).any(1)   # predict's rule
     assert y.shape == pr.shape == qm.shape == sd.shape == (len(keys),) and ok.any()
     assert (y[~ok] == 0).all() and (pr[~ok] == UNCOVERED_LOGIT).all() and (qm[~ok] == 0).all()
     # the mean charge comes from the distribution: at least the point's (Jensen: E[expm1 y] >= expm1 E[y])
@@ -472,48 +544,15 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
         load_denoiser(os.path.join(d, "model", "iter_3.pth"), "cpu")
 
 
-def test_a_run_that_recorded_retired_denoiser_options_still_builds(fm_run):
-    """dn1x4_blocks_c3_full records ``dist="cat"``, ``cond_charge=True``, ``per_charged=True`` and
-    ``charge_weight=2.0`` (dn1x4_cat the first two): the one head, a hurdle by construction, and
-    two training-only loss options since removed -- none changes what the weights compute, so it
-    builds."""
-    from helix.model.checkpoint import build_model
-    d, _ = fm_run
-    m = build_model({"model": {"type": "Coeff-Denoise", "fm": str(d), "cond_charge": True, "dist": "cat",
-                               "per_charged": True, "charge_weight": 2.0, "checkpoint_decoder": True}})
-    assert not hasattr(m, "charge_weight") and not hasattr(m, "per_charged") and m.head.checkpoint
-
-
-@pytest.mark.parametrize("dist", ["point", "gauss", None])
-def test_a_run_of_a_removed_head_is_refused(fm_run, tmp_path, dist):
-    """The point and gauss heads were removed: a run that records one is refused by name, and a run
-    from before ``dist`` was recorded (a point head) does not load into the categorical's readout."""
-    from helix.model.checkpoint import build_model, load_run
-    d, _ = fm_run
-    if dist is not None:
-        with pytest.raises(ValueError, match=f"'{dist}' charge head"):
-            build_model({"model": {"type": "Coeff-Denoise", "fm": str(d), "dist": dist, "cond_charge": True}})
-        return
-    m = _write_denoise_run(str(tmp_path), d)
-    sd = {"module." + k: v for k, v in m.state_dict().items()}
-    for k in ("head.out.weight", "head.out.bias"):                   # a point head's readout: charge, presence
-        sd["module." + k] = sd["module." + k][:2]
-    torch.save({"state_dict": sd}, os.path.join(tmp_path, "model", "last", "weights.pth"))
-    with pytest.raises(RuntimeError, match="head.out"):
-        load_run(tmp_path, "last", device="cpu")
-
-
 def test_load_denoiser_reads_last_and_scores_presence_as_a_logit(fm_run, sample, tmp_path):
-    """The default weight set is ``model/last`` (the end of the fixed budget), ``best`` on request.
-    A head confident everywhere (presence logit ~40) is exactly 1.0 as a float32 probability on
+    """The weight set is ``model/last`` (the end of the fixed budget). A head confident everywhere (presence logit ~40) is exactly 1.0 as a float32 probability on
     every cell -- all tied at the top, so a 1% threshold cannot separate them -- and still ordered
     as log-odds, which is what the window score is."""
     from helix.eval.denoise import load_denoiser
     from helix.eval.events import events
 
     d, _ = fm_run
-    best = _write_denoise_run(str(tmp_path), d)
-    torch.save({"state_dict": best.state_dict()}, os.path.join(tmp_path, "model", "model_best.pth"))  # an older run's
+    _write_denoise_run(str(tmp_path), d)
     torch.manual_seed(9)
     last = build_denoise(str(d), compile_blocks=False)
     with torch.no_grad():
@@ -521,15 +560,37 @@ def test_load_denoiser_reads_last_and_scores_presence_as_a_logit(fm_run, sample,
     torch.save({"state_dict": last.state_dict()}, os.path.join(tmp_path, "model", "last", "weights.pth"))
     predict, _ = load_denoiser(str(tmp_path), "cpu")
     assert predict.provenance["weights"] == "last" and _same(predict.run.model, last)
-    pb, _ = load_denoiser(str(tmp_path), "cpu", weights="best")
-    assert pb.provenance["weights"] == "best" and _same(pb.run.model, best)
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
-    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
+    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)[0] >= 0).any(1)
     top = predict(ev, keys)[1][ok]
     p = torch.sigmoid(torch.from_numpy(top)).numpy()
     assert (p == 1.0).all() and top.min() > 20 and not (p > np.quantile(p, 0.99)).any()   # tied: nothing above
     assert len(np.unique(top)) > 1 and (top > np.quantile(top, 0.99)).any()             # log-odds: still ordered
+
+
+def test_a_denoiser_predicts_every_covered_cell(fm_run, sample, tmp_path):
+    """Every cell under a token in some band is predicted, by the head on its band-0 join (a cell
+    whose band 0 has no token, from its neighbourhood); a cell under no token gets the uncovered
+    logit."""
+    from helix.eval.denoise import UNCOVERED_LOGIT, covered_cells, load_denoiser
+    from helix.eval.events import events
+    d, _ = fm_run
+    m = _write_denoise_run(str(tmp_path), d)
+    predict, _ = load_denoiser(str(tmp_path), "cpu")
+    ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
+    keys = np.concatenate([covered_cells(ev, CFG), sample["cells"]["key"]])
+    y, lg, qm, sd = predict(ev, keys)
+    cov = (J.covering_tokens(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid) >= 0).any(1)
+    assert (lg[cov] != UNCOVERED_LOGIT).all() and (lg[~cov] == UNCOVERED_LOGIT).all() and np.isfinite(qm).all()
+    one = J.covering_tokens(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)[:, 0] >= 0
+    assert (cov & ~one).any()
+    k = keys[cov]
+    idx, aux = J.cell_inputs(k, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)
+    nbr = J.cell_neighbors(k, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)
+    with torch.no_grad():
+        ref = m.eval().outputs(ev.batch, *(torch.as_tensor(a) for a in (idx, aux, nbr)))[1].numpy()
+    np.testing.assert_allclose(lg[cov], ref, rtol=1e-4, atol=1e-4)
 
 
 def test_a_run_with_the_amplitude_channel_reads_back_and_predicts(fm_run, sample, tmp_path):
@@ -539,12 +600,12 @@ def test_a_run_with_the_amplitude_channel_reads_back_and_predicts(fm_run, sample
 
     d, _ = fm_run
     m = _write_denoise_run(str(tmp_path), d, lin_amp_scale=30.0)
-    assert _same(load_run(tmp_path, "last", device="cpu").model, m)
+    assert _same(load_run(tmp_path, device="cpu").model, m)
     predict, _ = load_denoiser(str(tmp_path), "cpu")
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
     y, pr, qm, sd = predict(ev, keys)
-    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
+    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)[0] >= 0).any(1)
     assert ok.any() and np.isfinite(y).all() and np.isfinite(pr).all() and np.isfinite(qm[ok]).all()
     np.testing.assert_allclose(pr[ok], _model_logits(m, ev, keys, ok), rtol=1e-5, atol=1e-5)
 
@@ -576,7 +637,7 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root this site does not configure: {exc}")
     m = cfg.model
-    assert m["type"] == "Coeff-Denoise" and "bins" not in m and m["pretrained"] and not m["freeze_encoder"]
+    assert m["type"] == "Coeff-Denoise" and "bins" not in m and m["pretrained"]
     assert m["lr_head"] == 1e-2 and cfg.optimizer["lr"] == 3e-3 and m["lin_amp_scale"] == 30.0
     assert "dist" not in m and "cond_charge" not in m                       # one head, a hurdle by construction
     assert cfg.scheduler["type"] == "WarmupCosineLR" and cfg.scheduler["warmup"] == "auto"
@@ -585,14 +646,16 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     assert tuple(dd["modalities"]) == ("coeff", "cells") and dd["holdout"] == cfg.HOLDOUT
     assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect"]
     assert dd["transform"][1]["n_blocks"] == 2000 and "n_charged" not in dd["transform"][1] and "charge_weight" not in m
-    # presence = q > 25 e-, the cells-3 truth's cut: the labels, the model (cat's bin 0), the
-    # transform's own default and the evaluation agree
-    from helix.eval.denoise import PRESENCE_Q
-    assert dd["transform"][1]["support_min_q"] == m["support_min_q"] == DenoiseBlocks().support_min_q == PRESENCE_Q
+    # presence = q > 25 e-: one threshold, the model's (cat's bin 0), which the evaluation reads
+    assert m["support_min_q"] == 25.0 and "support_min_q" not in dd["transform"][1]
     assert "seed" not in dd["transform"][1]
     hooks = [h["type"] for h in cfg.hooks]
     assert [h for h in hooks if "Saver" in h] == ["CheckpointSaverIteration"] and "FiniteGuard" in hooks
     assert not any(h.endswith("Evaluator") for h in hooks) and "WeightEMA" not in hooks
+    # on the cooled FM run and the corpus with the 1 x 4 truth (its run list the corpus's own)
+    assert m["fm"].endswith("/fm_cooldown") and m["checkpoint_decoder"] is True
+    assert dd["data_root"].endswith("/data_1x4_f3") and list(dd["split"]) == ["j000000"]
+    assert cfg.save_path.endswith("/denoise")
 
     from helix.integrations.pimm.trainer import resolve_tokenizer
     from pimm.models.builder import MODELS

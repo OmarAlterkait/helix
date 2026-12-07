@@ -19,7 +19,7 @@ Layout::
 
 :func:`read_optical` returns per-waveform coarse sums, differences and stored masks
 (:func:`read_event`: all of an event's windows in one set of arrays);
-:func:`helix.optical.codec.unhaar` decodes; :func:`helix.optical.tokens.shard_tokens` tokenizes.
+:func:`helix.optical.codec.unhaar` decodes.
 """
 from __future__ import annotations
 

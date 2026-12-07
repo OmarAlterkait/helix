@@ -13,7 +13,7 @@ from helix.model import build_fm                               # noqa: E402
 from helix.model.blocks import rope_angles                     # noqa: E402
 
 F = torch.nn.functional
-SMALL = dict(n_slot=8, n_band=4, n_plane=6, d=64, blocks=4, dec_blocks=2, heads=4, n_bins=16,
+SMALL = dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=4, dec_blocks=2, n_bins=16,
              gp=16, gd=32)
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -21,8 +21,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def make_batch(n_cells=300, seed=0):
     g = torch.Generator().manual_seed(seed)
     r = lambda *s: torch.rand(*s, generator=g)
-    return dict(band_id=torch.randint(0, 4, (n_cells,), generator=g),
-                plane_id=torch.randint(0, 6, (n_cells,), generator=g),
+    return dict(plane_id=torch.randint(0, 6, (n_cells,), generator=g),
                 t_phys=torch.randn(n_cells, generator=g) * 500, wire_pos=r(n_cells) * 1900,
                 wirefeat=r(n_cells, 1), inp=torch.randn(n_cells, 8, generator=g),
                 occ=(r(n_cells, 8) < 0.3).float(), valid=(r(n_cells, 8) < 0.9),
@@ -44,18 +43,18 @@ MASKS = {"r0.75": lambda B: random_mask(B["n_cells"], 0.75, 1),
          "r0.05": lambda B: random_mask(B["n_cells"], 0.05, 2),
          "r0.95": lambda B: random_mask(B["n_cells"], 0.95, 3),
          "views": lambda B: torch.isin(B["plane_id"], torch.tensor([2, 4]))}   # one view per volume
-CASES = {"default": {}, "rope_split": dict(rope_split=True), "no_wire_rope": dict(wire_rope=False),
-         "6_blocks_wrap": dict(blocks=6), "2_blocks": dict(blocks=2), "qk_norm": dict(qk_norm=True)}
+CASES = {"default": {},
+         "6_blocks_wrap": dict(blocks=6), "2_blocks": dict(blocks=2), "gdec_16": dict(gdec=16)}
 
 
 # ---- the references ------------------------------------------------------------------------
 
 def event_chunks(m, B):
-    """Per encoder layout: (the event's order cut into chunks, as lists of token indices,
-    wire RoPE on) -- the definition, from the full token set."""
+    """Per encoder layout: the event's order cut into chunks, as lists of token indices -- the
+    definition, from the full token set."""
     out = []
-    for o, g, uw in m._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
-        out.append(([o[i:i + g] for i in range(0, o.numel(), g)], uw))
+    for o, g in m._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
+        out.append([o[i:i + g] for i in range(0, o.numel(), g)])
     return out
 
 
@@ -83,25 +82,25 @@ def encode_ref(m, B, vis):
     the event's chunks restricted to them."""
     hd = m.d // m.heads
     at = rope_angles(B["t_phys"][vis], hd, *m.lam_t)
-    aw = rope_angles(B["wire_pos"][vis], hd, *m.lam_w) if m.wire_rope else None
+    aw = rope_angles(B["wire_pos"][vis], hd, *m.lam_w)
     local = torch.full((B["plane_id"].shape[0],), -1, dtype=torch.long)
     local[vis] = torch.arange(vis.numel())
     lays = event_chunks(m, B)
     x = m._emb(B, vis).to(m.embed.weight.dtype)
     for i, blk in enumerate(m.enc):
-        chunks, uw = lays[i % len(lays)]
+        chunks = lays[i % len(lays)]
         groups = [local[c][local[c] >= 0] for c in chunks]          # visible members, in order
-        x = self_ref(blk, x, at, aw if uw else None, groups)
+        x = self_ref(blk, x, at, aw, groups)
     return x
 
 
 def decoder_groups_ref(m, B, vis_t, q_t):
     """(query index lists, key index lists) of the event decoder, from the definition: chunk j
-    holds the times from the j-th chunk start of the event's drift order (``gd`` tokens) to the
+    holds the times from the j-th chunk start of the event's drift order (``gdec`` tokens) to the
     next; a chunk with queries and no keys joins the nearest earlier chunk with keys (the first
     keyed chunk if none is earlier)."""
     ta = torch.sort(B["t_phys"].double()).values
-    starts = [float(ta[j]) for j in range(0, ta.numel(), m.gd)]
+    starts = [float(ta[j]) for j in range(0, ta.numel(), m.gdec)]
     def chunk_of(t):
         return max(j for j, s in enumerate(starts) if j == 0 or t >= s)
     kc = [chunk_of(float(t)) for t in vis_t]
@@ -120,9 +119,10 @@ def forward_feat_ref(m, B, mask):
     xv = encode_ref(m, B, vis)
     hd = m.d // m.heads
     ang = lambda i: (rope_angles(B["t_phys"][i], hd, *m.lam_t),
-                     rope_angles(B["wire_pos"][i], hd, *m.lam_w) if m.wire_rope else None)
+                     rope_angles(B["wire_pos"][i], hd, *m.lam_w))
     (qat, qaw), (kat, kaw) = ang(msk), ang(vis)
-    band, plane = B["band_id"][msk], B["plane_id"][msk]
+    plane = B["plane_id"][msk]
+    band = torch.zeros_like(plane)                      # a token holds every band: band 0
     g, b = m.film(band, plane, B["wirefeat"][msk])
     qm = g * m.mask_tok.expand(msk.numel(), m.d) + b + m.band_emb(band) + m.plane_emb(plane)
     qg, kg = decoder_groups_ref(m, B, B["t_phys"][vis], B["t_phys"][msk])
@@ -148,7 +148,7 @@ def forward_feat_ref(m, B, mask):
 def group_ids(m, B, idx):
     """Per layout, the model's group of each row of ``idx`` (from ``_groups``' order and cu)."""
     out = []
-    for o, cu, mx, _ in m._groups(B, idx):
+    for o, cu, mx in m._groups(B, idx):
         gid = torch.empty(o.numel(), dtype=torch.long)
         gid[o] = torch.repeat_interleave(torch.arange(cu.numel() - 1), (cu[1:] - cu[:-1]).long())
         out.append(gid)
@@ -162,7 +162,7 @@ def test_the_encoder_attends_within_the_events_chunks_restricted_to_the_visible(
     m, B = model(), make_batch()
     vis = (~MASKS[which](B)).nonzero().squeeze(1)
     at, aw = m._angles(B)
-    x, _ = m._encode(B, vis, at[vis], None if aw is None else aw[vis])
+    x = m._encode(B, vis, at[vis], None if aw is None else aw[vis])
     assert torch.equal(x, encode_ref(m, B, vis))
 
 
@@ -173,7 +173,7 @@ def test_a_masked_view_leaves_the_other_views_their_full_visibility_groups():
     hidden = torch.isin(B["plane_id"], torch.tensor([2, 4]))
     vis = (~hidden).nonzero().squeeze(1)
     at, aw = m._angles(B)
-    x, _ = m._encode(B, vis, at[vis], None if aw is None else aw[vis])
+    x = m._encode(B, vis, at[vis], None if aw is None else aw[vis])
     assert torch.equal(x, encode_ref(m, B, vis))
 
 
@@ -196,7 +196,7 @@ def test_no_group_holds_more_than_its_size_and_the_bound_covers_it():
     m, B = model(), make_batch(900)
     for ratio in (0.0, 0.5, 0.75, 0.95):
         vis = (~random_mask(900, ratio, 5)).nonzero().squeeze(1)
-        for (o, cu, mx, _), g in zip(m._groups(B, vis), (m.gp, m.gd, m.gp, m.gd)):
+        for (o, cu, mx), g in zip(m._groups(B, vis), (m.gp, m.gd, m.gp, m.gd)):
             L = cu[1:] - cu[:-1]
             assert int(L.max()) <= min(mx, g) and int(L.sum()) == vis.numel()
             assert torch.equal(torch.sort(o).values, torch.arange(vis.numel()))
@@ -217,7 +217,7 @@ def test_masked_only_features_are_the_reference(which, kw):
 def test_a_chunk_with_queries_and_no_keys_joins_the_previous_keyed_chunk():
     m, B = model(), make_batch(300)
     ta = torch.sort(B["t_phys"]).values
-    lo, hi = ta[m.gd], ta[2 * m.gd]                     # the event's second drift chunk
+    lo, hi = ta[m.gdec], ta[2 * m.gdec]                     # the event's second drift chunk
     mask = random_mask(300, 0.5, 4) | ((B["t_phys"] >= lo) & (B["t_phys"] < hi))
     f, rows = m.forward_feat(B, mask, masked_only=True)
     fr, rr = forward_feat_ref(m, B, mask)
@@ -234,7 +234,7 @@ def test_a_query_sees_only_its_chunks_keys():
     pos = lambda i: (B["t_phys"][i], at[i], None if aw is None else aw[i])
     out = lambda xv: m._decode(q, xv, pos(msk), pos(vis), B["t_phys"])
     ta = torch.sort(B["t_phys"]).values
-    first = B["t_phys"] < ta[m.gd]                       # the event's first drift chunk
+    first = B["t_phys"] < ta[m.gdec]                       # the event's first drift chunk
     x2 = xv.clone(); x2[~first[vis]] += 1.0
     assert torch.equal(out(xv)[first[msk]], out(x2)[first[msk]])
     x3 = xv.clone(); x3[first[vis]] += 1.0
@@ -254,14 +254,6 @@ def test_the_objective_trains_through_event_groups():
 
 # ---- the config ------------------------------------------------------------------------------
 
-def test_a_run_that_recorded_the_event_grouping_still_loads():
-    """The event-group pilot recorded ``groups="event"``: the one grouping now, so it is dropped."""
-    from helix.model.checkpoint import model_config
-    m = build_fm(model_config({"model": {"type": "Coeff-FM", **SMALL, "groups": "event"}}))
-    torch.manual_seed(0); ref = build_fm(SMALL)
-    assert set(m.state_dict()) == set(ref.state_dict())
-
-
 def test_the_pretraining_config_groups_4096_and_8192_event_tokens():
     pimm = pytest.importorskip("pimm")                   # noqa: F841
     import os
@@ -272,7 +264,11 @@ def test_the_pretraining_config_groups_4096_and_8192_event_tokens():
         cfg = Config.fromfile(os.path.join(root, "configs", "pimm", "fm.py"))
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root this site does not configure: {exc}")
-    assert (cfg.model["gp"], cfg.model["gd"]) == (4096, 8192)
+    import inspect
+    from helix.model.fm import FMModel
+    p = inspect.signature(FMModel).parameters
+    got = [cfg.model.get(k, p[k].default) for k in ("gp", "gd", "gdec")]
+    assert got[:2] == [4096, 8192] and got[2] in (None, 8192)       # gdec: gd's
 
 
 # ---- the kernel ----------------------------------------------------------------------------
@@ -291,7 +287,7 @@ def test_flash_varlen_takes_zero_length_groups():
 
 @cuda
 def test_event_groups_on_the_gpu_match_the_cpu():
-    m, B = model(qk_norm=True), make_batch(600)
+    m, B = model(), make_batch(600)
     mask = random_mask(600, 0.75, 8)
     ref, _ = m.forward_feat(B, mask, masked_only=True)
     mc = m.cuda(); Bc = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in B.items()}

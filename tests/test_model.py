@@ -20,7 +20,7 @@ from helix.model.schedule import param_group_ratios  # noqa: E402
 # categorical and refuses to run without its bin edges, the config is strict, and
 # the masking policy mixes modes per step.
 
-SMALL = dict(n_slot=8, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1, heads=4,
+SMALL = dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
              n_bins=16)
 
 
@@ -145,7 +145,7 @@ def test_plane_frac_mixes_modes_per_step():
 
     # An explicit mode= overrides the policy and skips the draw entirely.
     model = build_fm(dict(SMALL), plane_frac=1.0)
-    assert not whole_plane(model.make_mask(B, mode="random"))
+    assert not whole_plane(model.make_mask(B, mode="block"))
 
 
 # ---- training contracts ------------------------------------------------------------------
@@ -175,14 +175,14 @@ def _loc_batch(n=6000, seed=0):
 
 # ---------------------------------------------------------------- muP contract
 
-@pytest.mark.parametrize("d,d_base", [(64, 64), (128, 64), (256, 64)])
-def test_hidden_lr_scales_as_one_over_width_multiplier(d, d_base):
-    """HIDDEN gets base_lr/m; everything else base_lr. That is the whole of muP's
+@pytest.mark.parametrize("d", [128, 256, 512])
+def test_hidden_lr_scales_as_one_over_width_multiplier(d):
+    """HIDDEN gets base_lr/m (m = d / 128); everything else base_lr. That is the whole of muP's
     LR rule, and it must hold AT EVERY WIDTH -- which is exactly what a frozen
     group list could not express, since the groups change with d."""
-    m = build_fm(dict(SMALL, d=d, heads=max(1, d // 16), mup=True, d_base=d_base))
+    m = build_fm(dict(SMALL, d=d))
     groups = m.param_groups(1e-3, weight_decay=0.05)
-    mult = d / d_base
+    mult = d / 128
     lrs = sorted({g["lr"] for g in groups})
     assert lrs == sorted({1e-3, 1e-3 / mult}) if mult != 1 else lrs == [1e-3]
 
@@ -192,11 +192,8 @@ def test_mup_leaves_the_init_at_the_default():
     1/m on top made it 1/(fan_in m), 6x too small in variance at d768. So muP changes the LRs
     and the readout multiplier, never a drawn weight."""
     torch.manual_seed(0)
-    a = build_fm(dict(SMALL, d=256, heads=16, mup=True, d_base=64))
-    torch.manual_seed(0)
-    b = build_fm(dict(SMALL, d=256, heads=16, mup=False))
-    for (n, p), q in zip(a.named_parameters(), b.parameters()):
-        assert torch.equal(p, q), n
+    a = build_fm(dict(SMALL, d=256))
+    assert a.m == 2
     w = a.enc[0].mlp[0].weight
     assert float(w.var()) == pytest.approx(1 / (3 * w.shape[1]), rel=0.05)
 
@@ -205,7 +202,7 @@ def test_weight_decay_is_decoupled_from_the_mup_lr_scaling():
     """AdamW applies decay as lr*wd*p, so a hidden lr of base/m would shrink
     effective decay by 1/m across width -- a width-scaling confound. The hidden
     group's wd is multiplied by m so lr*wd is width-invariant."""
-    m = build_fm(dict(SMALL, d=128, heads=8, mup=True, d_base=64))
+    m = build_fm(dict(SMALL, d=256))
     for g in m.param_groups(1e-3, weight_decay=0.05):
         if g["weight_decay"] != 0.0:                    # skip the nodecay group
             assert g["lr"] * g["weight_decay"] == pytest.approx(1e-3 * 0.05), \
@@ -225,7 +222,7 @@ def test_one_dimensional_parameters_never_get_weight_decay():
 
 def test_every_trainable_parameter_lands_in_exactly_one_group():
     """A parameter in no group is never optimised; in two, it is updated twice."""
-    m = build_fm(dict(SMALL, mup=True, d_base=32))
+    m = build_fm(dict(SMALL))
     seen = [p for g in m.param_groups(1e-3, weight_decay=0.05) for p in g["params"]]
     ids = [id(p) for p in seen]
     trainable = [p for p in m.parameters() if p.requires_grad]
@@ -235,7 +232,7 @@ def test_every_trainable_parameter_lands_in_exactly_one_group():
 
 # ------------------------------------------------------- mask reproducibility
 
-@pytest.mark.parametrize("mode", ["random", "block", "plane"])
+@pytest.mark.parametrize("mode", ["block", "plane"])
 def test_the_same_generator_seed_gives_the_same_mask(mode):
     """Reproducibility is the contract; the exact token selection is NOT.
 
@@ -252,16 +249,9 @@ def test_the_same_generator_seed_gives_the_same_mask(mode):
 def test_different_seeds_give_different_masks():
     """The counterpart: a seeded draw must still be a DRAW, not a constant."""
     B = _batch()
-    draws = {make_mask(B, "random", 0.5, 1, torch.Generator().manual_seed(s))
+    draws = {make_mask(B, "block", 0.5, 1, torch.Generator().manual_seed(s))
              .numpy().tobytes() for s in range(6)}
     assert len(draws) > 1, "the mask ignores its generator"
-
-
-def test_random_mode_honours_the_ratio():
-    B = _batch(n=4000)
-    for ratio in (0.25, 0.75):
-        m = make_mask(B, "random", ratio, 1, torch.Generator().manual_seed(3))
-        assert abs(float(m.float().mean()) - ratio) < 0.03
 
 
 def _mixed(inv, m):
@@ -274,7 +264,7 @@ def _mixed(inv, m):
 @pytest.mark.parametrize("scale", [0, 2])
 def test_block_mode_hides_every_band_of_a_block_together(scale):
     """No block is partly hidden: a hidden token never has a visible token of another band in its
-    view's region. Random masking leaves most locations partly hidden."""
+    view's region."""
     from helix.model.fm import block_ids, block_mask
     B = _loc_batch()
     off = torch.tensor([0.3, 0.7])
@@ -282,8 +272,6 @@ def test_block_mode_hides_every_band_of_a_block_together(scale):
     m = block_mask(B, 0.75, scale, off, torch.Generator().manual_seed(1))
     assert _mixed(inv, m) == 0
     assert abs(float(m.float().mean()) - 0.75) <= float(cnt.max()) / (2 * B["n_cells"]) + 1e-9
-    loc, _ = block_ids(B, 0, torch.zeros(2))
-    assert _mixed(loc, make_mask(B, "random", 0.75, 1, torch.Generator().manual_seed(1))) > 500
 
 
 def test_blocks_are_views_regions_and_exist_only_where_tokens_are():
@@ -334,7 +322,7 @@ def test_a_step_updates_exactly_the_parameters_that_got_gradient():
     Every parameter carrying gradient moves, and nothing else does.
     """
 
-    model = binned(build_fm(dict(SMALL, mup=True, d_base=32)))
+    model = binned(build_fm(dict(SMALL)))
     B = make_batch(n_slot=SMALL["n_slot"], n_band=SMALL["n_band"],
                    n_plane=SMALL["n_plane"])
     opt = torch.optim.AdamW(model.param_groups(1e-2, weight_decay=0.0))
@@ -418,8 +406,7 @@ def test_plane_frac_steps_mask_planes_in_every_volume():
 # a real LambdaLR over muP's groups covers the behaviour that matters without
 # pimm installed. `helix.model.schedule.param_group_ratios` reads the ratios back.
 
-ARCH = dict(n_slot=16, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
-            heads=4, mup=True, d_base=32, n_bins=16)
+ARCH = dict(n_slot=16, slot_band=[0] * 16, n_band=4, n_plane=6, d=256, blocks=2, dec_blocks=1, n_bins=16)
 LR, WD = 3e-4, 0.05
 
 
@@ -433,7 +420,7 @@ def _opt():
 def test_ratios_capture_the_width_multiplier():
     _, opt = _opt()
     ratios = param_group_ratios(opt.param_groups, LR)
-    m_width = ARCH["d"] // ARCH["d_base"]
+    m_width = ARCH["d"] // 128
     assert any(abs(r - 1.0 / m_width) < 1e-12 for r in ratios), (
         f"no group scaled by 1/m = {1/m_width}; muP is not active")
     assert any(abs(r - 1.0) < 1e-12 for r in ratios), "no unscaled group"
@@ -546,13 +533,6 @@ def test_pad_input_columns_copies_the_old_columns_and_zeros_the_new():
     assert pad_input_columns(old, new.state_dict())["embed.weight"].shape[1] == 3 * N   # never shrinks
 
 
-def test_a_frozen_encoder_refuses_the_channel():
-    """The channel's columns start at zero; frozen they would stay zero, a silent no-op."""
-    from helix.model.denoise import build_denoise
-    with pytest.raises(ValueError, match="freeze_encoder"):
-        build_denoise("/nonexistent-run", freeze_encoder=True, lin_amp_scale=30.0)
-
-
 def test_pad_input_columns_pads_only_the_embedding():
     """Any other widened matrix is a real architecture mismatch: left unpadded, so a strict load
     refuses it instead of loading zeros."""
@@ -563,3 +543,64 @@ def test_pad_input_columns_pads_only_the_embedding():
     k = next(k for k, v in sd.items() if v.dim() == 2 and k != "embed.weight")
     sd[k] = sd[k][:, :-1].clone()                       # as if a checkpoint had a narrower layer
     assert pad_input_columns(new, sd)[k].shape == sd[k].shape
+
+
+# ------------------------------------------------------------ the mask-ratio range
+
+def _drawn(seed, lo, hi):
+    """The share a ``(lo, hi)`` mask draws first from a CPU generator seeded ``seed``."""
+    return lo + (hi - lo) * float(torch.rand(1, generator=torch.Generator().manual_seed(seed))[0])
+
+
+def test_a_ratio_range_draws_a_share_per_step_within_it():
+    """``mask_ratio=(lo, hi)``: each step hides a share drawn uniformly from [lo, hi], and the share
+    varies from step to step."""
+    lo, hi = 0.5, 0.95
+    B = _loc_batch()
+    model = build_fm(dict(SMALL, mask_mode="block", mask_ratio=(lo, hi)))
+    shares = []
+    for seed in range(40):
+        r = _drawn(seed, lo, hi)
+        assert lo <= r <= hi
+        share = float(model.make_mask(B, gen=torch.Generator().manual_seed(seed)).float().mean())
+        assert abs(share - r) < 0.01, (seed, r, share)
+        shares.append(share)
+    assert min(shares) < 0.6 and max(shares) > 0.85, "the share does not span its range"
+    assert len({round(s, 4) for s in shares}) > 30
+
+
+def test_a_ratio_range_is_reproducible_under_a_fixed_generator():
+    B = _loc_batch()
+    draws = {make_mask(B, "block", (0.5, 0.95), 1, torch.Generator().manual_seed(7), block_scales=3)
+             .numpy().tobytes() for _ in range(5)}
+    assert len(draws) == 1
+
+
+def test_a_fixed_ratio_draws_no_share():
+    """A number draws nothing extra, so the evaluator's seeded masks are its own sequence: the
+    scale, then the offset, then the block order."""
+    from helix.model.fm import block_mask
+    B = _loc_batch()
+    g = torch.Generator().manual_seed(5)
+    sc = int(torch.randint(0, 1, (), generator=g))
+    ref = block_mask(B, 0.75, sc, torch.rand(2, generator=g).double(), g)
+    assert torch.equal(make_mask(B, "block", 0.75, 1, torch.Generator().manual_seed(5)), ref)
+
+
+def test_mask_ratio_accepts_a_pair_from_a_config_and_refuses_nonsense():
+    """A config read back from JSON holds the pair as a list; build_fm makes it a tuple of
+    floats. Anything else is refused at build, not on the first step."""
+    from helix.model.fm import mask_ratio_spec
+    assert build_fm(dict(SMALL, mask_ratio=[0.5, 0.95])).mask_ratio == (0.5, 0.95)
+    assert build_fm(dict(SMALL, mask_ratio=0.75)).mask_ratio == 0.75
+    for bad in ((0.9, 0.5), (0.5,), (0.2, 0.5, 0.9), 1.5, (-0.1, 0.5)):
+        with pytest.raises(ValueError):
+            mask_ratio_spec(bad)
+
+
+def test_plane_steps_ignore_the_ratio_range():
+    """A plane step hides whole views whatever ``mask_ratio`` is."""
+    B = _loc_batch()
+    a = make_mask(B, "plane", (0.5, 0.95), 1, torch.Generator().manual_seed(2))
+    b = make_mask(B, "plane", 0.75, 1, torch.Generator().manual_seed(2))
+    assert torch.equal(a, b)

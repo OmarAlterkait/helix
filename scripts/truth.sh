@@ -1,7 +1,7 @@
 #!/bin/bash
 # The cells truth of a whole corpus run on a cell grid (scripts/build_truth.py), as a CPU job array.
 #
-#   scripts/truth.sh submit GRID OUT [CORPUS]     e.g.  scripts/truth.sh submit 2x16 OUT
+#   scripts/truth.sh submit GRID OUT [CORPUS]     e.g.  scripts/truth.sh submit 1x4 OUT
 #   scripts/truth.sh task   GRID OUT CORPUS       (inside an array task: its block of shards)
 #
 # It reads the campaign's hits / step_deposit / labels / edep-sim steps at HELIX_SIM_ROOT, so it

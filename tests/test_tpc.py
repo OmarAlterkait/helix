@@ -425,7 +425,7 @@ def test_task_paths(tmp_path):
 # ------------------------------------------------------------------------------- the build source
 def test_sim_source_events_carry_the_campaign_identity(tmp_path):
     """The source's events: ident (group, file, campaign event id), the noise seed from it, every
-    plane present (the empty volume's as zeros), the clean planes the file's own."""
+    plane present (the empty volume's too) at the file's geometry, noise on each."""
     pytest.importorskip("pimm_data")
     Sim = _source()
     t = write_task(str(tmp_path), first_job=85, n_events=3, empty={(1, 1)})
@@ -439,14 +439,12 @@ def test_sim_source_events_carry_the_campaign_identity(tmp_path):
     assert [e["ident"]["noise_seed"] for e in evs] == [src.seed(t["sensor"], ev) for ev in (17000, 17001, 17002)]
     assert len({e["ident"]["noise_seed"] for e in evs}) == 3
     lay = io.sensor_layout(t["sensor"])
-    for pos, e in enumerate(evs):
-        assert set(e["planes"]) == set(e["clean"]) == set(range(6))
+    for e in evs:
+        assert set(e["planes"]) == set(range(6))
         for lab in lay.plane_labels:
             g = lay.plane_gid(lab)
-            np.testing.assert_array_equal(e["clean"][g].numpy(), t["truth"][(pos, lab)])
             assert e["planes"][g].shape == (lay.n_wires(lab), N_TICKS)
             assert float(e["planes"][g].std()) > 0                 # noise is there, empty plane or not
-    assert all(not e.any() for g, e in evs[1]["clean"].items() if g >= 3)
     attrs = src.shard_attrs()["provenance"]
     assert attrs["sim"] == dict(campaign=CAMPAIGN, jaxtpc=["abc"])
 
