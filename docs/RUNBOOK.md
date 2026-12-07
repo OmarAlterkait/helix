@@ -256,7 +256,7 @@ gate. Read `views`: a difference carried by one view is not a win.
 | runs | `HELIX_EXP` | `$CFS/m5238/users/oalter/exp/helix` (S3DF runs: `.../exp_s3df`) | `/sdf/data/neutrino/omara/exp/helix` |
 | bin tables | `HELIX_ARCHIVE` | `$CFS/m5238/users/oalter/archive` | `/sdf/data/neutrino/omara/archive` |
 | campaign | `HELIX_SIM_ROOT` | `$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data` | `.../doraemon_campaigns/doraemon_2026_f3_10k/data` |
-| pimm | `HELIX_PIMM_ROOT` | `$HOME/nu/pimm-pin2` (pinned) | `/sdf/group/neutrino/omara/pimm-fm` |
+| pimm | `HELIX_PIMM_ROOT` | `$HOME/nu/pimm-pin3` (pinned) | `/sdf/group/neutrino/omara/pimm-fm` |
 | transient | `HELIX_SCRATCH` | `$SCRATCH/helix`: `launcher-venv/`, `trees/`, `cache/` (XDG_CACHE_HOME) | not set |
 
 **NERSC containers:** shifter in batch (submit.sh jobs, `corpus.sh`, `HELIX_INTERACTIVE=0`),
