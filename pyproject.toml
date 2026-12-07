@@ -96,4 +96,4 @@ include = ["helix*"]
 #
 # THIS REVISION IS LOCKSTEP WITH helix. container/install.sh reads it from here, and the pimm
 # checkout that trains must pin the same one (tests/test_pimm_config.py).
-pimm-data = { git = "https://github.com/OmarAlterkait/pimm-data", rev = "2b20573ca14f1d06bcc40df8ee8c4e38b13fd94a" }
+pimm-data = { git = "https://github.com/OmarAlterkait/pimm-data", rev = "f2cda54fda838f609c8786ef17916845e5170f25" }

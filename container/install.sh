@@ -189,8 +189,8 @@ names = set(TRANSFORMS.module_dict)
 assert tuple(int(x) for x in pimm_data.__version__.split(".")[:2]) >= (0, 4), \
     f"stale pimm_data {pimm_data.__version__}"
 assert "Densify" in names, "pimm_data lost Densify"
-for gone in ("AddNoise", "Digitize"):
-    assert gone not in names, f"pimm_data still registers {gone}: lockstep violated"
+for need in ("AddNoise", "Digitize"):   # the noise model, pimm-data #14
+    assert need in names, f"pimm_data lacks {need}: older than the pinned revision"
 
 import pytest as _pt
 import torch as _t
@@ -201,7 +201,7 @@ import torch as _t
 
 # Modules the boundary move DELETED. The registry check above cannot see these:
 # they register nothing, so it passed while an image shipped all five.
-for _gone in ("pimm_data.noise", "pimm_data.noise_jax", "pimm_data.coeff",
+for _gone in ("pimm_data.noise_jax", "pimm_data.coeff",
               "pimm_data.coeff_verify", "pimm_data.readers.coeff_tpc"):
     assert _iu.find_spec(_gone) is None, (
         f"{_gone} was deleted from pimm-data but is installed -- a stale "
@@ -213,5 +213,5 @@ assert _iu.find_spec("jax") is None, "jax is installed; nothing in helix uses it
 
 print(f"OK: pywt {pywt.__version__}, pimm_data {pimm_data.__version__}, "
       f"pytest {_pt.__version__}, torch {_t.__version__}, "
-      f"{len(names)} transforms, forward model absent as expected")
+      f"{len(names)} transforms, the noise transforms present")
 PYCHECK
