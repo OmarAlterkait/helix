@@ -417,6 +417,38 @@ def test_init_warm_starts_from_an_epoch_of_a_run_and_is_not_reread(tmp_path):
     assert model_config(cool) == model_config(_config())
 
 
+@pimm_required
+def test_a_branch_records_its_init_runs_architecture(tmp_path):
+    """A cooldown branch is BUILT from its init run's architecture but READ back from its own
+    config, which ignores ``init``: FMTrainer must write that architecture into the branch's
+    resolved config, or a branch of a non-default width reads back at the default one."""
+    import json
+    from types import SimpleNamespace
+    pytest.importorskip("torch")
+    from test_eval import _config, _write_run
+
+    from helix.integrations.pimm.trainer import FMTrainer
+    from helix.model.checkpoint import init_point, model_config
+
+    _write_run(tmp_path / "stable")                      # iter_3.pth: epoch 1
+    c = json.load(open(tmp_path / "stable" / "resolved_config.json"))
+    json.dump(dict(c, epoch=1, batch_size=4), open(tmp_path / "stable" / "resolved_config.json", "w"))
+    p = init_point(f"{tmp_path / 'stable'}@epoch1")
+    (tmp_path / "branch").mkdir()
+    base = _config()
+    base["model"] = {k: v for k, v in base["model"].items() if k != "d"}     # fm_cooldown.py: no width
+    json.dump(base, open(tmp_path / "branch" / "resolved_config.json", "w"))
+    assert model_config(base) != model_config(p.config)
+    trainer = SimpleNamespace(cfg=SimpleNamespace(optimizer={}, lr_ref_world=None,
+                                                  save_path=str(tmp_path / "branch")),
+                              logger=SimpleNamespace(info=lambda *_: None))
+    trainer._record = lambda v: FMTrainer._record(trainer, v)
+    FMTrainer._continue_optimizer(trainer, p)
+    rec = json.load(open(tmp_path / "branch" / "resolved_config.json"))
+    assert model_config(rec) == model_config(p.config) and rec["model"]["d"] == p.config["model"]["d"]
+    assert rec["model"]["type"] == base["model"]["type"]          # merged into the section, not replacing it
+
+
 def _fm_configs(tmp_path=None):
     """``(fm, fm_cooldown)`` through pimm's own loader; with ``tmp_path``, each also dumped as pimm
     writes ``config.py`` and read back (what a resumed link reads)."""
