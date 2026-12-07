@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Submit a study: several arms of one training config, and the evaluation that follows them.
 
-    python scripts/sweep.py configs/sweeps/<study>.yaml [--dry-run] [--only TAG[,TAG]]
+    python scripts/sweep.py <study>.yaml [--dry-run] [--only TAG[,TAG]]
 
-A study file (configs/sweeps/*.yaml) is the whole study, in place of a launcher script:
+A study file is the whole study, in place of a launcher script (it lives with the study's notes,
+not in the repo):
 
     config: fm                          # configs/pimm/<config>.py
     recipe: preempt                     # configs/launch/<recipe>.yaml (default preempt)
@@ -17,7 +18,7 @@ A study file (configs/sweeps/*.yaml) is the whole study, in place of a launcher 
       suffix: _cool                     #   its run name: <arm><suffix>
       overrides: {model.init: "$HELIX_EXP/{run}"}
     after_each:                         # optional: one job per arm, once that arm has succeeded
-      command: python -m helix.eval --uprobe $HELIX_EXP/{run} --weights last --out $HELIX_EXP/{run}/eval.json
+      command: python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json
       time: "02:00:00"
     after_all:                          # optional: one job once every arm has succeeded
       command: python scripts/compare.py {runs}

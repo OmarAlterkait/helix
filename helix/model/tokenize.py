@@ -93,7 +93,7 @@ class PatchConfig:
     n_bands: int = 4                                  # A4,D4,D3,D2 (D1 dropped)
     lev: tuple = (4, 4, 3, 2)                         # DWT level per band
     delta: tuple = (-2.38, 0.62, 0.75, 0.50)          # per-band tick offset
-    toff: tuple = (-17.4, 2.6, 5.5)                   # U,V,Y sensor->drift (pb_labels.TOFF)
+    toff: tuple = (-17.4, 2.6, 5.5)                   # U,V,Y: each plane's response-time offset (ticks)
 
     def __post_init__(self):
         if any(self.tt % (1 << int(v)) for v in self.lev[:self.n_bands]):

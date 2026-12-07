@@ -3,11 +3,12 @@
 Guidance for Claude Code working in this repository.
 
 HELIX: LArTPC wire data -> coherent-noise removal and wavelet sparsification -> a coefficient
-corpus -> a masked-autoencoder FM trained on noisy coefficients -> a fine-tuned denoiser,
-evaluated against simulation truth. Read `docs/ARCHITECTURE.md` (the code), `docs/RUNBOOK.md`
-(commands) and `docs/STATUS.md` (numbers, decisions, open work) before changing anything
-substantial. History is in git and the tags `archive-2026-11` and `eval-probes-final`; docs
-describe the code as it is, not how it got there.
+corpus (`coeff_tpc_f3`) -> a masked-autoencoder FM trained on noisy coefficients (scored by
+held-out nats and the probe card) -> a fine-tuned denoiser, evaluated against simulation truth.
+Read `docs/ARCHITECTURE.md` (the code), `docs/RUNBOOK.md` (commands) and `docs/STATUS.md`
+(recipes, evidence, decisions, open work) before changing anything substantial. History is in
+git and the tags `archive-2026-11`, `eval-probes-final` and `f3-grid-2026-12`; docs describe
+the code as it is, not how it got there.
 
 ## The boundary
 
@@ -30,7 +31,9 @@ roots and scheduler facts are in `helix/sites/<site>.yaml`.
 source scripts/helix_env.sh && $HELIX_PYTHON -m helix.paths   # FIRST: site, roots, container, scheduler
 scripts/helix_run.sh python -m pytest tests -q
 scripts/submit.sh fm --resources.nnodes 4                     # training, through pimm submit, on the host
-scripts/helix_run.sh python -m helix.eval RUN --out e.json    # evaluation (an A100)
+scripts/helix_run.sh python -m helix.eval heldout RUN --out h.json   # FM: held-out nats (an A100)
+sbatch -A <account> scripts/card.sh RUN card.json             # FM: the probe card
+scripts/helix_run.sh python -m helix.eval RUN --out e.json    # denoiser
 ```
 
 `helix_run.sh` sets `PYTHONNOUSERSITE=1` (a bound home would leak `~/.local` packages into the
@@ -49,9 +52,12 @@ across nodes against shifter's 4.9). shifter is the batch runtime pimm's launche
   threshold or `tau` is a full rebuild and a new `basis_digest`, incomparable with every
   checkpoint; changing patch size, `n_bands` or masking is a config change and a retrain.
   Every shard carries its format stamp; there are no legacy read paths.
-- **Configs state intent.** No step counts (`"auto"` cadence from `FMTrainer`), no world size;
-  a variant is a `key=value` override. Warm starts are `model.init=<run>` / `model.fm=<run>`,
-  never pimm's `weight=`.
+- **One recipe per component.** `fm.py` / `fm_cooldown.py`, `denoise.py`, and `fm_smoke.py` for
+  wiring; a variant is a `key=value` override, and a study's configs are archived at a tag once
+  written up, not kept beside the recipe. No backwards compatibility for removed options: a run
+  that recorded one at another value is refused, not reinterpreted.
+- **Configs state intent.** No step counts (`"auto"` warmup, `"epoch"` saves), no world size.
+  Warm starts are `model.init=<run>` / `model.fm=<run>`, never pimm's `weight=`.
 - **Reading a run has one owner:** `helix.model.checkpoint.load_run` on pimm's run directory
   (`resolved_config.json`, `model/last`, `provenance.json`). Nothing is exported.
 - **`plane_id` serves four roles** (FiLM index, RoPE axis, masking group, plane identity). A
@@ -61,8 +67,7 @@ across nodes against shifter's 4.9). shifter is the batch runtime pimm's launche
 
 - **The global batch IS the rank count.** One event per rank (no event separation);
   `FMTrainer` refuses anything else. Configs hold one rank's batch; `submit.sh` appends
-  `batch_size=<nodes x GPUs>`. Never write the global batch into a config. `ft_eval` also
-  requires exactly 4 ranks.
+  `batch_size=<nodes x GPUs>`. Never write the global batch into a config.
 - **Provenance refuses a dirty tree.** A corpus built from an uncommitted checkout records
   `git_dirty: True` and `helix.data.verify` refuses it; this once cost a full rebuild. Build
   and train from a frozen worktree.
@@ -78,7 +83,9 @@ across nodes against shifter's 4.9). shifter is the batch runtime pimm's launche
   `OSError: [Errno 524] unable to lock file` without `HDF5_USE_FILE_LOCKING=FALSE` (the
   profile's `env:` sets it); point `UV_CACHE_DIR` at node-local `/tmp`.
 - **Training and evaluation need sm80+** (flash varlen attention): A100, never turing.
-  Corpora are built on one GPU type (d1m: turing).
+  Corpora are built on one GPU type.
+- **Held-out nats pair only on identical tokens and events.** The noise floor is measured on the
+  60 held-out events of `coeff_tpc_f3`; on another corpus `reducible` is null, by design.
 - **Never bypass the `basis_digest` refusal.** A run trained at another site has its corpus
   and FM run relocated by `helix.eval` (or `--corpus` / `--fm`); a different digest means
   another corpus.

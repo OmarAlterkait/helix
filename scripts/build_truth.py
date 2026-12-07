@@ -3,9 +3,9 @@
 ``{name}_cells_<k>.h5`` per ``{name}_coeff_<k>.h5`` (format and label: helix/data/cells.py).
 
     python scripts/build_truth.py --corpus <run dir>                             1 x 1, beside each shard
-    python scripts/build_truth.py --corpus <run dir> --grid 2x16 --out <dir>     another grid, elsewhere
+    python scripts/build_truth.py --corpus <run dir> --grid 1x4 --out <dir>      another grid, elsewhere
         [--shards 0-99] [--workers N]
-    python scripts/build_truth.py --from <dir of a finer truth> --grid 2x16 --out <dir>
+    python scripts/build_truth.py --from <dir of a finer truth> --grid 1x4 --out <dir>
 
 ``--from`` needs no simulation: it sums an existing finer truth (``{name}_cells_<k>.h5``) onto
 ``--grid`` (helix.data.cells.derive_shard).
