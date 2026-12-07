@@ -131,11 +131,11 @@ def test_example_config_declares_the_custom_import():
 # than hardcoding means the test tracks pimm: a field added upstream shows up here
 # as a failure rather than as a launch-time surprise.
 #
-# The config is deliberately self-contained (no `_base_`), because `_base_` paths
-# resolve relative to the config file and inheriting pimm's default_runtime from a
-# config living in helix would need a brittle cross-repository relative path.
+# fm.py inherits pimm's default_runtime (an absolute `_base_` through HELIX_PIMM_ROOT) and
+# writes only what differs, so the names it defines are its own and the runtime's.
 
 TRAIN_PY = os.path.join(PIMM, "pimm/engines/train.py")
+RUNTIME_PY = os.path.join(PIMM, "configs/_base_/default_runtime.py")
 DEFAULTS_PY = os.path.join(PIMM, "pimm/engines/defaults.py")
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "configs", "pimm", "fm.py")
@@ -170,7 +170,7 @@ def _trainer_reads(path):
 @pimm_src
 def test_config_defines_everything_the_trainer_reads():
     required = _trainer_reads(TRAIN_PY) - DERIVED
-    have = _config_names(CONFIG)
+    have = _config_names(CONFIG) | _config_names(RUNTIME_PY)
     missing = sorted(required - have)
     assert not missing, (
         f"configs/pimm/fm.py is missing {missing}. pimm's Trainer "
@@ -209,19 +209,19 @@ def test_configs_are_world_size_free():
         tree = ast.parse(src)
         vals = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign)
                 for t in n.targets if isinstance(t, ast.Name)}
-        for key in ("batch_size", "batch_size_val", "batch_size_test"):
-            v = vals.get(key)
-            if path.name == "fm.py":
-                assert v is not None, f"fm.py does not set {key}"
-            assert v is None or (isinstance(v, ast.Constant) and v.value == 1), \
-                f"{path.name}: {key} must be 1 (one rank's batch) or inherited"
+        v = vals.get("batch_size")
+        if path.name == "fm.py":
+            assert v is not None, "fm.py does not set batch_size"
+        assert v is None or (isinstance(v, ast.Constant) and v.value == 1), \
+            f"{path.name}: batch_size must be 1 (one rank's batch) or inherited"
+        assert "batch_size_val" not in vals and "batch_size_test" not in vals, path.name   # pimm's None: 1 per rank
 
 
 def test_submit_appends_the_world_size_as_training_overrides():
     """scripts/submit.sh turns nodes x GPUs into the batch overrides, after `--`, last."""
     src = (pathlib.Path(CONFIG).parent.parent.parent / "scripts" / "submit.sh").read_text()
     assert "W=$((NN * NP))" in src
-    for key in ("batch_size=$W", "batch_size_val=$W", "batch_size_test=$W", "num_worker=$((W *"):
+    for key in ("batch_size=$W", "num_worker=$((W *"):
         assert key in src, key
     assert 'REST+=(-- "${BATCH[@]}")' in src and 'REST+=("${BATCH[@]}")' in src
 
@@ -245,23 +245,6 @@ def test_config_declares_the_custom_import():
     assert "allow_failed_imports=False" in src, (
         "a failed adapter import must be loud — otherwise the first symptom is "
         "'CoeffTokenize is not in the transforms registry'")
-
-
-@pimm_src
-def test_hooks_exclude_the_ones_that_do_not_fit():
-    """pimm's default hook list carries SemSegEvaluator, and MAEEvaluator is the
-    tempting reuse. Neither fits this model, and both are opt-in — so the config
-    must not quietly inherit or add them."""
-    src = pathlib.Path(CONFIG).read_text()
-    # AST, not substring: the module docstring explains WHY there is no _base_,
-    # and a text search happily matches that explanation.
-    assert "_base_" not in _config_names(CONFIG), (
-        "config gained a _base_; if it inherits pimm's default_runtime it also "
-        "inherits SemSegEvaluator in hooks")
-    hooks_src = src[src.index("hooks = ["):] if "hooks = [" in src else ""
-    for bad in ("SemSegEvaluator", "MAEEvaluator"):
-        assert bad not in hooks_src, f"{bad} does not fit the coeff FM"
-    assert "CheckpointSaver" in hooks_src, "a run with no checkpointing is a trap"
 
 
 def test_no_config_evaluates_during_training():

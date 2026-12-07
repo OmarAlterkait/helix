@@ -129,10 +129,14 @@ class PatchConfig:
 
 def patch_config(cfg) -> PatchConfig:
     """A :class:`PatchConfig` from a config dict (a run's recorded one included; lists become
-    tuples, JSON has none)."""
+    tuples, JSON has none). The patch shape (``pw``, ``tt``) must be written: a missing cfg or
+    one without them is refused, never read as the default geometry."""
     if isinstance(cfg, PatchConfig):
         return cfg
-    return PatchConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in dict(cfg or {}).items()})
+    missing = [k for k in ("pw", "tt") if k not in dict(_require_cfg(cfg))]
+    if missing:
+        raise ValueError(f"tokenizer cfg {dict(cfg)} lacks {missing}: write the patch shape the model trains with")
+    return PatchConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in dict(cfg).items()})
 
 
 def _require_cfg(cfg):
@@ -284,7 +288,7 @@ def pixel_cells(plane_gid, wire, tick, band_lengths, cfg=None):
 
 
 def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
-             norm_sigma, cfg=None, dead_frac=0.0, rng=None, wire_valid=None):
+             norm_sigma, cfg=None, wire_valid=None):
     """Coefficient rows -> 2-D patch tokens holding every band (stateless, pure numpy).
 
     Values are normalised to ``arcsinh(raw / norm_sigma)`` per (plane, band).
@@ -338,8 +342,7 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     inp[cell, slot] = val
     # The target IS the (normalised) input: real detector data has no noise-free
     # counterpart, so masked prediction infers the hidden coefficients from context
-    # (Noise2Self). `tgt` differs from `inp` only where augmentation (dead_frac)
-    # blanked the input.
+    # (Noise2Self).
     tgt[cell, slot] = val
 
     # valid slots: wire-in-block < plane n_wires, the slot's coefficient inside its band.
@@ -357,16 +360,6 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     tok = (tau_s >= 0) & (tau_s < bl[sb][None, :])
     valid = (wok[:, :, None] & tok[:, None, :]).reshape(n_cells, nslot)
 
-    dead = np.zeros((n_cells, pw), bool)
-    if dead_frac > 0:                                 # wire-kill augmentation
-        rng = np.random.default_rng() if rng is None else rng
-        kill = rng.random((n_cells, pw)) < dead_frac
-        dead = kill & ((cell_wb[:, None] * pw + wi) < nw[:, None])
-        ks = np.repeat(dead, S, axis=1)
-        inp[ks] = 0.0
-        occ[ks] = False                               # killed -> not active input
-        # targets/valid unchanged: the model must still predict a dead wire
-
     # RoPE time coord: the centre of the patch's tick range, which depends only on WHICH cell it
     # is (never on its contents: `t_phys` is the masked tokens' position), TOFF-corrected so
     # planes share a zero. A token's range is its band 0's.
@@ -380,7 +373,7 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
         band=band, val=val, cell=cell.astype(np.int64),
         slot=slot.astype(np.int64), n_cells=n_cells,
         occ=occ.astype(np.float32), inp=inp, tgt=tgt, valid=valid,
-        dead=dead.astype(np.float32), cell_gid=cell_gid,
+        cell_gid=cell_gid,
         # The sorted unique cell keys, in CELL-INDEX order — so `cell_key(...)`
         # for a pixel can be searchsorted into this to find its feature row.
         # Returned rather than recomputed by callers: `np.unique` already
@@ -527,42 +520,30 @@ class CoeffTokenize:
 
     scope = "sample"
 
-    def __init__(self, part="coeff", cfg=None, dead_frac=0.0, seed=None, gids=None,
-                 n_wires=None, band_lengths=None, norm_sigma=None):
-        cfg = _require_cfg(cfg)
+    def __init__(self, part="coeff", cfg=None):
         self.part = part
         self.cfg = patch_config(cfg)
-        self.dead_frac = float(dead_frac)
-        self.seed = seed
-        self._override = dict(gids=gids, n_wires=n_wires,
-                              band_lengths=band_lengths, norm_sigma=norm_sigma)
 
     def _meta(self, sub):
-        """Shard metadata: explicit constructor args win, else the sample's
-        ``_meta`` (surfaced by the dataset from the shard ``/config``)."""
+        """Shard metadata: the sample's ``_meta`` (surfaced by the dataset from the shard
+        ``/config``)."""
         meta = dict(sub.get("_meta") or {})
-        for k, v in self._override.items():
-            if v is not None:
-                meta[k] = v
         missing = [k for k in ("gids", "n_wires", "band_lengths", "norm_sigma")
                    if meta.get(k) is None]
         if missing:
             raise KeyError(
-                f"CoeffTokenize needs {missing} — pass them to the constructor or "
-                "have the dataset put them in sample['{}']['_meta']".format(self.part))
+                f"CoeffTokenize needs {missing} in sample['{self.part}']['_meta'] (the dataset "
+                "surfaces them from the shard's /config)")
         return meta
 
     def __call__(self, data):
         sub = data[self.part]
         m = self._meta(sub)
-        rng = None if self.seed is None else np.random.default_rng(
-            self.seed ^ _name_hash(data.get("name", "")))
         tok = assemble(
             sub["band"], sub["plane_gid"], sub["wire"], sub["tau"],
             np.asarray(sub["value"]).reshape(-1),
             gids=m["gids"], n_wires=m["n_wires"], band_lengths=m["band_lengths"],
-            norm_sigma=m["norm_sigma"], cfg=self.cfg,
-            dead_frac=self.dead_frac, rng=rng, wire_valid=m.get("wire_valid"))
+            norm_sigma=m["norm_sigma"], cfg=self.cfg, wire_valid=m.get("wire_valid"))
         n_cells = tok.pop("n_cells")
         # Emit the names the model gathers, not assemble()'s cell_* vocabulary.
         # It must run HERE, before the terminal Collect — Collect selects by

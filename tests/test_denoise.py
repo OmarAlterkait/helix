@@ -6,7 +6,7 @@ out as pimm writes one. Pinned: the transform's cells are the natural covered ce
 blocks, carry their full truth charge and a presence label at the support threshold, never depend
 on the truth, and are fixed by a seed; the
 model builds from an FM run with its architecture, tokenizer and (when pretrained) weights;
-``freeze_encoder`` leaves only the head trainable; the param groups cover exactly the trainable
+the param groups cover exactly the trainable
 parameters with the head at its own LR; the categorical head's targets, presence, point
 estimate and loss (the joint cross-entropy, reported as the chain rule's two factors) are what
 their docstrings say; a denoiser run
@@ -135,35 +135,29 @@ def test_the_model_is_the_fm_runs_encoder(fm_run):
     assert not torch.isfinite(s.fm.bin_edges).any()                 # from scratch: nothing of the run
 
 
-def test_param_groups_and_freeze_encoder(fm_run):
+def test_param_groups(fm_run):
     d, _ = fm_run
-    for freeze in (False, True):
-        m = build_denoise(str(d), freeze_encoder=freeze, lr_head=7e-3, compile_blocks=False)
-        groups = m.param_groups(1e-3, weight_decay=0.05)
-        seen = [p for g in groups for p in g["params"]]
-        train = [p for p in m.parameters() if p.requires_grad]
-        assert len(seen) == len(train) and {id(p) for p in seen} == {id(p) for p in train}
-        assert {id(p) for p in groups[-1]["params"]} == {id(p) for p in m.head.parameters()}
-        assert groups[-1]["lr"] == 7e-3 and groups[-1]["weight_decay"] == 0.05
-        enc = [n for n, p in m.fm.named_parameters() if p.requires_grad]
-        if freeze:
-            assert not enc and len(groups) == 1
-        else:
-            assert enc and all(n.startswith(ENCODER_PREFIXES) for n in enc)
-            assert any(g["lr"] == 1e-3 / m.fm.m for g in groups[:-1])          # muP's hidden group
+    m = build_denoise(str(d), lr_head=7e-3, compile_blocks=False)
+    groups = m.param_groups(1e-3, weight_decay=0.05)
+    seen = [p for g in groups for p in g["params"]]
+    train = [p for p in m.parameters() if p.requires_grad]
+    assert len(seen) == len(train) and {id(p) for p in seen} == {id(p) for p in train}
+    assert {id(p) for p in groups[-1]["params"]} == {id(p) for p in m.head.parameters()}
+    assert groups[-1]["lr"] == 7e-3 and groups[-1]["weight_decay"] == 0.05
+    enc = [n for n, p in m.fm.named_parameters() if p.requires_grad]
+    assert enc and all(n.startswith(ENCODER_PREFIXES) for n in enc)
+    assert any(g["lr"] == 1e-3 / m.fm.m for g in groups[:-1])          # muP's hidden group
 
 
-@pytest.mark.parametrize("freeze", [False, True])
-def test_forward_backward_trains_what_it_should(fm_run, sample, freeze):
+def test_forward_backward_trains_what_it_should(fm_run, sample):
     d, _ = fm_run
     torch.manual_seed(0)
-    m = build_denoise(str(d), freeze_encoder=freeze, compile_blocks=False).train()
+    m = build_denoise(str(d), compile_blocks=False).train()
     out = m(_batch(_blocks(sample, seed=0, n_blocks=6)))
     assert set(out) == {"loss", "bce", "ce", "mse"} and torch.isfinite(out["loss"])
     out["loss"].backward()
     assert m.head.kv.weight.grad.abs().sum() > 0
-    g = m.fm.enc[0].qkv.weight.grad
-    assert (g is None) if freeze else (g.abs().sum() > 0)
+    assert m.fm.enc[0].qkv.weight.grad.abs().sum() > 0
     assert all(p.grad is None for n, p in m.fm.named_parameters() if n.startswith(("dec", "occ_head", "val_head")))
 
 
@@ -435,7 +429,7 @@ def _write_denoise_run(d, fm_dir, **model):
     """A denoiser run as pimm writes one: its config names the FM run and a tokenizer by
     reference; model/last/weights.pth holds its weights. ``model``: further model-section keys."""
     os.makedirs(os.path.join(d, "model", "last"), exist_ok=True)
-    cfg = {"model": {"type": "Coeff-Denoise", "fm": str(fm_dir), "pretrained": True, "freeze_encoder": False,
+    cfg = {"model": {"type": "Coeff-Denoise", "fm": str(fm_dir), "pretrained": True,
                      "lr_head": 1e-2, "compile_blocks": True, **model},
            "data": {"train": {"type": "CoeffTPCDataset", "data_root": "/nowhere", "split": ["run_x"],
                               "transform": [{"type": "CoeffTokenize", "part": "coeff", "cfg": "model"},
@@ -552,7 +546,7 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     except (SiteError, FileNotFoundError) as exc:
         pytest.skip(f"config needs a root this site does not configure: {exc}")
     m = cfg.model
-    assert m["type"] == "Coeff-Denoise" and "bins" not in m and m["pretrained"] and not m["freeze_encoder"]
+    assert m["type"] == "Coeff-Denoise" and "bins" not in m and m["pretrained"]
     assert m["lr_head"] == 1e-2 and cfg.optimizer["lr"] == 3e-3 and m["lin_amp_scale"] == 30.0
     assert "dist" not in m and "cond_charge" not in m                       # one head, a hurdle by construction
     assert cfg.scheduler["type"] == "WarmupCosineLR" and cfg.scheduler["warmup"] == "auto"

@@ -22,6 +22,10 @@ override after ``--``, e.g. ``scripts/submit.sh fm -- model.block_scales=0``. A 
 # every link of a chain); by hand, scripts/helix_run.sh.
 from helix.paths import root as _root                            # noqa: E402
 
+# pimm's runtime defaults (amp dtype, cache and anomaly switches, eval batch sizes, ...): only
+# what differs from them is written here.
+_base_ = [str(_root("HELIX_PIMM_ROOT") / "configs" / "_base_" / "default_runtime.py")]
+
 custom_imports = dict(imports=["helix.integrations.pimm"], allow_failed_imports=False)
 
 # ---------------------------------------------------------------------------- corpus
@@ -34,10 +38,7 @@ RUNS = _corpus_runs(CORPUS)
 BINS = str(_reference_table())          # helix/data/data/reference_bins.json names the grid
 
 # ---------------------------------------------------------------------------- run
-weight = None
-resume = False
 evaluate = False                        # scored afterwards (python -m helix.eval heldout / card), not in training
-test_only = False
 seed = 0
 save_path = str(_root("HELIX_EXP") / "fm")
 
@@ -45,32 +46,17 @@ from helix.paths import scheduler as _scheduler                 # noqa: E402
 
 # pimm's batch and workers are GLOBAL; one rank's values here. The FM takes one event per rank
 # (no event separation; FMTrainer refuses anything else), so the batch IS the world size, and
-# scripts/submit.sh appends batch_size / batch_size_val / batch_size_test / num_worker for the
-# launch's nodes x GPUs. Nothing here reads the world size.
+# scripts/submit.sh appends batch_size / num_worker for the launch's nodes x GPUs. Nothing here
+# reads the world size.
 batch_size = 1
-batch_size_val = 1
-batch_size_test = 1
 num_worker = int(_scheduler("train", "workers_per_gpu") or 4)
 
 # 16 epochs of the ~95k training events at a constant LR; the cooldown is a separate branch run
 # (fm_cooldown.py) from the checkpoint to be scored.
 epoch = 16
-eval_epoch = 1
 clip_grad = 1.0
-sync_bn = False
 enable_amp = True
-amp_dtype = "bfloat16"
-empty_cache = False
-empty_cache_per_epoch = False
-find_unused_parameters = False
 matmul_precision = "high"
-prefetch_factor = None
-detect_anomaly = False
-mix_prob = 0
-deterministic = False
-param_dicts = None                      # FMTrainer takes muP's groups from the model
-structured_logging = dict(enabled=False, trace_hooks=False, batch_stats_every=1,
-                          max_file_size_mb=128, backup_count=3)
 
 # ---------------------------------------------------------------------------- model
 # Merged tokens: every band's coefficients over 8 wires x 32 ticks in one 128-slot token

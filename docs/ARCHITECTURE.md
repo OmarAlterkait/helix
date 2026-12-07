@@ -179,7 +179,7 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
   slot's band, and its value is binned with that band's edges. A token's key names band 0 and its
   time `t_phys` is the centre of band 0's span in drift ticks, `(tau + delta) * 2**lev - toff`:
   `delta` is each band's atom position and `toff` each plane's response-time offset (U -17.4,
-  V 2.6, Y 5.5; the induction response reads later). The target is the input itself (noisy-only); `dead_frac` is the one
+  V 2.6, Y 5.5; the induction response reads later). The target is the input itself (noisy-only), with no
   augmentation.
 - **Encoder** (`fm.FMModel`, `blocks.py`): d1024, 12 blocks, 16 heads, QK-norm with trained
   gains, muP (`schedule.py`, d_base 128). Each block attends within fixed-size chunks of the
@@ -213,7 +213,7 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
 ## 8. The denoiser (`helix/model/denoise.py`, `helix/data/denoise.py`)
 
 `DenoiseModel` = an FM run's encoder (`FMModel.encode`: every token visible) + `CellDecoder`.
-`build_denoise(fm, pretrained, freeze_encoder, ...)` takes the FM run's architecture and
+`build_denoise(fm, pretrained, ...)` takes the FM run's architecture and
 tokenizer and, with `pretrained`, its `last` weights (`pretrained=False` is the from-scratch
 baseline). A pretrained FM loads into a `lin_amp_scale` encoder with the new columns at zero
 (`pad_input_columns`). Param groups: the encoder's muP groups plus the head at `lr_head`.

@@ -7,8 +7,7 @@ helix.data.denoise.DenoiseBlocks on the ``cells`` truth):
 * the encoder is the FM run ``model.fm`` (default ``$HELIX_EXP/fm_cooldown``, the cooled FM): its
   architecture, its tokenizer (``CoeffTokenize(cfg="model")``, filled by FMTrainer from that run)
   and, with ``model.pretrained=True``, its last weights; ``pretrained=False`` is the from-scratch
-  baseline on the same architecture; ``model.freeze_encoder=True`` keeps the encoder fixed. The
-  head joins a cell to ONE covering token (every band) and its 3 x 3 neighbourhood
+  baseline on the same architecture. The head joins a cell to ONE covering token (every band) and its 3 x 3 neighbourhood
   (:mod:`helix.model.cells_join`);
 * ``model.lin_amp_scale`` 30 adds the linear amplitude sinh(inp) / S as input columns, zero at the
   start (it tightens bright charge at unchanged detection);
@@ -49,7 +48,6 @@ model = dict(
     type="Coeff-Denoise",
     fm=str(_root("HELIX_EXP") / "fm_cooldown"),
     pretrained=True,
-    freeze_encoder=False,
     lr_head=1e-2,
     lin_amp_scale=30.0,
     support_min_q=25.0,                 # e-: presence = q above this (the label, and the evaluation's)

@@ -10,7 +10,7 @@ whole blocks of covered cells, drawn from the input alone.
 ``DenoiseModel`` = the FM encoder (``FMModel.encode``) + ``CellDecoder``. The encoder's
 architecture and tokenizer are those of the FM run ``fm`` (:func:`helix.model.checkpoint.
 load_run`); ``pretrained`` loads its weights (False: the same architecture from scratch, the
-baseline), ``freeze_encoder`` keeps them fixed. The FM's decoder, heads and mask token never
+baseline). The FM's decoder, heads and mask token never
 train (``encode`` does not reach them, and a parameter DDP never sees a gradient for would stall
 the all-reduce). ``lin_amp_scale`` > 0 gives the encoder the linear-amplitude input channel
 (``FMModel``); a pretrained FM without it loads with those columns at zero
@@ -195,20 +195,18 @@ class DenoiseModel(nn.Module):
     ``bce`` presence, ``ce`` charge given presence. ``mse`` (the charge point estimate's squared
     error on the charged cells) is logged, not trained."""
 
-    def __init__(self, fm, head, *, tokenizer=None, freeze_encoder=False, lr_head=1e-2):
+    def __init__(self, fm, head, *, tokenizer=None, lr_head=1e-2):
         super().__init__()
         self.fm, self.head = fm, head
         self.tokenizer = tokenizer                 # the FM run's PatchConfig (FMTrainer gives it to the data)
-        self.freeze_encoder, self.lr_head = bool(freeze_encoder), float(lr_head)
+        self.lr_head = float(lr_head)
         for n, p in self.fm.named_parameters():
-            if self.freeze_encoder or not n.startswith(ENCODER_PREFIXES):
+            if not n.startswith(ENCODER_PREFIXES):
                 p.requires_grad_(False)
 
     def outputs(self, B, idx, aux, nbr, group=None):
         """The head's whole output per queried cell (:meth:`CellDecoder.forward`)."""
-        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_encoder):
-            feats = self.fm.encode(B)
-        return self.head(feats, idx, aux, nbr, B, group=group)
+        return self.head(self.fm.encode(B), idx, aux, nbr, B, group=group)
 
     def join(self, B):
         """``(idx, aux, nbr, group)`` of the cells ``q_key`` (:class:`helix.data.denoise.
@@ -233,8 +231,7 @@ class DenoiseModel(nn.Module):
         return {"loss": occ + val, "bce": occ.detach(), "ce": val.detach(), "mse": mse.detach()}
 
     def param_groups(self, base_lr, weight_decay=None):
-        """The encoder's muP groups at ``base_lr`` (trainable parameters only: none when frozen)
-        plus the head's at ``lr_head`` -- ``FMTrainer.build_optimizer``'s contract."""
+        """The encoder's muP groups at ``base_lr`` (its trainable parameters) plus the head's at ``lr_head`` -- ``FMTrainer.build_optimizer``'s contract."""
         groups = self.fm.param_groups(base_lr, weight_decay=weight_decay)
         g = dict(params=list(self.head.parameters()), lr=self.lr_head)
         if weight_decay is not None:
@@ -313,7 +310,7 @@ def pad_input_columns(module, state_dict):
 ARCH_KEYS = ("lin_amp_scale", "support_min_q")
 
 
-def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, compile_blocks=True,
+def build_denoise(fm, *, pretrained=True, lr_head=1e-2, compile_blocks=True,
                   lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False, n_bins=None):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).
 
@@ -331,11 +328,6 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     import json
     import os
 
-    if freeze_encoder and lin_amp_scale:
-        # the channel's input columns start at zero (pad_input_columns): frozen, they stay zero and
-        # the option would silently do nothing
-        raise ValueError("freeze_encoder with lin_amp_scale > 0: the new input columns start at zero "
-                         "and would stay there; train the encoder, or set lin_amp_scale=0")
     from helix.model.checkpoint import load_run, model_config, n_bins_of, run_dir, tokenizer_config
     from helix.model.fm import build_fm
 
@@ -355,4 +347,4 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     tok = tokenizer_config(config)
     head = CellDecoder(enc.d, n_slot=enc.n_slot,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
-    return DenoiseModel(enc, head, tokenizer=tok, freeze_encoder=freeze_encoder, lr_head=lr_head)
+    return DenoiseModel(enc, head, tokenizer=tok, lr_head=lr_head)

@@ -171,8 +171,7 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
   the events that run had seen there (`fm_cooldown.py`'s docstring). A longer stable phase is the
   same run name with a larger `epoch=`: the chain resumes from its `model/last`.
 - **Warm starts** are `model.init=<run>@epoch<k>` (the cooldown) or `model.fm=<run or checkpoint>` (the
-  denoiser), never pimm's `weight=`. `model.pretrained=False` is from scratch;
-  `model.freeze_encoder=True` trains the head only.
+  denoiser), never pimm's `weight=`. `model.pretrained=False` is from scratch.
 - **A hung rank** dumps its stacks and exits after 300 s without a step (`StepWatchdog`); the
   NCCL flight recorder dumps on the collective timeout. The chain stops at a failure: resubmit
   the same command, which resumes.

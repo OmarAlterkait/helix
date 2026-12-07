@@ -139,7 +139,7 @@ RUN=$HELIX_EXP/$NAME
 # nothing reads WORLD_SIZE at config load. Appended last, so they win; not part of WHAT, which
 # already records the topology. (FMTrainer scales the peak LR from the same world size.)
 W=$((NN * NP))
-BATCH=(batch_size=$W batch_size_val=$W batch_size_test=$W "num_worker=$((W * ${HELIX_SLURM_TRAIN_WORKERS_PER_GPU:-4}))")
+BATCH=(batch_size=$W "num_worker=$((W * ${HELIX_SLURM_TRAIN_WORKERS_PER_GPU:-4}))")
 if [ "$seen" = 1 ]; then REST+=("${BATCH[@]}"); else REST+=(-- "${BATCH[@]}"); fi
 DRY=0; case " ${REST[*]} " in *" --dry-run "*) DRY=1 ;; esac
 # One exception: a larger `epoch=` continues the stable phase (its LR is constant, so a longer run

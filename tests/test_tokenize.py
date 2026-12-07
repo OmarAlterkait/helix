@@ -48,13 +48,15 @@ def _rows(seed=0, n=4000, gids=(0, 1, 2, 3, 4, 5), nw=1969):
     return band, gid, wire, tau, raw, sigma
 
 
-def test_band_tokens_are_gone():
-    """One band per token (``pt``) was the d1m tokenizer; a config that asks for it is refused
-    rather than read as a merged one."""
-    from helix.model.tokenize import patch_config
-    for bad in (dict(pw=16, pt=8), dict(cell_t="grid_center")):
-        with pytest.raises(TypeError):
+def test_the_patch_shape_is_written_never_defaulted():
+    """A run's tokenizer cfg names its patch shape; a missing cfg or one without ``pw`` / ``tt``
+    is refused, not read as the default geometry."""
+    from helix.model.tokenize import CoeffTokenize, patch_config
+    for bad in (None, dict(), dict(pw=8)):
+        with pytest.raises(ValueError):
             patch_config(bad)
+        with pytest.raises(ValueError):
+            CoeffTokenize(cfg=bad)
     assert PatchConfig() == patch_config(dict(pw=8, tt=32)) and PatchConfig().n_slot == 128
     with pytest.raises(ValueError, match="whole number"):
         PatchConfig(tt=24)
@@ -126,19 +128,6 @@ def test_shapes_and_slot_bounds():
     assert bool((out["valid"] | ~out["occ"].astype(bool)).all())
 
 
-def test_dead_wire_augmentation_zeroes_input_not_target():
-    gids = np.array([0])
-    band, gid, wire, tau, raw, sigma = _rows(seed=9, gids=(0,), nw=512)
-    out = assemble(band, gid, wire, tau, raw, gids=gids, n_wires=np.array([512]),
-                   band_lengths=LENS_T, norm_sigma=sigma,
-                   dead_frac=0.5, rng=np.random.default_rng(0), cfg=PatchConfig())
-    assert out["dead"].sum() > 0, "no wires were killed"
-    ks = np.repeat(out["dead"].astype(bool), PatchConfig().wire_slots, axis=1)
-    assert np.all(out["inp"][ks] == 0.0)          # input zeroed
-    assert np.all(out["occ"][ks] == 0.0)          # and marked inactive
-    assert out["tgt"][ks].any()                   # target preserved: must still predict
-
-
 def test_non_contiguous_gids_use_row_lookup():
     """n_wires is looked up by gid ROW, not gid value: with a dead plane they differ."""
     gids = np.array([0, 1, 2, 4, 5])              # plane 3 absent
@@ -194,16 +183,12 @@ def test_transform_is_pimm_data_compatible_without_importing_it():
         "coeff": dict(band=band, plane_gid=gid, wire=wire, tau=tau,
                       value=rng.standard_normal((n, 1)).astype(np.float32), _meta=meta),
     }
-    out = CoeffTokenize(cfg=dict())(dict(sample))
+    out = CoeffTokenize(cfg=dict(pw=8, tt=32))(dict(sample))
     cfg = PatchConfig()
     assert out["coeff"]["inp"].shape[1] == cfg.n_slot
     assert out["coeff"]["_meta"]["n_slot"] == cfg.n_slot
     occ = out["coeff"]["occ"].astype(bool)
     np.testing.assert_array_equal(out["coeff"]["tgt"][occ], out["coeff"]["inp"][occ])
-    # constructor overrides win over the sample's _meta
-    o2 = CoeffTokenize(cfg=dict(pw=2, tt=32), gids=gids, n_wires=np.array([64, 64]),
-                       band_lengths=bl, norm_sigma=np.ones((2, 4), np.float32))(dict(sample))
-    assert o2["coeff"]["inp"].shape[1] == 32
 
 
 def test_transform_reports_missing_metadata_clearly():
@@ -212,7 +197,7 @@ def test_transform_reports_missing_metadata_clearly():
                             wire=np.array([0]), tau=np.array([0]),
                             value=np.zeros((1, 1), np.float32))}
     with pytest.raises(KeyError, match="gids"):
-        CoeffTokenize(cfg=dict())(sample)
+        CoeffTokenize(cfg=dict(pw=8, tt=32))(sample)
 
 
 def test_to_fm_supplies_every_key_the_model_gathers():

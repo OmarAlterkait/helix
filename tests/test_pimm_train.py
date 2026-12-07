@@ -90,7 +90,7 @@ def sample():
     from helix.model.tokenize import CoeffTokenize
 
     ds = CoeffTPCDataset(data_root=CORPUS, dataset_name="sim_wire", transform=None)
-    tok = CoeffTokenize(part="coeff", cfg=dict())(ds.get_data(0))
+    tok = CoeffTokenize(part="coeff", cfg=dict(pw=8, tt=32))(ds.get_data(0))
     # CoeffCollect without importing helix.integrations.pimm (which needs pimm):
     # exercise the same logic the registered transform applies.
     out = {k: torch.from_numpy(np.ascontiguousarray(v))

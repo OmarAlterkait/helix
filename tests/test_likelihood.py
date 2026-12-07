@@ -107,7 +107,7 @@ def _event(seed=0):
     u = np.unique(np.stack([b, g, w, t], 1), axis=0)
     s = dict(name="ev", coeff=dict(band=u[:, 0], plane_gid=u[:, 1], wire=u[:, 2], tau=u[:, 3],
                                    value=rng.normal(size=len(u)) * 4, _meta=dict(norm_sigma=np.ones((3, 5)), **GEO)))
-    out = CoeffTokenize(part="coeff", cfg=CFG, seed=0)(s)["coeff"]
+    out = CoeffTokenize(part="coeff", cfg=CFG)(s)["coeff"]
     B = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in out.items() if isinstance(v, np.ndarray)}
     B["n_cells"] = B["plane_id"].shape[0]
     return B
