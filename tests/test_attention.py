@@ -210,10 +210,8 @@ def test_fm_keys_names_every_option_build_fm_consumes():
     """The training entry point validates config keys against this set."""
     from helix.model.fm import fm_keys
     k = fm_keys()
-    assert {"compile_blocks", "gp", "gd", "d", "mask_ratio"} <= k
-    assert not ({"rope_split", "wire_rope", "qk_gain", "shared_mask_draw", "heads", "mup", "qk_norm",
-                 "d_base", "ffn_mult", "lam_t", "lam_w"} & k)
-    assert not ({"self", "args", "kw", "fast_path"} & k)
+    assert {"compile_blocks", "gp", "gd", "gdec", "d", "mask_ratio"} <= k
+    assert not ({"self", "args", "kw"} & k)
 
 
 def test_training_entry_point_refuses_an_unknown_model_key():

@@ -84,19 +84,16 @@ def pimm_to_device():
 
 @pytest.fixture(scope="module")
 def sample():
-    """One real corpus event through tokenize + the collect adapter."""
+    """One real corpus event through tokenize + the registered collect transform."""
     pytest.importorskip("pimm_data")
+    pytest.importorskip("pimm")
     from helix.data import CoeffTPCDataset
+    from helix.integrations.pimm.data import CoeffCollect
     from helix.model.tokenize import CoeffTokenize
 
     ds = CoeffTPCDataset(data_root=CORPUS, dataset_name="sim_wire", transform=None)
     tok = CoeffTokenize(part="coeff", cfg=dict(pw=8, tt=32))(ds.get_data(0))
-    # CoeffCollect without importing helix.integrations.pimm (which needs pimm):
-    # exercise the same logic the registered transform applies.
-    out = {k: torch.from_numpy(np.ascontiguousarray(v))
-           for k, v in tok["coeff"].items()
-           if isinstance(v, np.ndarray) and not k.startswith("_") and k != "n_cells"}
-    return out
+    return {k: v for k, v in CoeffCollect(part="coeff")(tok).items() if torch.is_tensor(v)}
 
 
 @pimm_src

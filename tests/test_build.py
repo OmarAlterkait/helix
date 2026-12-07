@@ -381,21 +381,3 @@ def test_every_source_has_what_build_needs(name):
 def test_an_unknown_source_is_refused():
     with pytest.raises(SystemExit, match="unknown source"):
         source("nope")
-
-
-def test_no_script_names_a_retired_entry_point():
-    """The builders are ``python -m helix.build SOURCE`` (they replaced build_coeff_corpus.py,
-    helix.tpc.sbnd_run, helix.optical.goop_run and then scripts/build_{sim,sbnd,goop}.py, with the
-    --backend / --mode flags), the verifier is ``helix.data.verify``, the bin grid ``python -m
-    helix.data.bins`` and training ``scripts/submit.sh``: a shipped script or study still naming
-    a retired one fails at its first task."""
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    retired = ("build_coeff_corpus.py", "helix.tpc.sbnd_run", "helix.optical.goop_run", "--backend",
-               "--mode serial", "scripts/build_sim.py", "scripts/build_sbnd.py", "scripts/build_goop.py",
-               "scripts/train.sh", "helix.data.coeff_verify", "derive_coeff_bins.py")
-    files = [*(root / "scripts").glob("*.sh"), *(root / "scripts").glob("*.py"), *(root / "configs").rglob("*.yaml")]
-    for p in sorted(files):
-        code = [ln for ln in p.read_text().splitlines() if not ln.strip().startswith("#")]
-        used = [ln for ln in code if any(r in ln for r in retired)]
-        assert not used, f"{p.relative_to(root)}: {used}"

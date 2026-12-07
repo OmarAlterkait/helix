@@ -74,6 +74,33 @@ def test_the_cli_scores_held_out_nats(synth, tmp_path, monkeypatch):
     assert a["block75"]["reducible"] is None and b["run"]["weights"] == "iter_3.pth"
 
 
+def test_the_held_out_dataset_is_the_probe_role_of_the_corpus_on_disk(synth, tmp_path):
+    """held_out_dataset reads the run's corpus where it is (``corpus``), its probe role only, with
+    the coefficient shards' basis digest; a recorded identity that disagrees is refused."""
+    pytest.importorskip("pimm_data")
+    from test_coeff_dataset import BAND_LENGTHS, BASIS_ATTRS, FIXTURE_PROV, GIDS, N_WIRES, _ev
+    from _fixtures import write_coeff_shard
+    from helix.data.verify import corpus_identity
+    from helix.eval.heldout import held_out_dataset
+    from helix.model.checkpoint import load_run
+    d, _ = synth
+    root = tmp_path / "corpus"
+    (root / "run_x").mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    write_coeff_shard(root / "run_x" / "sim_wire_coeff_0000.h5", [_ev(rng, e) for e in range(40)],
+                      band_lengths=BAND_LENGTHS, gids=GIDS, n_wires=N_WIRES, basis_attrs=BASIS_ATTRS,
+                      dataset_name="sim_wire", provenance=FIXTURE_PROV)
+    run = load_run(d, device="cpu")
+    ident = corpus_identity(str(root), "sim_wire", "run_x")
+    run.provenance = dict(run.provenance, corpus=dict(identity=ident))
+    ds, info = held_out_dataset(run, corpus=str(root))
+    assert info["resolved"] == str(root) and info["basis_digest"] == ident["basis_digest"]
+    assert "OK" in info["check"] and 0 < len(ds) < 40                       # the probe role (10 %)
+    run.provenance["corpus"] = dict(identity=dict(ident, basis_digest="another"))
+    with pytest.raises(ValueError, match="corpus mismatch"):
+        held_out_dataset(run, corpus=str(root))
+
+
 # ---- the probe card --------------------------------------------------------------------------
 
 def test_a_probe_on_a_subset_of_rows_is_the_probe_on_those_rows():
@@ -135,6 +162,51 @@ def test_the_card_fits_its_heads_and_pairs_two_cards(tmp_path):
     np.save(f"{b}/pred_final_lin_motif_s0.npy", pr)
     with pytest.raises(ValueError, match="do not pair"):
         C.paired(a, b, arms=("final_lin",))
+
+
+def test_the_card_extracts_fits_and_assembles_on_a_run(synth, tmp_path, monkeypatch):
+    """The card's stages end to end on a run and its events (the card's event lists shrunk to the
+    synthetic corpus): extract writes one row per sampled label cell per block, fit scores every
+    arm, assemble writes the headline with its headroom, and ``pairs`` of a card with itself is 0."""
+    from helix.eval import card as C
+    from helix.eval.__main__ import main
+    d, ds = synth
+    monkeypatch.setattr(C, "card_datasets", lambda run, corpus: (_ListDS(ds[6:]), _ListDS(ds[:6]), {}))
+    monkeypatch.setattr(C, "S_FIT", 6)
+    monkeypatch.setattr(C, "S_TEST", (0, 3))
+    monkeypatch.setattr(C, "CAP_FIT", 300)
+    monkeypatch.setattr(C, "CAP_TEST", 300)
+    work, quiet = str(tmp_path / "w"), (lambda *a: None)
+    for r in range(2):
+        C.extract(str(d), work, r, 2, baselines=True, corpus="/given", log=quiet)
+    meta = [np.load(f"{work}/feat/meta_r{r}.npz") for r in range(2)]
+    assert sorted(set(meta[0]["blocks"])) == ["final", "raw", "unt"]
+    ev = np.concatenate([m["ev"][:int(m["n"])] for m in meta])
+    assert set(ev[ev >= C.OFF] - C.OFF) == set(range(6)) and set(ev[ev < C.OFF]) == {0, 1, 2}
+    assert np.bincount(np.unique(ev, return_inverse=True)[1]).max() <= 300
+    C.fit(work, baselines=True, n_boot=10, log=quiet)
+    lab = json.load(open(f"{work}/labels.json"))
+    assert set(lab["arms"]) == set(C.ARMS) | set(C.BASELINE_ARMS) and lab["n_fit_events"] == 6
+    card = C.assemble(str(d), work, str(tmp_path / "card.json"), corpus="/given", log=quiet)
+    assert card["headline"]["motif/final_lin"] == lab["arms"]["final_lin"]["motif"]["bal_acc"]
+    assert set(card["headroom"]) == {k for k in card["headline"] if k in C.FLOOR}
+    out = tmp_path / "pairs.json"
+    assert main(["pairs", work, work, "--boot", "10", "--out", str(out)]) == 0
+    diff = json.load(open(out))["diff"]
+    assert set(diff) == {f"{t}/{a}" for t in C.TASKS for a in C.ARMS}
+    assert all(v == [0.0, 0.0, 0.0] for v in diff.values())
+
+
+class _ListDS:
+    """A dataset of a list of events (hashable, as a real one is: the card keys its events by it)."""
+    def __init__(self, items):
+        self.items = list(items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def _get_data(self, i):
+        return self.items[i]
 
 
 def test_headroom_is_the_share_of_the_floor_to_ceiling_gap():
