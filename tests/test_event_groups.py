@@ -224,6 +224,43 @@ def test_a_chunk_with_queries_and_no_keys_joins_the_previous_keyed_chunk():
     assert torch.isfinite(f).all() and torch.equal(f, fr)
 
 
+def test_every_decoder_group_has_queries_and_keys(monkeypatch):
+    """Flash varlen refuses a launch whose largest group is empty, so the decoder passes none: a
+    chunk with keys and no queries is dropped (with its keys), one with queries and no keys joins
+    the previous keyed chunk. The features are still the reference's, which keeps every keyed chunk."""
+    import helix.model.blocks as blocks
+    m, B = model(), make_batch(300)
+    ta = torch.sort(B["t_phys"]).values
+    t = B["t_phys"]
+    # chunk 0 all visible (keys, no queries), chunk 2 all hidden (queries, no keys: they join
+    # chunk 1), the rest mixed
+    mask = random_mask(300, 0.5, 4) & (t >= ta[m.gdec])
+    mask |= (t >= ta[2 * m.gdec]) & (t < ta[3 * m.gdec])
+    seen, vl = [], blocks._vl_attn
+    def spy(q, k, v, cuq, cuk, mq, mk):
+        seen.append((cuq.clone(), cuk.clone(), mq, mk, k.shape[0]))
+        return vl(q, k, v, cuq, cuk, mq, mk)
+    monkeypatch.setattr(blocks, "_vl_attn", spy)
+    f, rows = m.forward_feat(B, mask, masked_only=True)
+    monkeypatch.setattr(blocks, "_vl_attn", vl)
+    fr, rr = forward_feat_ref(m, B, mask)
+    assert torch.equal(rows, rr) and torch.equal(f, fr)
+    dec = seen[-len(m.dec):]
+    n_first = int((t < ta[m.gdec]).sum())
+    for cuq, cuk, mq, mk, nk in dec:
+        lq, lk = cuq.diff(), cuk.diff()
+        assert bool((lq > 0).all()) and bool((lk > 0).all())
+        assert mq == int(lq.max()) and mk == int(lk.max())
+        assert nk == int((~mask).sum()) - n_first          # the first chunk's keys were dropped
+
+
+def test_nothing_visible_or_nothing_hidden_is_refused_by_the_decoder():
+    m, B = model(), make_batch(100)
+    for mask in (torch.ones(100, dtype=torch.bool), torch.zeros(100, dtype=torch.bool)):
+        with pytest.raises(ValueError, match="visible tokens"):
+            m.forward_feat(B, mask, masked_only=True)
+
+
 def test_a_query_sees_only_its_chunks_keys():
     """Changing the encoder output of keys in other chunks leaves a chunk's queries unchanged."""
     m, B = model(), make_batch(400)

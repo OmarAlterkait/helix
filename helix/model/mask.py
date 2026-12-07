@@ -14,8 +14,14 @@ Every placement is data-independent: boxes lie on a grid at a random offset over
 detector -- every position a token could occupy (:func:`helix.model.tokenize.token_grid`), empty
 or not -- and per volume they are hidden in a random order until ``ratio`` of the volume's tokens
 are (the box crossing it hidden if its midpoint is below: the hidden share is ``ratio`` within
-half a box's tokens). An empty box is hidden like a full one: its emptiness is part of what is
+half a box's tokens, short of the whole volume -- below). An empty box is hidden like a full one: its emptiness is part of what is
 hidden. A view step ignores ``ratio``.
+
+A volume never loses all its tokens: the box that would complete it is not hidden, and a view
+step hides the first view, in its random order, whose hiding leaves the volume a token (any view,
+unless the volume's tokens all lie in one). Without that, a scale-3 slab -- a fifth of a volume's
+drift -- at a high ratio hid whole volumes, and could hide every volume of an event: a step with
+nothing visible, which has no objective and no encoder input.
 
 So a hidden position may hold no token. The FM's objective is the likelihood of the whole hidden
 region -- which positions hold a token (existence), which slots of those are occupied, and the
@@ -111,9 +117,13 @@ def hide(B, family, ratio=0.75, scale=0, gen=None, exact=False):
 
     if family == "view":
         plane = torch.zeros(G, dtype=torch.bool, device=dev)
+        held_rows = torch.bincount(row, minlength=G)
         for v in torch.unique(vol).tolist():
             rows = torch.nonzero(vol == v)[:, 0]
-            plane[rows[torch.randperm(rows.numel(), generator=g, device=dev)[:1]]] = True
+            perm = rows[torch.randperm(rows.numel(), generator=g, device=dev)]
+            # the first view, in a random order, whose hiding leaves the volume a token
+            left = held_rows[rows].sum() - held_rows[perm]
+            plane[perm[int(torch.argmax((left > 0).to(torch.uint8)))]] = True
         hidden = valid & plane[:, None, None]
     else:
         bt = float(LOCATION[1] << int(scale))
@@ -137,7 +147,8 @@ def hide(B, family, ratio=0.75, scale=0, gen=None, exact=False):
             order = torch.randperm(boxes.numel(), generator=g, device=dev)
             c = cnt[order].cumsum(0)
             h = torch.zeros(boxes.numel(), dtype=torch.bool, device=dev)
-            h[order] = (c - cnt[order] / 2) < float(ratio) * mine.numel()
+            # the box that would complete the volume never is: a volume keeps a visible token
+            h[order] = ((c - cnt[order] / 2) < float(ratio) * mine.numel()) & (c < mine.numel())
             hidden[pos] = h[inv]
 
     tokens = hidden[row, wb, tb]

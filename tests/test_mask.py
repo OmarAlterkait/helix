@@ -30,12 +30,12 @@ MODEL = dict(n_slot=CFG.n_slot, slot_band=list(CFG.slot_band), n_band=4, n_plane
              dec_blocks=1, n_bins=16, gp=256, gd=512)
 
 
-def _event(seed=0, window=(0.1, 0.5), n=3000, cfg=CFG):
+def _event(seed=0, window=(0.1, 0.5), n=3000, cfg=CFG, views=GIDS):
     """A tokenized event (the batch the FM reads) whose charge lies in a fraction ``window`` of the
-    drift range: the rest of it is empty."""
+    drift range, on the views ``views``: the rest of it is empty."""
     rng = np.random.default_rng(seed)
     band = rng.integers(0, 4, n)
-    gi = rng.integers(0, len(GIDS), n)
+    gi = rng.choice(np.asarray(views), n)
     wire = (rng.random(n) * N_WIRES[gi]).astype(np.int64)
     tau = (BL[band] * (window[0] + (window[1] - window[0]) * rng.random(n))).astype(np.int64)
     key = (gi << 44) | (band << 40) | (wire << 20) | tau
@@ -189,7 +189,9 @@ def test_a_box_is_one_views_wire_by_time_window(scale):
 
 @pytest.mark.parametrize("family,scale", [("box", 0), ("box", 2), ("slab", 0), ("slab", 2)])
 def test_each_volume_hides_the_ratio_of_its_tokens(family, scale):
-    """Each volume hides ``ratio`` of its tokens, to within half of the largest box's tokens."""
+    """Each volume hides ``ratio`` of its tokens, to within half of the largest box's tokens --
+    short of all of them: where that would hide the volume whole, the box completing it stays
+    visible, and the share hidden is everything but that box."""
     B = _event(3, (0.0, 1.0), n=6000, cfg=FLAT)
     row, wb, tb = _token_index(B)
     tv = _vol(B)[row]
@@ -209,7 +211,61 @@ def test_each_volume_hides_the_ratio_of_its_tokens(family, scale):
             for r in (0.5, 0.75, 0.95):
                 m = hide(B, family, r, scale, _gen(seed), exact=True)
                 n = int((tv == v).sum())
-                assert abs(int(m.tokens[tv == v].sum()) - r * n) <= biggest / 2 + 1e-9
+                h = int(m.tokens[tv == v].sum())
+                assert h < n and h <= r * n + biggest / 2 + 1e-9
+                assert h >= r * n - biggest / 2 - 1e-9 or h >= n - biggest
+
+
+@pytest.mark.parametrize("family", ["box", "slab"])
+def test_a_volume_never_loses_all_its_tokens(family):
+    """Charge in a narrow drift window, so one large box holds most of a volume: at a high ratio
+    the midpoint rule would hide it whole. The box that would complete the volume is not hidden."""
+    B = _event(2, (0.40, 0.46))
+    row, _, _ = _token_index(B)
+    tv = _vol(B)[row]
+    most = 0.0
+    for seed in range(40):
+        for sc in (0, 1, 2, 3):
+            for r in (0.75, 0.95, 1.0):
+                m = hide(B, family, r, sc, _gen(seed))
+                for v in (0, 1):
+                    assert bool((~m.tokens[tv == v]).any()), (seed, sc, r, v)
+                    most = max(most, float(m.tokens[tv == v].float().mean()))
+    assert most > 0.9                      # it does hide nearly all of a volume
+
+
+def test_a_view_step_leaves_each_volume_a_token():
+    """Volume 0's tokens all lie on its first view: a view step never hides that view. Volume 1,
+    whose tokens span its views, draws as before (the first view of its random order)."""
+    B = _event(0, views=[0, 3, 4, 5])
+    row, _, _ = _token_index(B)
+    tv = _vol(B)[row]
+    vol = _vol(B)
+    hid1 = set()
+    for seed in range(30):
+        m = hide(B, "view", gen=_gen(seed), exact=True)
+        assert bool((~m.tokens[tv == 0]).any()) and bool((~m.tokens[tv == 1]).any())
+        h = _hidden(B, m)
+        planes = [g for g in range(len(GIDS)) if h[g].any()]
+        g = _gen(seed)
+        perms = [torch.nonzero(vol == v)[:, 0][torch.randperm(3, generator=g)] for v in (0, 1)]
+        assert planes[0] == next(int(p) for p in perms[0] if int(p) != 0)
+        assert planes[1] == int(perms[1][0])
+        hid1.add(planes[1])
+    assert len(hid1) == 3
+
+
+def test_a_step_with_nothing_visible_has_no_objective_and_reaches_every_parameter():
+    """Not drawn by :func:`hide` (a volume keeps a token), but a bool mask can hide everything: the
+    loss is 0 and every parameter gets a gradient (zero), as DDP's reduction requires."""
+    m = _model(existence=True).train()
+    B = _event(0)
+    for tokens in (torch.ones(B["n_cells"], dtype=torch.bool), torch.zeros(B["n_cells"], dtype=torch.bool)):
+        m.zero_grad(set_to_none=True)
+        out = m(B, Mask(tokens))
+        out["loss"].backward()
+        assert float(out["loss"]) == 0.0
+        assert all(p.grad is not None and not p.grad.any() for p in m.parameters())
 
 
 def test_the_policy_draws_its_families_at_their_rates(monkeypatch):

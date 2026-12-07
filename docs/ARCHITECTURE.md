@@ -195,14 +195,20 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
   drift-time slab of a volume (128 x 2**s ticks), or one whole view per volume (probabilities
   `p_view` 0.1, `p_slab` 0.3, boxes otherwise; s from 0..`max_scale` 3). Boxes lie on a randomly
   offset grid over the whole detector, empty ones included, and are hidden per volume until the
-  step's share of its tokens is (U[`ratio_lo`, `ratio_hi`] = U[0.5, 0.95]); a view step ignores it. The hidden
+  step's share of its tokens is (U[`ratio_lo`, `ratio_hi`] = U[0.5, 0.95]); a view step ignores it.
+  A volume never loses all its tokens (the box that would complete it stays visible; a view step
+  skips a view holding all of a volume's tokens). The hidden
   EMPTY positions are queried too (sampled at min(1, hidden tokens / hidden empty), weight
   1 / rate): the objective scores the region's existence map (`existence`, one `Linear(d, 1)`
   head) beside its content. The mask is drawn inside the model, not by a data transform: it is
   part of the objective, the evaluator replays it with fixed generators, and feature readers
   (probes, denoiser) never draw one. Grouped by `plane_id`, the token set is order-free.
 - **Decoder:** 4 CrossMAE blocks; masked queries cross-attend the visible encoded tokens in
-  drift-time chunks: the keys in equal counts, each query in the chunk covering its time.
+  drift-time chunks: the keys in equal counts, each query in the chunk covering its time. A chunk
+  with queries and no keys joins the previous keyed chunk; one with keys and no queries is dropped,
+  so every varlen group has both (flash refuses a launch whose largest group is empty). A step
+  with nothing visible or nothing hidden has no objective: its loss is 0, still a function of
+  every parameter, so DDP's reduction completes.
 - **Head and loss** (`loss.py`): per slot an occupancy logit and a **categorical value head**
   over K = 128 bins; the loss is occupancy BCE + value cross-entropy summed in nats per occupied
   hidden slot. The grid (`helix.data.bins`) is uniform in asinh on each side of zero with one bin

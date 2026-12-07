@@ -299,8 +299,11 @@ class FMModel(nn.Module):
         i.e. the times at which chunk 1, 2, ... start. Keys and queries join the chunk their
         time falls in, so a hidden view's queries meet the keys of their own time whatever is
         hidden. A chunk with queries and no keys (only at extreme masking) is merged into the
-        nearest earlier chunk that has keys (the first one, if none is earlier). Query and key
-        groups are uneven and may be empty; the varlen ``cu`` boundaries carry both."""
+        nearest earlier chunk that has keys (the first one, if none is earlier); a chunk with keys
+        and no queries is dropped, with its keys (nothing reads them). So every group has queries
+        and keys -- a group with neither would be a zero-length varlen sequence, and a step whose
+        largest group is empty is a launch flash-attention refuses -- provided the event has a
+        visible token and a query at all, which :meth:`forward_feat` requires."""
         (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
         qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
         ta = torch.sort(t_all.double()).values
@@ -309,14 +312,18 @@ class FMModel(nn.Module):
         gk = torch.searchsorted(start, kts, right=True)
         gq = torch.searchsorted(start, qts, right=True)
         keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
-        ck, cq = torch.bincount(keyed[gk], minlength=nb), torch.bincount(keyed[gq], minlength=nb)
+        gk, gq = keyed[gk], keyed[gq]
+        ck, cq = torch.bincount(gk, minlength=nb), torch.bincount(gq, minlength=nb)
+        keep = cq > 0                                    # every keyed group up to here has keys
+        okv = okv[keep[gk]]                              # the keys of the groups kept, in order
+        ck, cq = ck[keep], cq[keep]
         cuk = torch.cat([ck.new_zeros(1), torch.cumsum(ck, 0)]).to(torch.int32)
         cuq = torch.cat([cq.new_zeros(1), torch.cumsum(cq, 0)]).to(torch.int32)
         mq, mk = torch.stack([cq.max(), ck.max()]).tolist()
         qcos, qsin = rope_tables(qat[oq], qaw[oq], qm.dtype)
         kcos, ksin = rope_tables(kat[okv], kaw[okv], xv.dtype)
         cross_blk = _ckpt(_blocks(self)[1], self)
-        qp, kvp = _permute(qm, oq), _permute(xv, okv)
+        qp, kvp = _permute(qm, oq), xv[okv]
         for blk in self.dec:
             qp = cross_blk(blk, qp, kvp, qcos, qsin, kcos, ksin, cuq, cuk, mq, mk, self.fused_qk)
         return _permute(qp, _inverse(oq))
@@ -355,6 +362,10 @@ class FMModel(nn.Module):
         # below: a stable argsort of the mask lists visible rows then masked rows,
         # each ascending -- the same rows, in the same order, as nonzero().
         n_vis = int((~tok_mask).sum())
+        n_q = tok_mask.numel() - n_vis + (0 if empty is None else empty["t_phys"].numel())
+        if n_vis == 0 or n_q == 0:
+            raise ValueError(f"{n_vis} visible tokens and {n_q} queries: the decoder needs both "
+                             "(a step with neither has no objective; see FMModel._forward_one)")
         order = torch.argsort(tok_mask.to(torch.uint8), stable=True)
         vis_idx, mask_idx = order[:n_vis], order[n_vis:]
         atv, awv = at[vis_idx], aw[vis_idx]
@@ -481,6 +492,15 @@ class FMModel(nn.Module):
         # Only hidden rows (and positions) enter the objective, so only they are decoded, and the
         # value head is evaluated only on the slots it weights.
         ex = self.existence and m.empty is not None
+        n_hid = int(m.tokens.sum())
+        if n_hid == m.tokens.numel() or n_hid + (m.empty[0].numel() if ex else 0) == 0:
+            # Nothing visible, or nothing to predict: no objective. The loss is still a function
+            # of every parameter (all gradients zero), so DDP's reduction sees each one.
+            z = sum(p.sum() for p in self.parameters()) * 0.0
+            out = {"occ": z.detach(), "val": z.detach(), "loss": z}
+            if ex:
+                out["exist"] = z.detach()
+            return out
         feat, rows = self.forward_feat(B, m.tokens, masked_only=True,
                                        empty=self.empty_queries(B, m.empty) if ex else None)
         nr = rows.numel()

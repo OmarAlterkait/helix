@@ -250,8 +250,9 @@ def test_bf16_backward_produces_finite_gradients():
     the first step and never recover."""
     m = _model()
     B = _batch(n_slot=ARCH["n_slot"])
+    mask = torch.zeros(B["n_cells"], dtype=torch.bool); mask[::2] = True
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        loss = m(B)["loss"]
+        loss = m(B, mask=mask)["loss"]
     loss.backward()
     grads = [(n, p.grad) for n, p in m.named_parameters() if p.grad is not None]
     assert grads, "no gradients at all"
