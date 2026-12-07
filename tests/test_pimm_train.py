@@ -349,8 +349,6 @@ def test_step_after_resume_matches_uninterrupted_training(tmp_path):
 
 # ---- the WSD schedules -------------------------------------------------------------------
 
-# WSDCooldownLR: pure cooldown at stable_frac=0, full warmup-stable-decay above.
-
 def _lrs(steps, **kw):
     from helix.integrations.pimm.trainer import WSDCooldownLR
     opt = torch.optim.SGD([torch.zeros(1, requires_grad=True)], lr=1.0)
@@ -363,19 +361,10 @@ def _lrs(steps, **kw):
 
 
 @needs_pimm
-def test_stable_frac_zero_is_the_plain_cooldown():
+def test_the_cooldown_is_one_minus_sqrt_to_its_floor():
     lr = _lrs(100, total_steps=100, warmup=0)
     assert lr[0] == 1.0 and lr[25] == pytest.approx(0.5)
     assert lr[100] == pytest.approx(1e-3)
-
-
-@needs_pimm
-def test_warmup_then_flat_then_one_minus_sqrt():
-    lr = _lrs(110, total_steps=110, warmup=10, stable_frac=0.5)
-    assert lr[5] == pytest.approx(0.5)                       # warmup
-    assert all(v == 1.0 for v in lr[10:61])                  # flat to 10 + 50
-    assert lr[85] == pytest.approx(1 - math.sqrt(0.5))       # halfway down
-    assert lr[110] == pytest.approx(1e-3)                    # floor
 
 
 # ---- the derived cadences (helix.model.schedule) -----------------------------------------

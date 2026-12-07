@@ -50,7 +50,7 @@ from __future__ import annotations
 import os
 from dataclasses import asdict, dataclass
 
-__all__ = ["Context", "evaluate", "evaluate_heldout", "evaluate_probe", "resolve_exp"]
+__all__ = ["Context", "evaluate", "evaluate_probe", "resolve_exp"]
 
 
 @dataclass
@@ -200,8 +200,3 @@ def evaluate_probe(path, *, metrics=None, arms=None, corpus=None, max_events=Non
                "random initial weights drawn under this seed"), metrics=m.result())
     return out
 
-
-def evaluate_heldout(paths, **kw):
-    """Held-out nats of FM checkpoints (:func:`helix.eval.heldout.evaluate_heldout`)."""
-    from helix.eval.heldout import evaluate_heldout as run
-    return run(paths, **kw)

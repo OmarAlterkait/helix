@@ -1483,18 +1483,3 @@ def test_cell_charge_reads_the_truth_and_zeros_the_rest():
     cells = dict(key=np.array([5, 2, 9], np.int64), q=np.array([50.0, 20.0, 90.0]))
     assert W.cell_charge(cells, [2, 3, 9, 5]).tolist() == [20.0, 0.0, 90.0, 50.0]
     assert W.cell_charge(dict(key=np.zeros(0, np.int64), q=np.zeros(0)), [1]).tolist() == [0.0]
-
-
-# ---- sub-cells ----------------------------------------------------------------------------
-
-def test_sub_cells_tile_their_parent():
-    from helix.eval.denoise import sub_cells
-    keys = C.fkey(np.array([0, 4, 5]), np.array([0, 7, 300]), np.array([-3, 0, 250]))
-    sk = sub_cells(keys, GRID, (1, 4))
-    assert sk.shape == (3, 8) and len(np.unique(sk)) == 24
-    g, w, t = C.unkey(sk.ravel())
-    pg, pw, pt = C.unkey(keys)
-    assert (g == np.repeat(pg, 8)).all() and (w // 2 == np.repeat(pw, 8)).all() and (t // 4 == np.repeat(pt, 8)).all()
-    assert (sub_cells(keys, GRID, GRID).ravel() == keys).all()
-    with pytest.raises(ValueError, match="whole number"):
-        sub_cells(keys, GRID, (3, 4))

@@ -371,7 +371,6 @@ def main(argv=None):
     ap.add_argument("data_root", help="a corpus root with _calib/CHUNKS.txt, or a run dir (with --dataset-name)")
     ap.add_argument("--dataset-name", default=None)
     ap.add_argument("--expect", type=int, default=None, help="expected total event count (a run dir)")
-    ap.add_argument("--modalities", nargs="*", choices=["coeff"], help=argparse.SUPPRESS)   # coeff is the only one
     a = ap.parse_args(argv)
     if a.dataset_name is None and not os.path.exists(os.path.join(a.data_root, "_calib", "CHUNKS.txt")):
         ap.error("--dataset-name is required unless DATA_ROOT has _calib/CHUNKS.txt")

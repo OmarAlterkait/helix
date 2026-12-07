@@ -196,15 +196,15 @@ def test_sde_scales_every_group_and_the_warmup_in_events(monkeypatch):
 
 @needs_pimm
 def test_sde_counts_save_spacing_in_events(monkeypatch):
-    """A written save_freq is steps at lr_ref_world; "auto" is the reference run's over the same
-    events; "epoch" is an epoch (events already). With an absolute LR, all three are steps."""
+    """"auto" is the reference run's spacing over the same events; "epoch" is an epoch (events
+    already); a written save_freq is this run's steps. With an absolute LR, all three are steps."""
     hooks = lambda: [dict(type="CheckpointSaverIteration", save_freq=1000),
                      dict(type="CheckpointSaverIteration", save_freq="auto"),
                      dict(type="CheckpointSaverIteration", save_freq="epoch")]
     t = _stub_trainer(4, monkeypatch, hooks=hooks())
     t._resolve_cadence()
     assert [h["save_freq"] for h in t.cfg.hooks] == [
-        4000, round(cadence.save_every(10_000) / 0.25), 40_000]
+        1000, round(cadence.save_every(10_000) / 0.25), 40_000]
     t = _stub_trainer(4, monkeypatch, lr_ref_world=None, hooks=hooks())
     t._resolve_cadence()
     assert [h["save_freq"] for h in t.cfg.hooks] == [1000, cadence.save_every(40_000), 40_000]
@@ -220,15 +220,6 @@ def test_sde_at_the_reference_world_changes_nothing(monkeypatch):
             assert ga[key] == gb[key], key
     a._resolve_cadence(); b._resolve_cadence()
     assert a.cfg.scheduler.warmup == b.cfg.scheduler.warmup
-
-
-@needs_pimm
-def test_a_batch_scaling_key_is_refused(monkeypatch):
-    """The choice was removed (the sde rule is the one there is): a config still naming it would
-    otherwise be read as asking for something it no longer gets."""
-    for mode in ("lr", "sde"):
-        with pytest.raises(ValueError, match="batch_scaling"):
-            _stub_trainer(4, monkeypatch, batch_scaling=mode).build_optimizer()
 
 
 # ---- 3. no GradScaler under bf16 ---------------------------------------------------------

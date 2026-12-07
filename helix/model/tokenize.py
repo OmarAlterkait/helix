@@ -22,7 +22,7 @@ import numpy as np
 
 from helix.core.xp import namespace
 
-__all__ = ["gid_rows", "sigma_for_rows", "normalize_values", "denormalize_values"]
+__all__ = ["gid_rows", "sigma_for_rows", "normalize_values"]
 
 
 def gid_rows(plane_gid, gids):
@@ -62,12 +62,6 @@ def normalize_values(value, plane_gid, band, gids, norm_sigma, *, eps=1e-6):
     """``arcsinh(value / sigma)`` with the per-(plane, band) sigma."""
     sig = np.maximum(sigma_for_rows(plane_gid, band, gids, norm_sigma), eps)
     return np.arcsinh(np.asarray(value, np.float32) / sig).astype(np.float32)
-
-
-def denormalize_values(tok, plane_gid, band, gids, norm_sigma, *, eps=1e-6):
-    """Inverse of :func:`normalize_values` (for reconstruction / debugging)."""
-    sig = np.maximum(sigma_for_rows(plane_gid, band, gids, norm_sigma), eps)
-    return (np.sinh(np.asarray(tok, np.float32)) * sig).astype(np.float32)
 
 
 # ---- the patch tokenizer ----------------------------------------------------

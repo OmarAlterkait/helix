@@ -20,7 +20,7 @@ torch = pytest.importorskip("torch")
 
 from _fixtures import CORPUS                                         # noqa: E402
 from helix.data import cells as C                                    # noqa: E402
-from helix.eval.denoise import footprint_cells, sub_cells            # noqa: E402
+from helix.eval.denoise import footprint_cells                       # noqa: E402
 from helix.model import cells_join as J                              # noqa: E402
 from helix.model.tokenize import PatchConfig, assemble, patch_config, pixel_cells, tick_of_tau  # noqa: E402
 from test_eval import BL, TOK, _sample                               # noqa: E402
@@ -115,20 +115,13 @@ def _real_event():
 
 @pytest.mark.parametrize("grid", GRIDS, ids=str)
 def test_the_joins_agree_on_numpy_and_torch_real(grid):
-    """The production geometry on a real event; the query keys are the truth's cells on ``grid``:
-    summed up from a finer truth (the 1 x 1 truth of record, helix-cells-4), or the sub-cells of a
-    coarser one. Up to 400k cells, sampled."""
+    """The production geometry on a real event; the query keys are the truth's cells on ``grid``,
+    summed up from the 1 x 1 truth of record (helix-cells-4). Up to 400k cells, sampled."""
     meta, coeff, rec = _real_event()
     cfg = PatchConfig()
     ck = _tokens(coeff, cfg, meta["band_lengths"], meta["gids"], meta["n_wires"])
     assert len(np.unique(ck)) == len(ck) > 1000
-    tg, g = C.Grid(*rec["grid"]), C.Grid(*grid)
-    if g == tg:
-        truth = rec["key"]
-    elif g.fw % tg.fw == 0 and g.ft % tg.ft == 0:
-        truth = C.aggregate(rec, g)["key"]
-    else:
-        truth = sub_cells(rec["key"], tg, g).ravel()
+    truth = C.aggregate(rec, C.Grid(*grid))["key"]
     keys = _query_keys(ck, meta["band_lengths"], cfg, grid, truth, np.random.default_rng(2), n_max=400_000)
     n, covered = _same_everywhere(keys, ck, meta["band_lengths"], cfg, grid)
     assert covered > n // 4

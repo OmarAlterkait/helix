@@ -194,9 +194,6 @@ class TPCChain:
             raise ValueError(f"level {level} too deep for {nt} ticks and {wav}")
         return list(bands)
 
-    def _rec(self, bands, wav, level, nt):
-        return wavelet.reconstruct(bands, wav, nt)
-
     def _median(self, x):
         return q50(x, dim=0) if x.numel() else x.new_zeros(())
 
@@ -216,7 +213,7 @@ class TPCChain:
         ok = ok & ((sd < c["noisy_factor"] * med) | (med <= 0))           # no host sync: med 0 -> no noisy cut
         return ok, sd
 
-    def process_tpc(self, adc, ped, present, tpc, return_images=False):
+    def process_tpc(self, adc, ped, present, tpc):
         """``adc`` (channels, ticks), ``ped`` (channels,), ``present`` (channels,) bool
         for the WHOLE detector (numpy or torch). Returns one dict per plane."""
         cfg = self.cfg
@@ -231,17 +228,17 @@ class TPCChain:
                 p, _, _ = robust.clipped_stats(raw, k=cfg["pedestal"]["clip_k"])
                 p = p.nan_to_num(nan=0.0)
             imgs.append(raw - p[:, None]); pres.append(self._to(present[ri], bool))
-        return self._planes(imgs, pres, tpc, return_images)
+        return self._planes(imgs, pres, tpc)
 
-    def process_images(self, images, tpc, present=None, return_images=False):
+    def process_images(self, images, tpc, present=None):
         """Pedestal-subtracted (wires, ticks) images of one TPC's planes, in plane order
         (simulation: the sensor reader's planes). Returns one dict per plane."""
         self._mark(None)
         imgs = [self._to(im, np.float32) for im in images]
         pres = [self._to(np.ones(im.shape[0], bool) if present is None else present[i], bool) for i, im in enumerate(images)]
-        return self._planes(imgs, pres, tpc, return_images)
+        return self._planes(imgs, pres, tpc)
 
-    def process_planes(self, planes, return_images=False):
+    def process_planes(self, planes):
         """``{gid: (wires, ticks) image}`` of pedestal-subtracted planes (gid = tpc * n_planes +
         plane), every TPC with all its planes at the readout's wire counts -> one dict per plane."""
         n_planes = len(self.readout.planes)
@@ -259,18 +256,8 @@ class TPCChain:
                 if int(pl[p].shape[0]) != len(rows):
                     raise ValueError(f"gid {tpc * n_planes + p}: image has {int(pl[p].shape[0])} wires, "
                                      f"the readout {len(rows)} — geometry must match")
-            out += self.process_images([pl[p] for p in range(n_planes)], tpc, return_images=return_images)
+            out += self.process_images([pl[p] for p in range(n_planes)], tpc)
         return out
-
-    def dwt_rows(self, img):
-        """The chain's transform of one plane image (no gate, no threshold), the dropped finest
-        bands zeroed: what a noise-free image becomes (the tests compare against it)."""
-        d = self.cfg["dwt"]
-        b = self._dwt(self._to(img, np.float32), d["wavelet"], d["level"])
-        nd = int(self.cfg["threshold"]["drop_finest"])
-        for i in range(len(b) - nd, len(b)):
-            b[i] = b[i] * 0
-        return b
 
     def _gate_kw(self, pl):
         """The gate's settings for plane ``pl``: ``coherent`` minus groups, and the keep's grow floor
@@ -281,7 +268,7 @@ class TPCChain:
             kw["floor"] = floor
         return kw
 
-    def _planes(self, raw_imgs, pres, tpc, return_images):
+    def _planes(self, raw_imgs, pres, tpc):
         cfg, ro = self.cfg, self.readout
         planes = ro.planes
         rows_bp = self._rows[tpc]
@@ -317,16 +304,13 @@ class TPCChain:
             res = dict(plane=pl, tpc=tpc, rows=rows_bp[p], valid=valid[p], noise_rms=sds[p], bands=th,
                        n_kept=n_kept, n_total=n_total, sigma_per_band=sig, wavelet=wav, level=lev,
                        n_ticks=nt, band_lengths=[int(x.shape[1]) for x in th])
-            if return_images:
-                res["image"] = imgs[p]
-                res["cleaned"] = self._rec(bands[p], wav, lev, nt)
             out.append(res)
         self._mark("threshold")
         return out
 
-    def process_event(self, adc, ped, present, return_images=False):
+    def process_event(self, adc, ped, present):
         adc, ped, present = self._to(adc), self._to(ped, np.float32), self._to(present, bool)
-        return [pl for t in range(self.readout.n_tpc) for pl in self.process_tpc(adc, ped, present, t, return_images)]
+        return [pl for t in range(self.readout.n_tpc) for pl in self.process_tpc(adc, ped, present, t)]
 
 
 # ---- coefficient events ----------------------------------------------------------------------

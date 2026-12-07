@@ -20,8 +20,8 @@ the site's scheduler. A source:
   (its input files in a run directory);
 * ``source.events(indices, workers)`` yields per event a dict: ``ident`` (run, source_file, event,
   ...), the TPC input as ``readout`` (adc, pedestal, present: :meth:`TPCChain.process_event`) or
-  ``planes`` ({gid: image}: :meth:`TPCChain.process_planes`), optionally ``clean`` (noise-free
-  planes, not written), ``optical`` ({system: waveforms}) and ``truth`` ({name: array});
+  ``planes`` ({gid: image}: :meth:`TPCChain.process_planes`), and ``optical`` ({system:
+  waveforms});
 * ``source.shard_attrs()``: dict(noise=, provenance=) the coeff shards record about the input;
 * for a TPC: ``chain_config(overrides)`` and ``bind(chain)``; for optical: ``optical_chain(overrides)``;
 * optionally ``file_plan(path, events_per_shard)`` -> ``(events, first shard)``: plan one task per
@@ -428,7 +428,7 @@ def _sha256(path):
 
 
 class SimSource:
-    """The sensor files of one campaign group: noisy planes (on the device) and the noise-free planes."""
+    """The sensor files of one campaign group: noisy, digitized planes (on the device)."""
 
     systems = ()
     dataset = "sim_wire"
@@ -524,12 +524,11 @@ class SimSource:
                 wire = torch.cat(w_l)
                 grids = densify(wire, torch.cat(t_l), torch.cat(v_l), torch.cat(p_l),
                                 torch.tensor([wire.numel()], dtype=torch.long, device=dev), self.reg)
-                clean = {int(g): x[0].clone() for g, x in grids.items()}
                 grids = noise.add_intrinsic_noise(grids, self.reg, seeds=[seed], incoherent=True, coherent=True,
                                                   series_spectrum=self.spectrum, group_size=self.group_size)
                 grids = noise.digitize(grids, {int(g): layout.pedestal(gmap[int(g)]) for g in grids}, n_bits=12)
                 yield dict(ident=dict(run=self.run, source_file=Path(path).name, event=ev, noise_seed=seed),
-                           planes={int(g): x[0] for g, x in grids.items()}, clean=clean)
+                           planes={int(g): x[0] for g, x in grids.items()})
         finally:
             for h in handles.values():
                 h.close()

@@ -461,18 +461,6 @@ def load_denoiser(path, device=None, *, fm=None, chunk=None):
     return predict, cfg
 
 
-def sub_cells(keys, coarse, fine):
-    """``(n, m)``: the keys, on the ``fine`` grid, of the ``m`` sub-cells of each cell of ``keys``
-    (on the ``coarse`` grid, each side a multiple of ``fine``'s), wire-major."""
-    coarse, fine = Grid(*coarse), Grid(*fine)
-    if coarse.fw % fine.fw or coarse.ft % fine.ft:
-        raise ValueError(f"a {coarse} cell is not a whole number of {fine} cells")
-    nw, nt = coarse.fw // fine.fw, coarse.ft // fine.ft
-    g, w, t = unkey(np.asarray(keys, np.int64))
-    i, j = np.meshgrid(np.arange(nw), np.arange(nt), indexing="ij")
-    return fkey(g[:, None], w[:, None] * nw + i.ravel()[None], t[:, None] * nt + j.ravel()[None])
-
-
 class Denoise:
     """The denoiser's metric (module docstring): detection on the windows (``presence``,
     ``amplitude``, ``headline``) and ``cells`` -- per-cell detection, charge, closure and the

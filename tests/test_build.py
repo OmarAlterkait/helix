@@ -19,6 +19,20 @@ from _fixtures import sim_file                                     # noqa: E402
 from helix.build import SOURCES, source
 
 
+def _noise_free(img, chain):
+    """What a noise-free plane becomes through the chain's transform alone (no gate, no
+    threshold): its DWT with the dropped finest bands zeroed, reconstructed."""
+    import torch
+    import torch.nn.functional as F
+    from helix.core import wavelet
+    d, nd = chain.cfg["dwt"], int(chain.cfg["threshold"]["drop_finest"])
+    x = torch.as_tensor(np.asarray(img, np.float32))
+    nt = x.shape[1]
+    b, _ = wavelet.wavedec(F.pad(x, (0, (-nt) % (2 ** d["level"]))), d["wavelet"], d["level"], "periodization")
+    b = [v * 0 if i >= len(b) - nd else v for i, v in enumerate(b)]
+    return wavelet.reconstruct(b, d["wavelet"], nt)
+
+
 # ---- building a corpus (helix.build) -----------------------------------------------------
 
 # Corpus builder on the TPC chain — keeps the old star_tpc semantics:
@@ -262,7 +276,7 @@ def test_f0_on_a_real_built_shard(tmp_path):
     f0s, off_rms = [], []
     for gid, r in recon.items():
         c = np.asarray(made[0][gid])
-        truth = chain._rec(chain.dwt_rows(c), d["wavelet"], d["level"], nt).cpu().numpy()[:, :nt]
+        truth = _noise_free(c, chain).cpu().numpy()[:, :nt]
         rr = np.asarray(r)[:, :nt]
         sig = np.abs(c) >= 2
         if sig.any():
@@ -309,7 +323,7 @@ def test_norm_sigma_is_row_indexed_not_gid_indexed():
 
 
 def test_normalization_roundtrips_and_is_sane():
-    from helix.model.tokenize import normalize_values, denormalize_values
+    from helix.model.tokenize import normalize_values
     rng = np.random.default_rng(0)
     gids = np.array([0, 1, 2])
     ns = np.array([[3.0, 2.0], [3.5, 2.5], [4.0, 3.0]], np.float32)
@@ -318,8 +332,7 @@ def test_normalization_roundtrips_and_is_sane():
     sig = ns[np.searchsorted(gids, pg), band]
     val = (rng.standard_normal(n) * sig).astype(np.float32)   # ~1 sigma coefficients
     tok = normalize_values(val, pg, band, gids, ns)
-    np.testing.assert_allclose(denormalize_values(tok, pg, band, gids, ns), val,
-                               rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.sinh(tok) * sig, val, rtol=1e-4, atol=1e-4)   # it inverts
     # arcsinh(v/sigma) on ~1-sigma data must be O(1) and roughly symmetric —
     # a wrong sigma shows up here as a grossly mis-scaled distribution.
     assert 0.3 < np.std(tok) < 3.0, f"token std {np.std(tok):.3f} out of range"

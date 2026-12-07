@@ -201,13 +201,6 @@ class FMTrainer(Trainer):
                              f"at {comm.get_world_size()}; run {steps} steps "
                              f"= {steps * comm.get_world_size()} events")
         saves = set()
-        if kappa is not None:
-            # A step count written in a config is at lr_ref_world ranks: the same events here.
-            # (Before "auto" / "epoch" are resolved below, which are in this run's steps.)
-            for h in self.cfg.hooks:
-                if isinstance(h, dict) and isinstance(h.get("save_freq"), int):
-                    h["save_freq"] = cadence.sde_steps(h["save_freq"], kappa)
-                    saves.add(h["save_freq"])
         for h in list(self.cfg.hooks) + list(getattr(self, "hooks", None) or []):
             for (k, word), v in val.items():
                 if isinstance(h, dict) and h.get(k) == word:
@@ -224,10 +217,6 @@ def batch_kappa(cfg):
     """``world / lr_ref_world``: the batch relative to the one the config's optimizer is written
     for (the sde rule, :mod:`helix.model.schedule`); None for an absolute LR (``lr_ref_world=None``,
     the denoiser's), which nothing moves."""
-    mode = getattr(cfg, "batch_scaling", None)
-    if mode is not None:
-        raise ValueError(f"batch_scaling={mode!r}: the option was removed; the sde rule applies "
-                         f"whenever lr_ref_world is set, and nothing scales without it")
     ref = getattr(cfg, "lr_ref_world", None)
     return cadence.sde_kappa(comm.get_world_size(), ref) if ref else None
 
@@ -304,12 +293,12 @@ class WSDStableLR(_LambdaLR):
     long run become ~6 steps on a 1,500-step one: a cold transformer at full LR
     by step 7, the classic loss-spike configuration.
 
-    So warmup is specified in STEPS here and total_steps is ignored entirely
-    (the stable phase is flat, so it needs no horizon — which is the point of
-    WSD). The ramp is ``lr * s / warmup``.
+    So warmup is specified in STEPS here (a config writes ``"auto"``, which FMTrainer resolves)
+    and total_steps is ignored entirely (the stable phase is flat, so it needs no horizon — which
+    is the point of WSD). The ramp is ``lr * s / warmup``.
     """
 
-    def __init__(self, optimizer, warmup=4000, total_steps=None, last_epoch=-1):
+    def __init__(self, optimizer, warmup, total_steps=None, last_epoch=-1):
         # total_steps is accepted and ignored: the trainer injects it whether or
         # not it is wanted, and silently dropping it beats failing on a kwarg
         # the caller never set.
@@ -337,20 +326,13 @@ class WSDCooldownLR(_LambdaLR):
 
     Being a LambdaLR, this scales each param group's own ``base_lr``, so muP's
     per-group ratios survive.
-
-    ``stable_frac`` holds the LR flat for that fraction of the post-warmup steps
-    before the decay starts, so ONE run can be warmup-stable-decay end to end
-    (e.g. a short branch that must be compared cooled). 0 is the pure cooldown.
     """
 
-    def __init__(self, optimizer, total_steps, warmup=0, floor=1e-3,
-                 stable_frac=0.0, last_epoch=-1):
-        flat = warmup + stable_frac * (total_steps - warmup)
-
+    def __init__(self, optimizer, total_steps, warmup=0, floor=1e-3, last_epoch=-1):
         def wsd(s):
             if warmup and s < warmup:
                 return s / warmup
-            p = max(0.0, s - flat) / max(1, total_steps - flat)
+            p = max(0.0, s - warmup) / max(1, total_steps - warmup)
             return max(floor, 1.0 - math.sqrt(min(p, 1.0)))
 
         super().__init__(optimizer=optimizer, lr_lambda=wsd, last_epoch=last_epoch)

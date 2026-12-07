@@ -45,11 +45,11 @@ def _derive(job):
 
 
 def _finer(src_dir, spec):
-    """``[(source file, output name)]``: each ``{name}_{cells|pixels}_<k>.h5`` of ``src_dir``
-    whose index is in ``spec``, written as ``{name}_cells_<k>.h5``."""
+    """``[(source file, output name)]``: each ``{name}_cells_<k>.h5`` of ``src_dir`` whose index
+    is in ``spec``, written under the same name."""
     out = []
     for p in sorted(glob.glob(os.path.join(src_dir, "*.h5"))):
-        m = re.match(r"^(.*)_(?:cells|pixels)_(\d+)\.h5$", os.path.basename(p))
+        m = re.match(r"^(.*)_cells_(\d+)\.h5$", os.path.basename(p))
         if m:
             out.append((p, f"{m.group(1)}_cells_{m.group(2)}.h5", int(m.group(2))))
     want = _indices(spec)
@@ -91,7 +91,7 @@ def main():
             raise SystemExit("--from needs --out")
         jobs = [(p, os.path.join(a.out, name), a.grid) for p, name in _finer(a.src, a.shards)]
         if not jobs:
-            raise SystemExit(f"{a.src}: no *_cells_<k>.h5 / *_pixels_<k>.h5{' in ' + a.shards if a.shards else ''}")
+            raise SystemExit(f"{a.src}: no *_cells_<k>.h5{' in ' + a.shards if a.shards else ''}")
         os.makedirs(a.out, exist_ok=True)
         with Pool(min(a.workers or len(os.sched_getaffinity(0)), len(jobs))) as pool:
             for name, msg in pool.imap_unordered(_derive, jobs):
