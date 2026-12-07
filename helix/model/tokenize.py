@@ -1,20 +1,18 @@
-"""Coefficient normalisation — the stateless front half of the FM tokenizer.
+"""The FM tokenizer: coefficient rows -> patch tokens. Pure numpy, no learnable parameters.
 
-Pure numpy, zero learnable parameters: this is DATA shaping, and it lives in helix
-because the *logic* belongs with the model's representation, while the transform
-that runs it in a DataLoader worker is pimm's (see COEFF_CORPUS_DESIGN at tag archive-2026-11 §1).
+* normalisation (:func:`normalize_values`): the corpus stores RAW coefficients plus a
+  per-``(plane, band)`` table ``norm_sigma``; the model consumes ``arcsinh(value / sigma)``, so
+  the corpus stays basis-faithful while the normalisation stays a tokenizer concern;
+* the patch geometry (:class:`PatchConfig`): a token holds every band of ``pw`` wires x ``tt``
+  ticks, keyed by (plane, wire block, tick block) (:func:`cell_key`), with its RoPE time;
+* :func:`assemble` (rows -> tokens) and :class:`CoeffTokenize`, the same as a duck-typed
+  DataLoader transform (``helix.integrations.pimm`` registers its name into pimm).
 
-The corpus stores RAW coefficients plus a per-``(plane, band)`` table
-``norm_sigma``; the model consumes ``arcsinh(value / sigma)``. That split is what
-lets the corpus be basis-faithful while the normalisation stays a tokenizer
-concern.
-
-**The indexing trap this module exists to close.** ``norm_sigma`` rows are ordered
-by POSITION in ``gids`` — the sorted plane set actually present — not by gid
-value. They coincide only when gids are contiguous ``0..G-1``. A detector with a
-dead or absent plane (gids ``[0,1,2,4,5]``) makes ``norm_sigma[gid]`` silently
-select the wrong plane's sigma, or run off the end. Always resolve through
-:func:`gid_rows`.
+**The indexing trap.** ``norm_sigma`` rows are ordered by POSITION in ``gids`` -- the sorted
+plane set actually present -- not by gid value. They coincide only when gids are contiguous
+``0..G-1``. A detector with a dead or absent plane (gids ``[0,1,2,4,5]``) makes
+``norm_sigma[gid]`` silently select the wrong plane's sigma, or run off the end. Always resolve
+through :func:`gid_rows`.
 """
 from __future__ import annotations
 

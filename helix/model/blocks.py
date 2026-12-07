@@ -1,6 +1,7 @@
 """Building blocks of the coefficient FM: their parameters and their forward passes.
 
-Axial RoPE on (physical_time, wire), a FiLM conditioner on (band, plane, wire), and the
+Axial RoPE on (physical_time, wire), a FiLM conditioner on (plane, wire) -- its band input is 0
+for every token, a token holding every band -- and the
 parameters of the self / cross attention blocks; then the grouped attention that runs them.
 
 GROUPED ATTENTION

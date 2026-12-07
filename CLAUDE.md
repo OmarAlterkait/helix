@@ -14,9 +14,10 @@ the code as it is, not how it got there.
 
 `helix.core` and `helix.tpc` must NEVER import `pimm_data` (pimm-data requires torch>=2.5 and
 hdf5plugin; the corpus builder must not depend on it). torch is allowed there and is imported
-at module scope by `helix.core.robust` and the TPC chain. Only `helix/data/dataset.py` and
-`helix/integrations/*` import pimm-data / pimm; `helix.build.SimSource` and
-`helix.model.tokenize` defer one import each. `tests/test_boundary.py` also requires a `LIGHT`
+at module scope by `helix.core.robust` and `helix.tpc` (chain, gate, noise, thresholds). Only
+`helix/data/dataset.py` and `helix/integrations/*` import pimm-data / pimm at module scope;
+`helix.build.SimSource` defers one import (`densify`) and `helix.provenance` reads their
+versions when they are importable. `tests/test_boundary.py` also requires a `LIGHT`
 list (the packages, `helix.paths`, `helix.data.{bins,verify,cells,denoise}`,
 `helix.model.tokenize`, `helix.model.checkpoint`, `helix.eval`, `helix.eval.events`) to import
 with neither torch nor pimm-data, because `pimm submit` loads training configs on a host without
@@ -28,9 +29,9 @@ Everything runs in the site's container; nothing names it. Runtime, image, inter
 roots and scheduler facts are in `helix/sites/<site>.yaml`.
 
 ```bash
-source scripts/helix_env.sh && $HELIX_PYTHON -m helix.paths   # FIRST: site, roots, container, scheduler
+python3 -m helix.paths                                        # FIRST: site, roots, container, scheduler (needs PyYAML only)
 scripts/helix_run.sh python -m pytest tests -q
-scripts/submit.sh fm --resources.nnodes 4                     # training, through pimm submit, on the host
+scripts/submit.sh fm                                          # training (4 nodes), through pimm submit, on the host
 scripts/helix_run.sh python -m helix.eval heldout RUN --out h.json   # FM: held-out nats (an A100)
 scripts/card.sh RUN card.json                                 # FM: the probe card (submits itself)
 scripts/helix_run.sh python -m helix.eval RUN --out e.json    # denoiser
@@ -76,7 +77,7 @@ across nodes against shifter's 4.9). shifter is the batch runtime pimm's launche
   different accounts), and reach sbatch / pimm as CLI flags via `scripts/helix_env.sh`.
   `sacctmgr -n show assoc user=$USER format=Account,Partition,QOS` lists yours.
 - **A root a site lacks is `null`**, and asking for it raises `SiteError` with a named cause
-  (NERSC has no `HELIX_SIM_ROOT`). A test that only LOADS configs must catch `SiteError` and skip.
+  (NERSC has no `HELIX_JAXTPC_ROOT`). A test that only LOADS configs must catch `SiteError` and skip.
 - **`save_path` must resolve through `helix.paths`**, never relative to the checkout: a relative
   one once wrote a run into the repo.
 - **GPFS does not support the locks HDF5 and uv take.** At NERSC every shard read fails

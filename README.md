@@ -23,18 +23,19 @@ evaluation `.[pimm]` plus a pimm checkout, and the truth step `.[probe]`.
 ## The short path
 
     scripts/make_host_env.sh && source scripts/helix_env.sh    # host venv; exports HELIX_*
-    $HELIX_PYTHON -m helix.paths                               # site, roots, container, scheduler
+    $HELIX_SCRATCH/launcher-venv/bin/python -m helix.paths     # site, roots, container, scheduler
 
-    scripts/corpus.sh all sim $HELIX_CORPUS_ROOT/coeff_tpc_new $HELIX_SIM_ROOT/j00*   # plan, calibrate, build
+    scripts/corpus.sh all sim $HELIX_CORPUS_ROOT/coeff_tpc_new $HELIX_SIM_ROOT/jaxtpc_wire/j00*   # plan, calibrate, build
     scripts/helix_run.sh python -m helix.data.verify $HELIX_CORPUS_ROOT/coeff_tpc_new
     export HELIX_CORPUS=$HELIX_CORPUS_ROOT/coeff_tpc_new/j000000                   # train on it
     scripts/helix_run.sh python scripts/build_truth.py --corpus $HELIX_CORPUS   # 1 x 1 truth beside each shard
+    # the denoiser's and the card's 1 x 4 truth: docs/RUNBOOK.md §4
 
-    scripts/submit.sh fm --resources.nnodes 4                   # pretrain: 16 epochs, stable phase
-    scripts/submit.sh fm_cooldown --resources.nnodes 4          # then the 20 % cooldown branch
+    scripts/submit.sh fm                                        # pretrain: 16 epochs, stable phase, 4 nodes
+    scripts/submit.sh fm_cooldown -- model.init=fm@last         # then the 20 % cooldown branch
     scripts/helix_run.sh python -m helix.eval heldout $HELIX_EXP/fm_cooldown --out heldout.json
     scripts/card.sh $HELIX_EXP/fm_cooldown card.json            # the probe card (submits itself)
-    scripts/submit.sh denoise --resources.nnodes 4              # the denoiser on the cooled FM
+    scripts/submit.sh denoise                                   # the denoiser on the cooled FM
     scripts/helix_run.sh python -m helix.eval $HELIX_EXP/denoise --out eval.json
 
 Training and evaluation need an A100 (sm80+). `docs/RUNBOOK.md` gives each step with its Slurm

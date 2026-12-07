@@ -2,7 +2,7 @@
 
 A denoiser is a pretrained FM run plus a task head. The target is the simulation's ``hits``
 (charge arriving at each wire before the field response) on the cell grid of
-the truth (:mod:`helix.data.cells`; the record's ``grid``, 2 wires x 16 ticks for d1m), as
+the truth (:mod:`helix.data.cells`; the record's ``grid``, 1 wire x 4 ticks for f3), as
 ``y = log1p(q / Q0)``. The input is exactly what the FM sees -- every noisy token of an event,
 none masked. The query cells and their labels come from :class:`helix.data.denoise.DenoiseBlocks`:
 whole blocks of covered cells, drawn from the input alone.

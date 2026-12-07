@@ -13,8 +13,8 @@ train (§6), evaluate (§7, §8).
 The submitting host needs a Python with PyYAML and `sbatch`; jobs run in the container.
 
     scripts/make_host_env.sh           # once: $HELIX_SCRATCH/launcher-venv (helix base + pimm's launch deps, no torch)
-    source scripts/helix_env.sh        # exports HELIX_*, HELIX_CONTAINER_*, HELIX_SLURM_<KIND>_*, HELIX_PYTHON
-    $HELIX_PYTHON -m helix.paths       # site, every root and where it came from, container, scheduler
+    source scripts/helix_env.sh        # exports HELIX_*, HELIX_CONTAINER_*, HELIX_SLURM_<KIND>_*
+    $HELIX_SCRATCH/launcher-venv/bin/python -m helix.paths   # site, every root and its source, container, scheduler
 
 Any `HELIX_*` in the environment wins over the profile (e.g. `HELIX_CORPUS=<root>/<run>`).
 Set `HELIX_SITE` in batch jobs. **NERSC:** the system `python3` is 3.6, so the venv is needed.
@@ -30,8 +30,7 @@ Every skip prints its reason (`-rs`, pyproject). Two levels:
   container on a GPU node, with pimm and the data REQUIRED. `HELIX_REQUIRE_PIMM=1` makes an
   unimportable pimm, and `HELIX_REQUIRE_DATA=1` a configured corpus or campaign root that is not
   a directory, an error before any test runs. What may still skip is what the site does not have:
-  a root its profile declares `null` (**NERSC:** `HELIX_SIM_ROOT`, `HELIX_JAXTPC_ROOT`: the
-  campaign and JAXTPC tests) -- read the `-rs` list; anything else skipping is a broken gate.
+  a root its profile declares `null` (**NERSC:** `HELIX_JAXTPC_ROOT`: the JAXTPC tests) -- read the `-rs` list; anything else skipping is a broken gate.
 
 **NERSC** has no usable CPU allocation; a shared GPU also runs the CUDA tests:
 
@@ -75,9 +74,10 @@ for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRA
 - **A clean, unchanging tree:** every shard records the helix commit and dirty flag, and the
   verifier refuses a dirty tree or mixed commits. Build from a frozen worktree.
 - **One GPU type:** the profile pins `scheduler.corpus` (**S3DF:** turing, `mli:default`,
-  preemptable with `--requeue`). **NERSC:** A100s only, so a NERSC build is a different corpus
-  (new digest, grid and truth); `corpus.sh` has not been run there. The format-3 campaign is at NERSC
-  (`$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data`: wire stage, labels, edep-sim steps).
+  preemptable with `--requeue`; **NERSC:** A100, `shared`). A corpus built on another GPU type is
+  a different corpus (new digest). `coeff_tpc_f3` was built at NERSC with `corpus.sh`, from the
+  format-3 campaign at `$HELIX_SIM_ROOT` (`$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data`:
+  wire stage, labels, edep-sim steps).
 - `goop` is optical only: build it with `python -m helix.build goop` directly.
 
 One shard by hand on a GPU node:
@@ -146,8 +146,9 @@ a grid for a grown corpus: it changes every trained head.
 `CONFIG` is a name in `configs/pimm/` or a path. `submit.sh` runs `pimm submit` on the host with
 the site's facts as flags; submitit chains the links (`--chain.jobs`, default 8) and each resumes
 from `$HELIX_EXP/NAME/model/last`. The same `NAME` with another config, overrides or node count
-is refused. `--resources.nnodes N` gives 4 GPUs per node; `--dry-run` renders only. Recipes:
-`preempt` (default, 24 h links) and `interactive` (4 h; **NERSC** only, two jobs per user).
+is refused, except a larger `epoch=`, which continues the run. `--resources.nnodes N` gives 4 GPUs per node; `--dry-run` renders only. Recipes:
+`preempt` (default, 24 h links) and `interactive` (4 h; **NERSC** only, two jobs per user), both
+4 nodes (`--resources.nnodes N` for another count).
 **NERSC:** `submit.sh` refuses a pimm checkout not at the pinned `pimm_rev` or dirty
 (`HELIX_PIMM_UNPINNED=1` overrides). **NERSC:** QOS preempt with a 2 h floor; a preempted link is
 requeued under the same job id. **S3DF:** QOS normal (not preempted); links end on walltime.
@@ -156,7 +157,7 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
     scripts/submit.sh fm_cooldown -- model.init=fm@last           # its 20 % cooldown branch
     scripts/submit.sh fm --run.name fm_bs0 -- model.block_scales=0
     scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 1 --chain.jobs 1
-    scripts/submit.sh denoise --resources.nnodes 4 -- model.fm=$HELIX_EXP/fm_cooldown
+    scripts/submit.sh denoise -- model.fm=$HELIX_EXP/fm_cooldown
 
 - **No step counts.** Warmup is `"auto"` and the FM keeps one `iter_<N>.pth` per epoch; change
   the length with `epoch=`, or in events with `events=N` (whole passes over a nested subset of
@@ -181,7 +182,7 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
   They live in `$HELIX_SCRATCH/trees/`:
 
       T=$HELIX_SCRATCH/trees/run-$(git rev-parse --short HEAD)
-      git worktree add --detach "$T" HEAD && "$T"/scripts/submit.sh fm --resources.nnodes 4
+      git worktree add --detach "$T" HEAD && "$T"/scripts/submit.sh fm
 
 - **Retries are pimm's, and only for walltime and preemption.** A batch chain is one submitit
   job: on the timeout signal or a preemption (NERSC requeues, same job id) the next link resumes
@@ -190,9 +191,10 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
   it runs in) that takes the next 4 h slot when the last one ended having written a newer
   checkpoint; three exits without progress mark it FAILED. A crash is not retried.
 
-**A study** is a file: `$HELIX_PYTHON scripts/sweep.py <study>.yaml [--dry-run] [--only A,B]`
-submits each arm through `submit.sh`, an optional second stage per arm (`then:`, e.g. the
-cooldown), and evaluation jobs (`after_each`, `after_all`) on the site's `eval` job kind, held by
+**A study** is a file: `$HELIX_SCRATCH/launcher-venv/bin/python scripts/sweep.py <study>.yaml
+[--dry-run] [--only A,B]` submits each arm (named in `arms:`, or a `grid:` of dotted keys, one
+arm per point) through `submit.sh`, an optional second stage per arm (`then:`, e.g. the
+cooldown, which takes no length from its arm), and evaluation jobs (`after_each`, `after_all`) on the site's `eval` job kind, held by
 `afterok` (the format: `scripts/sweep.py`'s docstring). Study files live with the study, not in
 the repo; the configs of a finished study are archived at a tag (`f3-grid-2026-12`).
 
@@ -210,7 +212,7 @@ events and masks:
 `total`, `occ`, `val`, and `reducible` over the noise floor (null on another corpus or event
 count).
 
-The probe card (~17 min at d1024; it submits itself as one job of the site's `eval` kind, log in
+The probe card (d1024: ~15 min on 4 GPUs, ~25 min on 2 with `--baselines`; it submits itself as one job of the site's `eval` kind, log in
 `<out>.work/card-<jobid>.out`, `CARD_TIME` its wall time):
 
     scripts/card.sh $HELIX_EXP/fm_cooldown $HELIX_EXP/fm_cooldown/card.json
@@ -241,10 +243,6 @@ Compare two denoisers on identical windows, paired, seed by seed:
 Without `--b`, `--arm presence --arm-b amplitude` gives what the denoiser adds over the corpus
 gate. Read `views`: a difference carried by one view is not a win.
 
-The frozen probe suite on the whole probe split (`uprobe`, `motif`, `pid`, `presence`, each
-against untrained / raw / geo) is `python -m helix.eval --probe FM_RUN [--metrics ...] --out
-p.json`: ~2 s per event plus the fits, and the fit rows are held in host memory (~45 GB), so
-run one per job.
 
 ## 9. Where things are
 

@@ -9,7 +9,7 @@ predictive width of y given charge (default NaN). A cell no token covers is ``y 
 (``configs/pimm/denoise.py``).
 
 Definitions. ``q`` is a cell's truth charge (e-); a cell is CHARGED when ``q > presence_q`` (the
-training's presence label, 25 e-; the simulation's own per-sample cut on d1m); ``p =
+run's head threshold ``support_min_q``, 25 e-: the training's presence label); ``p =
 sigmoid(logit)``. Per cell, two charge estimates and one comparison:
 
   call        ``q_call = Q0 expm1(y)`` where ``p > CALL_P`` (0.5, the presence decision), else 0:
@@ -21,9 +21,9 @@ sigmoid(logit)``. Per cell, two charge estimates and one comparison:
   log ratio   ``log(max(pred, F) / max(q, F))``, ``F = presence_q``: a charge at or below the
               label's own zero counts as it, so a miss and a false call are finite
 
-The NATURAL COVERED CELLS are every fine cell inside a token's footprint (:func:`covered_cells`);
-6.5% of them are charged on d1m. They are represented by every charged covered cell (weight 1)
-and a uniform sample of ``empty_frac`` of the others (weight ``1 / empty_frac``, drawn with
+The NATURAL COVERED CELLS are every fine cell inside a token's footprint (:func:`covered_cells`).
+They are represented by every charged covered cell (weight 1) and a uniform sample of
+:data:`EMPTY_FRAC` of the others (weight ``1 / EMPTY_FRAC``, drawn with
 ``[seed, event, 1]``). No window selection enters a per-cell number.
 
 Detection
@@ -71,8 +71,8 @@ windows, the per-cell detection and the closure; the charge tables are point val
 
 ``dump_cells``: a directory each event's per-cell outputs are written to (:meth:`Denoise.dump`).
 
-The truth: cells-3 ``q`` is the hits file's electrons, cut per sample by the simulation (25 e- on
-d1m); the output records the cut (``truth`` in :func:`helix.eval.evaluate`'s JSON). One noise
+The truth: the cells record's ``q`` is the hits file's electrons, cut per sample by the
+simulation (JAXTPC's 10 e- on f3); the output records the cut (``truth`` in :func:`helix.eval.evaluate`'s JSON). One noise
 realisation per event, the corpus's own, as on real data: nothing is redrawn.
 """
 

@@ -352,9 +352,8 @@ def check_tokenizers(data, fm):
 @SCHEDULERS.register_module()
 class WarmupCosineLR(_LambdaLR):
     """Linear warmup over ``warmup`` steps, then a cosine from 1 to ``floor`` at ``total_steps``
-    (pimm injects it: ``iters_per_epoch * epoch``). The denoiser's schedule (DENOISE, at tag
-    archive-2026-11: 1,000 warmup steps at d768, floor 0.02); ``warmup="auto"`` is resolved by
-    FMTrainer. A LambdaLR, so each param group keeps its own LR (muP's ratios, the head's own LR)."""
+    (pimm injects it: ``iters_per_epoch * epoch``). The denoiser's schedule; ``warmup="auto"`` is
+    resolved by FMTrainer. A LambdaLR, so each param group keeps its own LR (muP's ratios, the head's own LR)."""
 
     def __init__(self, optimizer, total_steps, warmup=0, floor=0.02, last_epoch=-1):
         def f(s):

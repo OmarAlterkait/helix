@@ -184,15 +184,12 @@ def describe_checkout(root):
 def code_version():
     """Which helix produced this shard: ``{version, git, git_dirty}``.
 
-    ``geom_sha256``/``spectrum_sha256`` pin the DSP's external INPUTS, and
-    ``basis_digest`` pins the declared basis — but nothing recorded the CODE, so
-    two shards built by different trees compared as identical (run_0027575715 was
-    built by two working trees a few commits apart, and no field could show it).
+    ``geom_sha256``/``spectrum_sha256`` pin the DSP's external INPUTS and ``basis_digest`` the
+    declared basis; this pins the CODE, so shards built by different trees do not compare as
+    identical.
 
-    ATOMIC: both git fields or neither. A commit recorded with no dirtiness (a timeout on the
-    second call) serialised differently from its neighbours, and the verifier reported
-    "shards were built by DIFFERENT helix versions" for shards of ONE commit (a 32-way array
-    all running `git status` against one NFS checkout).
+    ATOMIC: both git fields or neither. A commit recorded without its dirtiness (a timeout on the
+    second call) would serialise differently from its neighbours and read as another version.
     """
     import os
 

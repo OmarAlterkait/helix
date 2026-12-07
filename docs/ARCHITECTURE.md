@@ -33,7 +33,7 @@ python -m pimm.train + helix.integrations.pimm     (FM pretraining; denoiser fin
 | `helix.build` | defers one (`SimSource` uses pimm-data's `densify`) | the build pipeline and its CLI |
 | `helix.optical` | no | the optical codec, calibration, optical shards, the goop source |
 | `helix.data` | pimm-data, in `dataset` only | reader and dataset, verifier and corpus identity, bin grid, `cells` truth, the denoiser's labels |
-| `helix.model` | defers one (`tokenize` registers into pimm-data) | tokenizer, FM, denoiser, schedule and muP, reading a run |
+| `helix.model` | no (`helix.integrations.pimm` registers its transforms) | tokenizer, FM, denoiser, schedule and muP, reading a run |
 | `helix.eval` | through `helix.data` when events are read | `python -m helix.eval`: held-out nats, the probe card, the denoiser's scoring, `compare` |
 | `helix.integrations.pimm` | pimm and pimm-data | registry adapters into pimm's trainer |
 
@@ -42,7 +42,7 @@ requires torch>=2.5 and hdf5plugin unconditionally; the corpus-builder side must
 on it. torch itself is not excluded: `helix.core.robust` and the TPC chain import it at
 module scope. `tests/test_boundary.py` checks, importing in clean interpreters: (1) no
 submodule of `helix.core` / `helix.tpc` pulls in `pimm_data`; (2) its `LIGHT` list (`helix`,
-`helix.core`, `helix.tpc`, `helix.paths`, `helix.data` and its `bins` / `verify` / `cells` /
+`helix.core`, `helix.tpc`, `helix.integrations`, `helix.paths`, `helix.data` and its `bins` / `verify` / `cells` /
 `denoise`, `helix.model.tokenize`, `helix.model.checkpoint`, `helix.eval`, `helix.eval.events`)
 imports with neither torch nor pimm-data, as `pimm submit`'s preflight (a config loaded on a
 host without torch) and DataLoader workers need, which is why `helix/data/__init__.py` and
@@ -187,7 +187,8 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
   time shifted by half a chunk (`gp` 4,096 / `gd` 8,192 tokens); masking only removes tokens
   from them. Chunks run unpadded through flash varlen attention (sm80+); a per-chunk SDPA
   reference runs on CPU. `fused_qk` is the Triton QK-norm + RoPE kernel.
-- **FiLM** (`ResponseFiLM`) conditions every token on (band, plane, wire feature). **RoPE** is
+- **FiLM** (`ResponseFiLM`) conditions every token on (plane, wire feature); its band input is
+  0 for every token (a token holds every band; `band_emb` goes at the next canonical retrain). **RoPE** is
   axial on (time, wire) in every layer.
 - **Masking** (`make_mask`, `mask_mode="block"`): whole blocks of a view with every band's tokens
   together, a location (16 wires x 128 ticks) times 2**s, s drawn per step from
@@ -298,10 +299,6 @@ corpus (`helix.eval.denoise`):
   gives paired A - B of every window number over shared event resamples (several files per side
   are training seeds, paired seed by seed); `views` shows whether a pooled difference is carried
   by one view.
-- **The frozen probe suite** (`--probe FM_RUN [--metrics ...]`, `helix.eval.probe`): `uprobe`,
-  `motif`, `pid`, `presence` on the probe events, each against the same architecture untrained,
-  the raw inputs and the layout alone. The card is the ranking evaluation; the suite stays for
-  `presence` and the full probe split.
 - A run trained at another site is found through `verify.resolve_corpus` and
   `helix.eval.resolve_exp` (or `--corpus` / `--fm`).
 

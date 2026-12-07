@@ -9,42 +9,10 @@ CADENCE
 Applied at run time: a config writes ``"auto"`` and FMTrainer fills it from the run's own step
 count (``iters_per_epoch * epoch``), so no config carries a step count or a training-set size.
 
-WHY THIS IS A MODULE AND NOT THREE LINES IN A CONFIG
-----------------------------------------------------
-It was three lines in a config. Then it was three lines in TWO configs, because
-the eight-run config has a different ``N_TRAIN_EVENTS`` and therefore recomputes
-``STEPS``, and the cadences were copied along with it. Fixing one left the other
-shadowing it, which is how a fix gets applied and has no effect.
-
-WHAT WAS WRONG WITH THE OLD RULE
---------------------------------
-All three cadences were a FRACTION of ``STEPS`` with a small floor::
-
-    WARMUP     = max(100, 0.0040 * STEPS)
-    EVAL_EVERY = max( 50, 0.0099 * STEPS)
-    SAVE_EVERY = max( 50, 0.0020 * STEPS)
-
-and ``STEPS = n_train_events * epochs // batch_size`` SHRINKS as the batch grows.
-So every cadence tightened with batch size until the floors took over, inverting
-what each one is for. Over the eight-run corpus at 25 epochs:
-
-===== ========= ============ ==============
-  B       STEPS       warmup      save_freq
-===== ========= ============ ==============
-    4   938,993        3,756          1,878
-   16   234,748          939            469
-  128    29,343   100 (floor)            59
-  512     7,335   100 (floor)     50 (floor)
-===== ========= ============ ==============
-
-At B=512 that is 100 warmup steps at an 8x learning rate on a cold 12-block
-transformer, and a checkpoint every 50 steps -- about every 13 seconds, with all
-ranks barriered while rank 0 serially removes the previous one. A fraction of a
-batch-dependent quantity is not a cadence.
-
-Each quantity below is derived from the thing that actually determines it, and
-none of them depends on batch size except through the step budget they are
-capped by.
+Each cadence is derived from what determines it -- warmup from the width and the run's length
+(:func:`warmup_steps`), checkpoint spacing from the cost of a save against the cost of a step
+(:func:`save_every`) -- never as a fraction of a batch-dependent step count, which would tighten
+with the batch until the floors took over.
 
 muP
 ===

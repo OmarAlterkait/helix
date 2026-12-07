@@ -62,8 +62,7 @@ class Context:
 def resolve_exp(recorded, *, override=None):
     """``(path, note)``: a run path another run recorded (a denoiser's ``model.fm``), at THIS
     site. In order: ``override``; the recorded path, if it exists; the same path relative to
-    another site's ``HELIX_EXP`` (``helix/sites/*.yaml``) under this site's -- an S3DF
-    ``/sdf/.../exp/helix/fm_cooldown`` is NERSC's ``$HELIX_EXP/fm_cooldown``."""
+    another site's ``HELIX_EXP`` (``helix/sites/*.yaml``) under this site's."""
     from helix import paths
 
     if override:

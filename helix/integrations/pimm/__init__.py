@@ -15,14 +15,7 @@ out-of-tree hook, which ``pimm.utils.config.Config.fromfile`` already honours::
                           allow_failed_imports=False)
 
 That keeps the dependency pointing one way — helix knows how to plug into pimm,
-pimm knows nothing about helix — so this survives pimm's own churn (its
-``migration/warpconvnet`` branch is mid-flight) without a PR into a framework
-that serves many detectors, and without adding helix to its CI.
-
-When that migration lands, its registry resolves plain import paths
-(``type: "helix.model.fm:FMModel"``), and the MODELS entry below becomes
-unnecessary. The DATASETS entry and CoeffCollect stay, because they adapt rather
-than merely name.
+pimm knows nothing about helix — with no PR into a framework that serves many detectors.
 
 Importing this needs pimm AND pimm-data installed; helix's own DSP, tokenizer and
 model do not.

@@ -28,7 +28,7 @@ fine-tune key) is retired; its numbers are in `git show f3-grid-2026-12:docs/STA
 | masking | whole blocks of a view (every band together), 2**s locations on a side (a location: 16 wires x 128 ticks), s from 0..`block_scales` (3); the hidden share per step from U[0.5, 0.95]; one whole view per volume on 10 % of steps |
 | objective | occupancy BCE + categorical value CE, summed nats per occupied hidden slot; empty patches are not queried |
 | optimizer | AdamW 3.11e-3 at 16 ranks, wd 0.05, betas (0.9, 0.95); at another rank count the sde rule (LR x sqrt(k), beta2^k, wd x sqrt(k), k = world / 16) |
-| schedule | WSD: 16 epochs stable (`WSDStableLR`, warmup "auto"), then a cooldown branch of 20 % of the events seen (`WSDCooldownLR`, 1 - sqrt, floor 1e-3): 4 passes over the first 75,955 train events, from `model/last` |
+| schedule | WSD: 16 epochs stable (`WSDStableLR`, warmup "auto"), then a cooldown branch from `model.init=<run>@epoch<k>` or `@last` (no default): `cooldown_frac` 0.2 of the events the run had seen there (`WSDCooldownLR`, 1 - sqrt, floor 1e-3), as whole passes over a nested hashed subset of the split (from e16: 4 passes over 75,955 events); the init run's architecture and optimizer, AdamW moments from zero |
 | saves | one `iter_<N>.pth` per epoch (the branch points), `model/last` every 20 minutes; no EMA, no `model_best`, no in-training evaluation |
 | batch | one event per rank; launched on 4 nodes (16 A100) |
 
@@ -53,13 +53,9 @@ accuracy motif / PID; noise: ±0.03 block, ±0.09 view, ±0.002 card). Sources a
 
 The runs that used these stay readable at the tag `f3-grid-2026-12`.
 
-- `qk_gain` (kept: the QK-norm gains trained at the base LR). The one test, `fm_f3_w1024_qkmup`
-  (gains at base_lr / m) against `fm_f3_w1024`, 3 epochs of 5,934 steps, no cooldown and no
-  held-out score: the gains stayed bounded (enc.11 at the end 18.3 vs 56.3,
-  `f3train/lr_diag/out/gains_qkmup.json`), and the mean logged training loss over epoch 3 was
-  6.021 vs 6.103 (epochs 1 / 2: 6.533 / 6.311 vs 6.515 / 6.320). A training-loss difference at
-  one seed, unconfirmed on held-out nats: the runaway it addresses is the d1024 stall at 4.4e-3,
-  and the recipe's 3.11e-3 sits below it.
+- `qk_gain` (the QK-norm gains train at the base LR). Its one test (d1024, 3 epochs, one seed,
+  no held-out score) kept the gains bounded and lowered the training loss 6.103 -> 6.021; the
+  runaway it addresses is at 4.4e-3, above the recipe's 3.11e-3.
 - `shared_mask_draw` (one masking draw per step for every rank): held-out 5.367 / 4.675 vs
   control 5.353 / 4.632; its card never finished.
 - `mask_mode="random"`; the default is `"block"`.
@@ -70,6 +66,12 @@ The runs that used these stay readable at the tag `f3-grid-2026-12`.
   `fm_cooldown` among them) no longer reads here.
 - EMA / best weights (`load_run(weights=)`, `--weights`), `helix.eval subcell` and `coarsen`, the
   `ft_eval` config, `configs/sweeps/`, `helix.optical.tokens` and the SBND channel map.
+- The frozen probe suite (`python -m helix.eval --probe`): the card ranks, its uprobe diagnoses.
+- `freeze_encoder` (denoiser); `CoeffTokenize`'s `dead_frac` augmentation, `seed` and metadata
+  overrides; `data.train.max_len` / `loop` (a length is `epoch` over `n_events`, or `events`);
+  `eval_epoch` and `batch_size_val` / `test` (pimm's defaults, inherited); `heads`, `mup`,
+  `qk_norm`, `d_base`, `ffn_mult` and the RoPE wavelengths as options (fixed in `fm.py`; a run
+  recording another value is refused).
 
 ## The denoiser (`configs/pimm/denoise.py`)
 
@@ -87,23 +89,28 @@ covered cell of 2,000 random 16 x 128 blocks) and the plain cross-entropy over t
 | f3 over d1m | charge at 16-64k e- 0.032 vs 0.038 at 1 x 4 |
 
 **Against Wire-Cell** (the same corpus noise draw; WCT runs raw -> its own noise filter ->
-signal processing; `helix_work/wirecell/results/v2/score_v2.json`): detection LAUC by visible
+signal processing; `/pscratch/sd/o/oalter/helix_work/wirecell/results/v2/score_v2.json`): detection LAUC by visible
 charge per plane, mean over U / V / Y: 1k-3k e- 0.450 vs tuned WCT 0.329 (+0.121 [0.089,
 0.151]), 3k-10k 0.951 vs 0.770. The gap is all induction; on Y tuned WCT is slightly ahead,
 -0.042 [-0.089, 0.000]. These used the arm-A FM (`fm_f3_merged_loc_cooldown`), not the canonical
-one.
+one. Scoring: `/pscratch/sd/o/oalter/helix_work/wirecell/scripts/score_v2.py` (not in the package).
 
 ## Evaluation
 
 | | how | noise | read as |
 |---|---|---|---|
 | held-out nats | `python -m helix.eval heldout RUN...` (`helix.eval.heldout`): 60 probe events under fixed masks (75 % location blocks; one view per volume); nats per occupied hidden slot and `reducible` = total - floor | ±0.03 block, ±0.09 view | the objective; widths and lengths compare on the reducible part |
-| probe card | `scripts/card.sh RUN out.json` (`helix.eval.card`): heads on the final-layer features of 2,000 fixed train events, tested on 200 fixed probe events; motif and PID balanced accuracy, linear (the headline) and MLP; `headroom` = (score - floor) / (ceiling - floor). `python -m helix.eval pairs A.work B.work`: paired event-bootstrap CIs | ±0.002 (head seed) | the representation. Floor: d768 untrained (0.401 / 0.428 linear); ceiling: d768 fine-tuned (0.947 / 0.913; PID still rising, provisional) |
-| uprobe | in the card | ±0.03 (pretraining seed) | diagnostic only; never ranks |
+| probe card | `scripts/card.sh RUN out.json` (`helix.eval.card`): heads on the final-layer features of 2,000 fixed train events, tested on 200 fixed probe events; motif and PID balanced accuracy, linear (the headline) and MLP; `headroom` = (score - floor) / (ceiling - floor). `python -m helix.eval pairs A.work B.work`: paired event-bootstrap CIs | ±0.002 (head seed) | the representation. Floor: the untrained encoder of the run's width (`card.FLOOR`; linear motif / PID d512 0.391 / 0.410, d768 0.401 / 0.428, d1024 0.406 / 0.441); ceiling: d768 fine-tuned (0.947 / 0.913; PID still rising, provisional) |
+| uprobe | in the card | ±0.03 (pretraining seed) | diagnostic only; never ranks. Floor 0.051 (d768 untrained), ceiling 0.786 (d768 fine-tuned) |
 | denoiser | `python -m helix.eval RUN`: LAUC clear and crowded@near at 0.1-0.2 MeV per view, ECE, charge spread; `compare`: paired | | the downstream task |
 
-The card of `fm_f3_w1024_long_cd_e16` takes ~23 min on 2 GPUs. The Wire-Cell scoring
-(`helix_work/wirecell/scripts/score_v2.py`) is not in the package.
+Out-of-repo analysis scripts the numbers above come from: the noise floor
+(`/pscratch/sd/o/oalter/helix_work/f3train/noise_floor/final_floor.py` over `aggregate.py`'s
+output -> `floor_summary.json`), the reducible-loss scaling fit
+(`/pscratch/sd/o/oalter/helix_work/f3train/noise_floor/fit_reducible.py` -> `fit_reducible.json`),
+the Wire-Cell scoring (`/pscratch/sd/o/oalter/helix_work/wirecell/scripts/score_v2.py`), the
+cross-plane study (`/pscratch/sd/o/oalter/helix_work/xplane/`) and the card's floor and ceiling
+(`/pscratch/sd/o/oalter/helix_work/probe3d/floor.json`, `ceil.json`).
 
 ## Standing decisions
 
@@ -129,34 +136,37 @@ The card of `fm_f3_w1024_long_cd_e16` takes ~23 min on 2 GPUs. The Wire-Cell sco
 | 15 | Backgrounds uniform in area with >= 1 kept coefficient; thresholds per view | kept-weighted windows biased every arm |
 | 16 | Training launches through `pimm submit` (`scripts/submit.sh`) at NERSC, pimm pinned; multi-node on shifter | 4.9 GiB/s vs podman-hpc's 1.23 |
 | 17 | A step gets the whole node (`configs/launch/_common.yaml`: `cpus_per_proc` 32, `mem` 0) | the 24-CPU shape overflowed NUMA node 0 and froze jobs in squashfs page faults |
+| 18 | The objective stays the pixel likelihood; a latent / hybrid objective is NO-GO | d512 hybrid vs control: motif 0.823 vs 0.820, PID 0.708 vs 0.712, uprobe 0.580 vs 0.615, held-out 5.422 / 4.781 vs 5.382 / 4.714, at 1.64x the compute (tag `archive/jepa-latent`) |
+| 19 | `toff` (U -17.4, V 2.6, Y 5.5 ticks) is each plane's response-time offset: response physics, kept | each plane's field response peaks at a different time; `toff` puts the three planes on one drift-time axis |
+| 20 | Absolute wire position is not a cause of the probes' gaps | an MLP reads it from block-12 features at R^2 0.97-0.99, and cross-plane attention runs at 16-21x chance (`/pscratch/sd/o/oalter/helix_work/xplane`) |
+| 21 | The uprobe reads between its floor 0.051 (d768 untrained) and ceiling 0.786 (d768 fine-tuned) | `probe3d/floor.json`, `ceil.json` |
 
 ## Open
 
 | item | state | what decides it |
 |---|---|---|
 | block_scales 0 vs 3 | cooled held-out A (0) 5.176 / 4.417 vs B (3) 5.284 / 4.527, 3-4x the seed noise (B's 20 % cooldown 5.258 / 4.489); cards tie (motif 0.841 / 0.840); B wins the uprobe, 0.616 vs 0.578. The held-out block mask uses locations, which favours A | the paired card of both cooled arms, a second seed of each, held-out under a multi-scale mask |
-| latent objective | hybrid (pix + capi) ties pix at d256 (motif 0.661 vs 0.649 / 0.644); branch jepa-latent | the live d512 A/B; a tie: do not adopt |
+| objective | the loss scores content given the token occupancy map, never where charge is; per-view blocks leave ~46% of hidden tokens visible in another view at the same time → one general masking transform (per-view boxes, all-plane time slabs, whole views; data-independent placement) plus a token-existence term (the full likelihood of the hidden region); d512 pilot on branch `existence` | the pilot's held-out nats and card against its control |
 | flagship width | d1536 has only e2 (5.434); at 5 epochs d1536 ~ d1024 held-out, higher on linear probes | resume `w1536_long` and its branches |
 | LR at 16 epochs | 3.1e-3 is monotone to e16; optimality untested | one 2.2e-3 16-epoch run with its cooldown |
 | unique data | 4x repetition free; the unique-data axis never ran | u11k / u23k / u47k, then whether to build j001000+ |
 | long-range context | `gp` / `gd` untested on f3 | `gp` / `gd` x2 at d768 |
 | mask_ratio range | user decision, no A/B | one A/B on f3 |
 | value bins K | K = 16 ties K = 128 on d256 probes | a d768 card A/B (held-out nats do not compare across K) |
-| beta2 / wd / depth | never run | wd x {1/2, 2}; beta2 0.99 vs 0.999 |
-| cooldown data | a file-order prefix of 75,955 events | a hashed fraction; compare one branch |
+| beta2 / wd / depth | never run; `optimizer.beta2` is a scalar override | wd x {1/2, 2}; beta2 0.99 vs 0.999 |
+| cooldown data | the branch reads a nested hashed subset; the file-order prefix it replaced was never compared | one branch of each, held-out nats |
 | denoiser | its encoder is arm A; convergence unknown; a ~3 % per-cell floor unexplained | retrain on the canonical cooled FM; a 2-epoch convergence rerun |
 | probe head and ceiling | an attentive probe on a random encoder reaches 0.747 motif | probe3d's ceil768 / ceil1024 / attp |
 | Wire-Cell Y | tuned WCT >= denoiser on Y; earlier charge numbers carry +11 % (kernel fixed in exact2) | rerun with the canonical denoiser and exact2 |
 | container | the NERSC image still carries jax | rebuild, repoint by digest, run the gate with `HELIX_REQUIRE_PIMM=1 HELIX_REQUIRE_DATA=1` |
 | pimm | pimm-private has local, unpushed commits (GLOO-DCP, external config by path, preflight `import_custom_modules=False`) | push or upstream them |
+| at the next canonical retrain | the architecture keeps three things only so trained weights load: `band_emb` and the FiLM band embedding (every token's band is 0), the centroid buffers `bin_cent_asinh` / `bin_cent_ratio`, and `cells_join`'s `one=` (the denoiser always joins one column) | drop them together with the retrain, which breaks every checkpoint once |
 
 ## Live (2026-12-07)
 
-- **jepa-latent** (worktree wt-jepa, tree `run-04fd612`): `fm_f3_w512_jepa_hyb_c` (62792611); its
-  card and held-out are queued (62793462 / 62793463).
 - **probe3d** (62797770): `probe_frz.py`, `sup.py` on `fm_f3_w{768,1024}_long_cd_e16`; ceilings in
   progress.
-- **jaxinv** (62796273): imports wt-inverse (branch `inverse`) and reads the frozen d1m
+- **jaxinv** (62806685): imports wt-inverse (branch `inverse`) and reads the frozen d1m
   `exp_s3df/fm_cooldown` (band tokens), which this tree no longer reads.
 - **Scaling lanes**, stopped 2026-12-06: `w1536_long` at epoch 3/16 and `w256_long`, resumable;
   their configs are at `f3-grid-2026-12`.

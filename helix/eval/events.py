@@ -8,8 +8,8 @@ WINDOWS
 =======
 The evaluation windows and the detection floor, on the truth's cell grid.
 
-Every model is scored on the same cells -- the truth's (:mod:`helix.data.cells`; 2 wires x 16
-ticks for the d1m truth, carried by the cells record as ``grid``) -- whatever its patch size, so
+Every model is scored on the same cells -- the truth's (:mod:`helix.data.cells`; 1 wire x 4
+ticks for the f3 evaluation truth, carried by the cells record as ``grid``) -- whatever its patch size, so
 a bigger patch cannot lose sub-patch detail without the score moving. Every window, padding and
 margin below is in wires and ticks (:data:`WW`, :data:`WT`, :data:`PAD`, :data:`MARGIN`), so it
 is the same box on any grid that divides it. A cell no
@@ -17,7 +17,7 @@ token covers is scored as its predictor's floor (0, or a large negative log-odds
 which cells are scored never depends on the tokenizer.
 
 Windows, per event, from the cells record (no tokenizer, no checkpoint): 32 wires x 128 ticks
-(16 x 8 cells at 2 x 16), all cells kept:
+(32 x 32 cells at 1 x 4), all cells kept:
 
   iso   one isolated, compact particle (>=90% of its plane charge inside, <5% of the window from
         anything else), placed at a RANDOM offset around it (a window centred on truth would put
