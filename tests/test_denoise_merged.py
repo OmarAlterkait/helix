@@ -100,8 +100,8 @@ def test_a_cell_joins_the_merged_token_whose_span_holds_it(sample_1x4):
     assert hit.mean() > 0.5
     g, fw, ft = C.unkey(keys[hit])
     w, t = fw * grid.fw, ft * grid.ft + grid.ft // 2
-    tg, tb_band, wb, tb = unpack_cell_key(ck[idx[hit, 0]])
-    assert (tg == g).all() and (tb_band == 0).all() and (wb == w // MCFG.pw).all()
+    tg, wb, tb = unpack_cell_key(ck[idx[hit, 0]])
+    assert (tg == g).all() and (wb == w // MCFG.pw).all()
     tau0 = tb * MCFG.n_tau[0] - MCFG.shift[0]
     lo = tick_of_tau(tau0 - 0.5, g, np.zeros_like(g), MCFG)
     hi = tick_of_tau(tau0 + MCFG.n_tau[0] - 0.5, g, np.zeros_like(g), MCFG)
@@ -123,8 +123,8 @@ def test_the_neighbourhood_tiles_by_the_merged_geometry(sample_1x4):
     n_off = 0
     for j, (dw, dt) in enumerate([(a, c) for a in (-1, 0, 1) for c in (-1, 0, 1)]):
         hit = nbr[:, :, j] >= 0
-        _, _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
-        _, _, wb0, tb0 = unpack_cell_key(pc[hit])
+        _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
+        _, wb0, tb0 = unpack_cell_key(pc[hit])
         assert np.array_equal(wb, wb0 + dw) and np.array_equal(tb, tb0 + dt)
         n_off += int(hit.sum()) * (j != 4)
     assert n_off > 0
@@ -132,7 +132,7 @@ def test_the_neighbourhood_tiles_by_the_merged_geometry(sample_1x4):
     for b in range(MCFG.n_bands):
         tb = np.arange(1, 40)
         k = cell_key(np.zeros_like(tb), np.full_like(tb, b), np.zeros_like(tb), tb * MCFG.n_tau[b] - MCFG.shift[b], MCFG)
-        assert (unpack_cell_key(k)[3] == tb).all()
+        assert (unpack_cell_key(k)[2] == tb).all()
     # grouped by band 0's patch: a group's neighbourhood is each of its cells'
     rep, group = J.cell_groups(keys, bl, MCFG, grid, one=True)
     np.testing.assert_array_equal(J.cell_neighbors(keys[rep], ck, bl, MCFG, grid, one=True)[group], nbr)
@@ -168,7 +168,7 @@ def test_the_head_reads_one_column_and_trains(mrun, sample_1x4):
     d, fm = mrun
     torch.manual_seed(0)
     m = build_denoise(d, compile_blocks=False, checkpoint_decoder=True).train()
-    assert m.tokenizer == MCFG and m.head.n_bands == 1 and m.head.pos.shape[0] == 9 + 1
+    assert m.tokenizer == MCFG and m.head.pos.shape[0] == 9 + 1
     assert m.head.q0[0].in_features == 13 + 2 * MCFG.n_slot
     assert _same(m.fm, fm)
     B = _batch(_blocks(sample_1x4, seed=0, n_blocks=6))
@@ -204,7 +204,7 @@ def test_a_merged_denoiser_reads_back_and_predicts_every_covered_cell(mrun, samp
     m = build_denoise(d, compile_blocks=False)
     torch.save({"state_dict": m.state_dict()}, tmp_path / "model" / "last" / "weights.pth")
     predict, tok = load_denoiser(str(tmp_path), "cpu")
-    assert tok == MCFG and predict.run.model.head.n_bands == 1 and _same(predict.run.model, m)
+    assert tok == MCFG and _same(predict.run.model, m)
     ev = next(events(_DS([sample_1x4]), MCFG, torch.device("cpu")))
     keys = np.concatenate([covered_cells(ev, MCFG), sample_1x4["cells"]["key"]])
     y, lg, qm, sd = predict(ev, keys)

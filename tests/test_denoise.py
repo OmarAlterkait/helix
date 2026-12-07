@@ -235,12 +235,12 @@ def test_cell_decoder_survives_cells_with_no_tokens_and_is_unbounded():
     """No normalisation between the residual stream and the readout: a LayerNorm there capped the
     charge logit (M5d / M5dc saturated near 0.8M e- per cell)."""
     torch.manual_seed(0)
-    head = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32)
+    head = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32)
     n_tok = 50
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"]), occ=(torch.rand(n_tok, SMALL["n_slot"]) > 0.5).float())
-    idx = torch.randint(-1, n_tok, (20, 4)); nbr = torch.randint(-1, n_tok, (20, 4, 9))
+    idx = torch.randint(-1, n_tok, (20, 1)); nbr = torch.randint(-1, n_tok, (20, 1, 9))
     idx[:3] = -1; nbr[:3] = -1                                      # no token anywhere near
-    aux, feats = torch.randn(20, 52), torch.randn(n_tok, SMALL["d"])
+    aux, feats = torch.randn(20, 13), torch.randn(n_tok, SMALL["d"])
     with torch.no_grad():
         y1, p1, l1 = head(feats, idx, aux, nbr, B)
         assert torch.isfinite(y1).all() and torch.isfinite(p1).all()
@@ -253,13 +253,13 @@ def test_a_checkpointed_decoder_computes_and_trains_exactly_as_the_plain_one():
     """``checkpoint`` recomputes each block in the backward pass: the same outputs and the same
     gradients, for the head's own parameters and for the token features it reads."""
     torch.manual_seed(0)
-    plain = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
-    ckpt = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8,
+    plain = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
+    ckpt = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8,
                        checkpoint=True)
     ckpt.load_state_dict(plain.state_dict())
     n_tok = 50
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"]), occ=(torch.rand(n_tok, SMALL["n_slot"]) > 0.5).float())
-    idx = torch.randint(-1, n_tok, (30, 4)); nbr = torch.randint(-1, n_tok, (30, 4, 9)); aux = torch.randn(30, 52)
+    idx = torch.randint(-1, n_tok, (30, 1)); nbr = torch.randint(-1, n_tok, (30, 1, 9)); aux = torch.randn(30, 13)
     feats = torch.randn(n_tok, SMALL["d"])
     grads = []
     for head in (plain, ckpt):
@@ -284,17 +284,17 @@ def test_a_grouped_head_computes_and_trains_as_the_per_cell_one(checkpoint):
     larger than a tile, an empty group and one with no token near are among them."""
     from helix.model.denoise import GROUP_TILE
     torch.manual_seed(0)
-    kw = dict(n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
+    kw = dict(n_slot=SMALL["n_slot"], proj=16, heads=4, layers=2, hidden=32, n_bins=8)
     plain, grouped = CellDecoder(SMALL["d"], **kw), CellDecoder(SMALL["d"], **kw, checkpoint=checkpoint)
     grouped.load_state_dict(plain.state_dict())
     n_tok, n, G = 50, 150, 9
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"]), occ=(torch.rand(n_tok, SMALL["n_slot"]) > 0.5).float())
-    nbr_g = torch.randint(-1, n_tok, (G, 4, 9))
+    nbr_g = torch.randint(-1, n_tok, (G, 1, 9))
     nbr_g[1] = -1                                                   # no token anywhere near
     group = torch.randint(0, G - 1, (n,))                           # group G - 1 has no cell
     group[:2 * GROUP_TILE + 5] = 3                                  # one spans three tiles
     group = group[torch.randperm(n)]
-    idx, aux, feats = nbr_g[group][:, :, 4], torch.randn(n, 52), torch.randn(n_tok, SMALL["d"])
+    idx, aux, feats = nbr_g[group][:, :, 4], torch.randn(n, 13), torch.randn(n_tok, SMALL["d"])
     y, present = torch.rand(n) * 5, (torch.rand(n) > 0.5).float()
     res = []
     for head, nb, gr in ((plain, nbr_g[group], None), (grouped, nbr_g, group)):
@@ -337,13 +337,13 @@ def test_build_denoise_loads_a_pretrained_fm_into_the_amplitude_channel(fm_run, 
 # ----------------------------------------------------------------------------- the categorical head
 def _toy_head(seed=0, **kw):
     torch.manual_seed(seed)
-    head = CellDecoder(SMALL["d"], n_bands=4, n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32, **kw)
+    head = CellDecoder(SMALL["d"], n_slot=SMALL["n_slot"], proj=16, heads=4, layers=1, hidden=32, **kw)
     n_tok, n = 50, 64
     g = torch.Generator().manual_seed(1)
     B = dict(inp=torch.randn(n_tok, SMALL["n_slot"], generator=g),
              occ=(torch.rand(n_tok, SMALL["n_slot"], generator=g) > 0.5).float())
-    args = (torch.randn(n_tok, SMALL["d"], generator=g), torch.randint(0, n_tok, (n, 4), generator=g),
-            torch.randn(n, 52, generator=g), torch.randint(-1, n_tok, (n, 4, 9), generator=g), B)
+    args = (torch.randn(n_tok, SMALL["d"], generator=g), torch.randint(0, n_tok, (n, 1), generator=g),
+            torch.randn(n, 13, generator=g), torch.randint(-1, n_tok, (n, 1, 9), generator=g), B)
     return head, args
 
 

@@ -1240,8 +1240,8 @@ def test_cell_neighbors_centre_is_the_covering_token_and_shifts_by_one_patch():
     pc = pixel_cells(g, fw * GRID.fw, ft * GRID.ft + GRID.ft // 2, bl, cfg)
     for j, (dw, dt) in enumerate([(a, c) for a in (-1, 0, 1) for c in (-1, 0, 1)]):
         hit = nbr[:, :, j] >= 0
-        _, _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
-        _, _, wb0, tb0 = unpack_cell_key(pc[hit])
+        _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
+        _, wb0, tb0 = unpack_cell_key(pc[hit])
         assert np.array_equal(wb, wb0 + dw) and np.array_equal(tb, tb0 + dt)
 
 

@@ -6,7 +6,7 @@ torch = pytest.importorskip("torch")
 
 from helix.model import build_fm                                   # noqa: E402
 from helix.model.blocks import apply_rope_tables, rope_angles, rope_tables  # noqa: E402
-from helix.model.loss import losses_cat                            # noqa: E402
+from test_loss import losses_cat                                    # noqa: E402
 
 
 # ---- grouped attention -------------------------------------------------------------------
@@ -40,7 +40,6 @@ def make_batch(n_cells=96, n_slot=8, n_band=4, n_plane=6, seed=0):
     g = torch.Generator().manual_seed(seed)
     r = lambda *s: torch.rand(*s, generator=g)
     return dict(
-        band_id=torch.randint(0, n_band, (n_cells,), generator=g),
         plane_id=torch.randint(0, n_plane, (n_cells,), generator=g),
         t_phys=torch.randn(n_cells, generator=g) * 500,
         wire_pos=r(n_cells) * 1900,
@@ -179,10 +178,12 @@ def _dense(m, B, mask):
     return (o + v) / n, o / n, v / n
 
 
-def test_loss_matches_the_dense_objective_within_summation_order():
-    """Same pairs, same sum, different accumulation order: a tolerance, and a
-    tight one, because nothing else may differ."""
+def test_the_sparse_objective_is_the_dense_one_in_value_and_gradient():
+    """Same pairs, same sum, different fp32 accumulation order: a tolerance, and a tight one,
+    because nothing else may differ. The gradient is what training consumes, so it is checked too."""
     B, m = make_batch(), _model()
+    m.slot_band = torch.arange(m.n_slot) % 4                # every band's edges, each its own
+    m.set_bins(torch.linspace(-6, 6, m.n_bins + 1)[None] * torch.tensor([1.0, 0.5, 0.25, 2.0])[:, None])
     mask = _mask(B["n_cells"])
     with torch.no_grad():
         got = m(B, tok_mask=mask)
@@ -191,23 +192,15 @@ def test_loss_matches_the_dense_objective_within_summation_order():
         r, g = float(ref[k]), float(got[k])
         assert abs(g - r) <= 1e-5 * max(abs(r), 1.0), f"{k}: {r} vs {g}"
 
-
-def test_gradients_match_the_dense_objective():
-    """The gradient is what training consumes, so it is the thing to check."""
-    B, m = make_batch(), _model()
-    mask = _mask(B["n_cells"])
-
     def grads(loss_fn):
         m.zero_grad(set_to_none=True)
         loss_fn().backward()
-        return {n: p.grad.detach().clone() for n, p in m.named_parameters()
-                if p.grad is not None}
+        return {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
 
     a = grads(lambda: _dense(m, B, mask)[0])
     b = grads(lambda: m(B, tok_mask=mask)["loss"])
     assert set(a) == set(b)
-    worst = max(float((a[k] - b[k]).abs().max() / a[k].abs().max().clamp(min=1e-12))
-                for k in a)
+    worst = max(float((a[k] - b[k]).abs().max() / a[k].abs().max().clamp(min=1e-12)) for k in a)
     assert worst < 1e-4, f"max relative gradient difference {worst}"
 
 

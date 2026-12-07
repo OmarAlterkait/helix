@@ -165,13 +165,13 @@ def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1, one=False)
     Found by shifting the covering PATCH's block coordinates, so a cell with no token of its own
     in a band still sees the tokens beside it. Slot ``(2r+1)**2 // 2`` is the covering token, the
     same index :func:`cell_inputs` returns. Order: wire offset major, tick offset minor, each from
-    -r to r. A patch's first coefficient in its band is ``tb * n_tau[b] - shift[b]``, the
-    tokenizer's tiling (:func:`helix.model.tokenize.cell_key`); a token's key names band 0, so
-    band 0's.
+    -r to r. A token's first band-0 coefficient is ``tb * n_tau[0] - shift[0]``, the tokenizer's
+    tiling (:func:`helix.model.tokenize.cell_key`).
     """
     xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid, one)
-    pg, pb, wb, tb = unpack_cell_key(pc.reshape(-1))
-    n_tau, shift = (xp.asarray(v, xp.int64)[pb] for v in (cfg.n_tau, cfg.shift))
+    pg, wb, tb = unpack_cell_key(pc.reshape(-1))
+    pb = xp.zeros_like(pg)
+    n_tau, shift = int(cfg.n_tau[0]), int(cfg.shift[0])
     row = _rows(xp, cell_key)
     cols = []
     for dw in range(-radius, radius + 1):
@@ -185,35 +185,28 @@ def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1, one=False)
 
 
 def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
-    """Every fine cell (on ``grid``) of a token's footprint in its band -- the token's wires, and
-    the ticks its taus round from, within one cell -- for which
+    """Every fine cell (on ``grid``) of a token's footprint -- the token's wires, and the ticks its
+    band-0 taus round from (the other bands' match them to the few ticks of the shift's rounding,
+    well inside the +-1 cell margin), within one cell -- for which
     :func:`covering_tokens` (``cell_inputs``' own lookup) finds a token;
     sorted, unique. ``cell_key``: the tokens' keys, numpy or a tensor (answered in kind,
     :mod:`helix.core.xp`). A cell beyond every footprint (before or past the readout, which
     ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell. ``tokens``: the
     footprints of these tokens (keys) only; a cell is still covered by any token of ``cell_key``."""
     xp = namespace(cell_key)
-    g, b, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
+    g, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
     if not xp.size(g):
         return xp.full(0, 0, xp.int64)
     grid = Grid(*grid)
     FW, FT = grid.fw, grid.ft
     nwc = -(-cfg.pw // FW)
-    cand = []
-    # A token's key names band 0: its span is band 0's, which the others' match to the
-    # few ticks of the shift's rounding, well inside the +-1 cell margin.
-    for band in xp.numpy(xp.unique(b)).tolist():
-        s = b == band
-        gg = g[s]
-        n = cfg.n_tau[band]
-        lo = tick_of_tau(xp.astype(tb[s] * n - cfg.shift[band], xp.float64) - 0.5, gg,
-                         xp.full(tuple(gg.shape), band, xp.int64), cfg)
-        nt = int(np.ceil(n * (1 << int(cfg.lev[band])) / FT)) + 3      # the span, +-1 cell
-        ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
-        fw0 = wb[s] * cfg.pw // FW
-        cand.append(fkey(gg[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],
-                         ft0[:, None, None] + xp.arange(nt)[None, None, :]).reshape(-1))
-    cand = xp.unique(xp.concat(cand))
+    n = cfg.n_tau[0]
+    lo = tick_of_tau(xp.astype(tb * n - cfg.shift[0], xp.float64) - 0.5, g, xp.zeros_like(g), cfg)
+    nt = int(np.ceil(n * (1 << int(cfg.lev[0])) / FT)) + 3              # the span, +-1 cell
+    ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
+    fw0 = wb * cfg.pw // FW
+    cand = xp.unique(fkey(g[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],
+                          ft0[:, None, None] + xp.arange(nt)[None, None, :]).reshape(-1))
     step = 4_000_000                                  # bounds covering_tokens' temporaries
     keep = xp.concat([(covering_tokens(cand[i:i + step], cell_key, band_lengths, cfg, grid) >= 0).any(1)
                       for i in range(0, xp.size(cand), step)])

@@ -354,13 +354,13 @@ def head_charge(head, out):
 def head_chunk(head, batch, device, frac=0.5):
     """Cells per :class:`helix.model.denoise.CellDecoder` call with cells grouped by neighbourhood
     (its ``group``): ``frac`` of the device's free memory (2 GiB on a CPU) over a cell's peak
-    footprint in its forward -- its covering tokens' raw inputs, 3 x n_bands x 2 n_slot fp32; each
-    block's attention scores in their four precisions, 12 bytes x heads x (n_bands n_nbr + 1); and
+    footprint in its forward -- its covering token's raw inputs, 3 x 2 n_slot fp32; each
+    block's attention scores in their four precisions, 12 bytes x heads x (n_nbr + 1); and
     its residual stream and MLP, 16 x proj fp32 -- plus 2 KiB for its inputs, their construction and
     its share of its group's keys and values."""
     import torch
     L, P = head.pos.shape
-    per_cell = 12 * head.heads * L + 64 * P + 24 * head.n_bands * batch["inp"].shape[1] + 2048
+    per_cell = 12 * head.heads * L + 64 * P + 24 * batch["inp"].shape[1] + 2048
     free = torch.cuda.mem_get_info(device)[0] if torch.device(device).type == "cuda" else 2 ** 31
     return max(1, int(frac * free) // per_cell)
 

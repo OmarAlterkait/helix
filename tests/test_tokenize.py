@@ -107,7 +107,7 @@ def test_drops_d1_like_the_fm():
     out = assemble(band, gid, wire, tau, rng.standard_normal(n).astype(np.float32),
                    gids=gids, n_wires=np.full(2, 100), band_lengths=bl,
                    norm_sigma=np.ones((2, 5), np.float32), cfg=PatchConfig())
-    assert out["band"].max() < 4 and (out["cell_band"] < 4).all()
+    assert out["band"].max() < 4
     assert out["band"].size == int((band < 4).sum())
 
 
@@ -216,7 +216,7 @@ def test_transform_reports_missing_metadata_clearly():
 
 
 def test_to_fm_supplies_every_key_the_model_gathers():
-    """The model gathers band_id, plane_id, t_phys, wire_pos, wirefeat, inp, occ,
+    """The model gathers plane_id, t_phys, wire_pos, wirefeat, inp, occ,
     valid, tgt; assemble speaks cell_* and emits no wirefeat."""
     from helix.model.tokenize import to_fm, NW_MAX
 
@@ -226,11 +226,10 @@ def test_to_fm_supplies_every_key_the_model_gathers():
                    band_lengths=LENS_T, norm_sigma=sigma, cfg=PatchConfig())
     B = to_fm(tok)
 
-    needed = {"band_id", "plane_id", "t_phys", "wire_pos", "wirefeat",
+    needed = {"plane_id", "t_phys", "wire_pos", "wirefeat",
               "inp", "occ", "valid", "tgt"}
     assert needed <= set(B), f"missing {sorted(needed - set(B))}"
     # renames carry the values through unchanged
-    np.testing.assert_array_equal(B["band_id"], tok["cell_band"])
     np.testing.assert_array_equal(B["plane_id"], tok["cell_gid"])
     np.testing.assert_array_equal(B["t_phys"], tok["cell_t"])
     np.testing.assert_array_equal(B["wire_pos"], tok["cell_wire"])
@@ -238,7 +237,7 @@ def test_to_fm_supplies_every_key_the_model_gathers():
     assert B["wirefeat"].shape == (tok["n_cells"], 1)
     np.testing.assert_allclose(B["wirefeat"][:, 0], tok["cell_wire"] / NW_MAX, rtol=1e-6)
     # the old cell_* names are gone, so a stale consumer fails loudly
-    assert not ({"cell_band", "cell_gid", "cell_t", "cell_wire"} & set(B))
+    assert not ({"cell_gid", "cell_t", "cell_wire"} & set(B))
     # and the normaliser is overridable from the corpus
     B2 = to_fm(tok, nw_max=512.0)
     np.testing.assert_allclose(B2["wirefeat"][:, 0], tok["cell_wire"] / 512.0, rtol=1e-6)
@@ -293,9 +292,9 @@ def test_every_coefficient_lands_in_exactly_one_token_slot(cfg):
     assert tok["valid"][cell, slot].all()
     np.testing.assert_array_equal(tok["inp"][cell, slot], tok["val"])
 
-    g, bf, wb, tb = (np.asarray(a) for a in unpack_cell_key(tok["cell_key"][cell]))
+    g, wb, tb = (np.asarray(a) for a in unpack_cell_key(tok["cell_key"][cell]))
     S = cfg.wire_slots
-    b = bf + np.asarray(cfg.slot_band)[slot]
+    b = np.asarray(cfg.slot_band)[slot]
     i = slot % S - np.asarray(cfg.slot_off)[b]
     n_tau = np.asarray(cfg.n_tau)[b]
     assert ((i >= 0) & (i < n_tau)).all()
@@ -307,10 +306,8 @@ def test_every_coefficient_lands_in_exactly_one_token_slot(cfg):
     # every coefficient lies in its token's tick range: half the band-0 span around cell_t, plus
     # the 4 ticks between the bands' rounded shifts (A4/D4 -6.1, D3/D2 -2 ticks)
     tick = tick_of_tau(tau, gid, band, cfg)
-    b0 = tok["cell_band"][cell]
-    half = np.asarray(cfg.n_tau)[b0] * (1 << np.asarray(cfg.lev))[b0] / 2
+    half = cfg.n_tau[0] * (1 << cfg.lev[0]) / 2
     assert (np.abs(tick - tok["cell_t"][cell]) <= half + 4.1 + 1e-3).all()
-    assert (tok["cell_band"] == 0).all()
 
 
 def test_pixel_cells_agrees_with_assemble():
@@ -421,9 +418,8 @@ def test_cell_key_round_trips():
     tau = rng.integers(0, 6000, 5000)
 
     k = cell_key(gid, band, wire, tau, cfg)
-    g2, b2, wb2, tb2 = unpack_cell_key(k)
+    g2, wb2, tb2 = unpack_cell_key(k)
     np.testing.assert_array_equal(g2, gid)
-    np.testing.assert_array_equal(b2, 0)                     # a token holds every band
     np.testing.assert_array_equal(wb2, wire // cfg.pw)
     np.testing.assert_array_equal(tb2, (tau + np.asarray(cfg.shift)[band]) // np.asarray(cfg.n_tau)[band])
 

@@ -21,8 +21,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def make_batch(n_cells=300, seed=0):
     g = torch.Generator().manual_seed(seed)
     r = lambda *s: torch.rand(*s, generator=g)
-    return dict(band_id=torch.randint(0, 4, (n_cells,), generator=g),
-                plane_id=torch.randint(0, 6, (n_cells,), generator=g),
+    return dict(plane_id=torch.randint(0, 6, (n_cells,), generator=g),
                 t_phys=torch.randn(n_cells, generator=g) * 500, wire_pos=r(n_cells) * 1900,
                 wirefeat=r(n_cells, 1), inp=torch.randn(n_cells, 8, generator=g),
                 occ=(r(n_cells, 8) < 0.3).float(), valid=(r(n_cells, 8) < 0.9),

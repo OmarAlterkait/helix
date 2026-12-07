@@ -39,7 +39,7 @@ def _cat_head_advanced_indexing(model, feat, B, rows):
     act = occ_t.bool() & valid
     n = act.sum()
     ci, si = act.nonzero(as_tuple=True)
-    band = B["band_id"][rows][ci] + model.slot_band[si]
+    band = model.slot_band[si]
     binid = bucketize_bins(tgt[ci, si][:, None], band, model.bin_edges, K).squeeze(1)
     o = torch.argsort(si)
     ci_s, bin_s = ci[o], binid[o]

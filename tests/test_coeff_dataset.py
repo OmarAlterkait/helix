@@ -116,14 +116,14 @@ def test_full_chain_to_model_keys_at_batch_gt_1(tmp_path):
 
     _write(tmp_path, [0, 1, 2, 3], seed=11, norm_sigma=NS)
     collect = dict(type="Collect", part="coeff", keys=(
-        "band_id", "plane_id", "t_phys", "wire_pos", "wirefeat", "inp", "occ", "valid", "tgt"),
-        offset_keys_dict=dict(offset="band_id"))
+        "plane_id", "t_phys", "wire_pos", "wirefeat", "inp", "occ", "valid", "tgt"),
+        offset_keys_dict=dict(offset="plane_id"))
     ds = _ds(tmp_path, transform=[CoeffTokenize(part="coeff", cfg=PatchConfig(n_bands=3)), collect])   # the fixture writes 3 bands
     one = ds[0]
-    assert all(k in one for k in ("band_id", "plane_id", "t_phys", "wire_pos", "wirefeat"))
+    assert all(k in one for k in ("plane_id", "t_phys", "wire_pos", "wirefeat"))
     assert not any(k.startswith("coeff_") for k in one)
     b = next(iter(DataLoader(ds, batch_size=2, num_workers=0, collate_fn=collate_fn)))
-    n_cells = b["band_id"].shape[0]
+    n_cells = b["plane_id"].shape[0]
     assert b["plane_id"].shape[0] == n_cells and b["wirefeat"].shape == (n_cells, 1)
     assert b["inp"].shape[0] == n_cells and b["occ"].shape[0] == n_cells
     assert b["valid"].shape == b["inp"].shape

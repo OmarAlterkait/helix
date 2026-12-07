@@ -48,15 +48,12 @@ class CellDecoder(nn.Module):
     the covering tokens' raw coefficients; returns ``(charge, presence_logit, logits)`` per cell
     (module docstring).
 
-    Each cell's query (its offsets and the covering tokens' ``n_slot`` input slots per band, i.e.
-    the coefficients themselves) attends to the encoder features of the (2r+1)^2 patches around
-    it in every band (:func:`helix.model.cells_join.cell_neighbors`), with a learned embedding per
-    (band, neighbour slot) and a learned null key so a cell with no token anywhere near still
-    has one. A token holds every band, so the decoder reads ONE column (``n_bands`` 1) -- band 0's
-    covering token and its neighbourhood (the join's ``one``, :mod:`helix.model.cells_join`). (A
-    covering-token MLP predicts a cell from one vector per patch, cannot compare the cell with the
-    patch beside it, and spreads probability over the whole patch near activity: DENOISE at tag
-    archive-2026-11, "Output model".)
+    Each cell's query (its offsets and its covering token's ``n_slot`` input slots, i.e. the
+    coefficients themselves) attends to the encoder features of the (2r+1)^2 patches around it
+    (:func:`helix.model.cells_join.cell_neighbors`), with a learned embedding per neighbour slot
+    and a learned null key so a cell with no token anywhere near still has one. A token holds
+    every band, so the decoder reads one join column -- band 0's covering token and its
+    neighbourhood (the join's ``one``, :mod:`helix.model.cells_join`).
 
     ``n_bins`` = K charged bins over y in [y(``support_min_q``), ``y_hi``], targets smoothed by a
     Gaussian of ``hl_sigma`` bin widths.
@@ -74,17 +71,17 @@ class CellDecoder(nn.Module):
     of a 1 x 4 event (5.6M cells, ~90 per neighbourhood) spent 90% of the head's 3.9 s there.
     """
 
-    def __init__(self, d, n_bands=4, n_nbr=9, n_slot=128, proj=128, heads=4, layers=2, hidden=512,
+    def __init__(self, d, n_nbr=9, n_slot=128, proj=128, heads=4, layers=2, hidden=512,
                  n_bins=256, support_min_q=25.0, y_hi=7.5, hl_sigma=0.75, checkpoint=False):
         super().__init__()
-        self.n_bands, self.n_nbr, self.heads = n_bands, n_nbr, heads
+        self.n_nbr, self.heads = n_nbr, heads
         self.checkpoint = bool(checkpoint)
-        n_aux = 13 * n_bands                                                    # helix.model.cells_join.cell_inputs
+        n_aux = 13                                                              # helix.model.cells_join.cell_inputs, one column
         self.norm = nn.LayerNorm(d)
         self.kv = nn.Linear(d, proj)
-        self.pos = nn.Parameter(torch.zeros(n_bands * n_nbr + 1, proj))       # + null key
+        self.pos = nn.Parameter(torch.zeros(n_nbr + 1, proj))                  # + null key
         self.null = nn.Parameter(torch.zeros(proj))
-        self.q0 = nn.Sequential(nn.Linear(n_aux + n_bands * 2 * n_slot, hidden), nn.GELU(), nn.Linear(hidden, proj))
+        self.q0 = nn.Sequential(nn.Linear(n_aux + 2 * n_slot, hidden), nn.GELU(), nn.Linear(hidden, proj))
         self.blocks = nn.ModuleList()
         for _ in range(layers):
             self.blocks.append(nn.ModuleDict(dict(
@@ -102,11 +99,11 @@ class CellDecoder(nn.Module):
         self.hl_sigma = float(hl_sigma) * float(edges[1] - edges[0])            # in y
 
     def forward(self, feats, idx, aux, nbr, B, group=None):
-        """feats (N_tok, d); idx (n, n_bands) covering token or -1; aux (n, 13 n_bands); nbr
-        (n, n_bands, n_nbr) neighbourhood tokens or -1; ``B`` the FM batch (its ``inp``/``occ``).
-        -> ``(charge, presence_logit, logits)``: (n,), (n,) and (n, K + 1), float32.
+        """feats (N_tok, d); idx (n, 1) covering token or -1; aux (n, 13); nbr (n, 1, n_nbr)
+        neighbourhood tokens or -1 (the join's ``one`` column); ``B`` the FM batch (its
+        ``inp``/``occ``). -> ``(charge, presence_logit, logits)``: (n,), (n,) and (n, K + 1), float32.
 
-        ``group`` (n,) int64: ``nbr`` is instead one row per neighbourhood (G, n_bands, n_nbr) and
+        ``group`` (n,) int64: ``nbr`` is instead one row per neighbourhood (G, 1, n_nbr) and
         cell i's is ``nbr[group[i]]`` (:func:`helix.model.cells_join.cell_groups`) -- the same
         outputs, its keys and values built once per neighbourhood (class docstring)."""
         n = idx.shape[0]
@@ -121,13 +118,13 @@ class CellDecoder(nn.Module):
         # events. Absent slots get spread dummy rows (masked, so their gradients are
         # zero); the null key is appended, not gathered.
         z = self.kv(self.norm(feats))                                           # (N_tok, P)
-        flat = nbr.reshape(m, -1)                                               # (m, nb*K)
+        flat = nbr.reshape(m, -1)                                               # (m, n_nbr)
         nt = z.shape[0]
         spread = torch.arange(flat.numel(), device=flat.device).view_as(flat) % nt
         gidx = torch.where(flat >= 0, flat, spread)
         keep = torch.cat([flat >= 0, torch.ones(m, 1, dtype=torch.bool, device=flat.device)], 1)
         raw = torch.cat([B["inp"], B["occ"].to(B["inp"].dtype)], -1)            # (N_tok, 2*n_slot)
-        r = raw[idx.clamp(min=0)] * (idx >= 0).unsqueeze(-1).to(raw.dtype)      # (n, nb, 2*n_slot)
+        r = raw[idx.clamp(min=0)] * (idx >= 0).unsqueeze(-1).to(raw.dtype)      # (n, 1, 2*n_slot)
         q = self.q0(torch.cat([aux.to(r.dtype), r.flatten(1)], 1)).float()
         tile = None
         if group is not None:                                                   # cells into tiles of their group
@@ -220,10 +217,10 @@ class DenoiseModel(nn.Module):
         band 0's."""
         from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors
         keys, ck, cfg = B["q_key"], B["cell_key"], self.tokenizer
-        bl, grid, one = B["q_bl"].tolist(), tuple(B["q_grid"].tolist()), True
-        idx, aux = cell_inputs(keys, ck, bl, cfg, grid, one=one)
-        rep, group = cell_groups(keys, bl, cfg, grid, one=one)
-        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid, one=one), group
+        bl, grid = B["q_bl"].tolist(), tuple(B["q_grid"].tolist())
+        idx, aux = cell_inputs(keys, ck, bl, cfg, grid, one=True)
+        rep, group = cell_groups(keys, bl, cfg, grid, one=True)
+        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid, one=True), group
 
     def forward(self, batch):
         B = dict(batch)
@@ -356,6 +353,6 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     if sd is not None:
         enc.load_state_dict(pad_input_columns(enc, sd), strict=True)
     tok = tokenizer_config(config)
-    head = CellDecoder(enc.d, n_bands=1, n_slot=enc.n_slot,
+    head = CellDecoder(enc.d, n_slot=enc.n_slot,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
     return DenoiseModel(enc, head, tokenizer=tok, freeze_encoder=freeze_encoder, lr_head=lr_head)

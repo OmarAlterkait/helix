@@ -79,8 +79,7 @@ class PatchConfig:
     ``tau`` sits at tick ``(tau + delta[b]) * 2**lev[b]``, so A4 and D4 at the same ``tau`` are 48
     ticks apart; each band is shifted by a whole number of coefficients (``shift``) so that a
     token's bands cover the same ticks (to the 4 ticks the shift's rounding leaves between them).
-    (One band per token, 16 wires x 8 coefficients, was the d1m tokenizer; merged tokens replaced
-    it: type 0.874 vs 0.833, PID 0.705 vs 0.680 on d1m probes.)
+    A token's tick span, key and ``t_phys`` are band 0's.
     """
     pw: int = 8
     tt: int = 32                                      # ticks per token
@@ -124,8 +123,7 @@ class PatchConfig:
 
     @property
     def slot_band(self) -> tuple:
-        """Per slot, its band: the bin edges its value is binned with (a token's ``band_id`` is
-        0)."""
+        """Per slot, its band: the bin edges its value is binned with."""
         return tuple(b for b, n in enumerate(self.n_tau) for _ in range(n)) * self.pw
 
 
@@ -151,16 +149,16 @@ def _require_cfg(cfg):
 # --------------------------------------------------------------------------
 # cell identity
 # --------------------------------------------------------------------------
-# Bit layout of a cell key. A cell is one (plane, band, wire-block, tick-block)
-# patch, and the key packs those four into one int64 so np.unique can find the
-# distinct cells in a single pass.
+# Bit layout of a cell key. A cell is one (plane, wire-block, tick-block) patch, and
+# the key packs those three into one int64 so np.unique can find the distinct cells
+# in a single pass.
 #
 #   bits 40+    plane_gid
-#   bits 36-39  band        (4 bits -> up to 16 bands)
+#   bits 36-39  zero
 #   bits 18-35  wire block  (18 bits)
 #   bits 0-17   tick block  (18 bits)
-_CELL_BAND_SHIFT, _CELL_WB_SHIFT, _CELL_GID_SHIFT = 36, 18, 40
-_CELL_BLOCK_MASK, _CELL_BAND_MASK = 0x3FFFF, 0xF
+_CELL_WB_SHIFT, _CELL_GID_SHIFT = 18, 40
+_CELL_BLOCK_MASK = 0x3FFFF
 #: plane_gid occupies bits 40..62 — bit 63 is the sign, so it must stay clear.
 _CELL_GID_MASK = (1 << 23) - 1
 
@@ -173,10 +171,11 @@ def cell_key(plane_gid, band, wire, tau, cfg=None):
     agree with :func:`assemble` on which coefficients share a cell, and the only
     way to agree is to run the same packing.
 
-    ``wire``/``tau`` are RAW coordinates; the patch division happens here, so a
-    caller never has to know the geometry. Returns int64, directly comparable
-    against the keys :func:`assemble` builds. A token holds every band, so its
-    key's band field is 0.
+    ``wire``/``tau`` are RAW coordinates of a coefficient in ``band``; the patch
+    division happens here (``tau`` is tiled by its band's ``shift`` and ``n_tau``),
+    so a caller never has to know the geometry. Returns int64, directly comparable
+    against the keys :func:`assemble` builds. A token holds every band, so the key
+    does not name one.
     """
     cfg = _require_cfg(cfg)
     xp = namespace(plane_gid, band, wire, tau)
@@ -197,9 +196,7 @@ def cell_key(plane_gid, band, wire, tau, cfg=None):
                         ("tick block", tb, _CELL_BLOCK_MASK),
                         ("plane_gid", plane_gid, _CELL_GID_MASK)):
         _check_field(name, a, hi, xp)
-    band = band * 0
-    return ((plane_gid << _CELL_GID_SHIFT) | (band << _CELL_BAND_SHIFT)
-            | (wb << _CELL_WB_SHIFT) | tb)
+    return (plane_gid << _CELL_GID_SHIFT) | (wb << _CELL_WB_SHIFT) | tb
 
 
 def _check_field(name, a, hi, xp):
@@ -214,11 +211,10 @@ def _check_field(name, a, hi, xp):
 
 
 def unpack_cell_key(key):
-    """Inverse of :func:`cell_key`: ``(plane_gid, band, wire_block, tick_block)``."""
+    """Inverse of :func:`cell_key`: ``(plane_gid, wire_block, tick_block)``."""
     xp = namespace(key)
     key = xp.asarray(key, xp.int64)
     return (key >> _CELL_GID_SHIFT,
-            (key >> _CELL_BAND_SHIFT) & _CELL_BAND_MASK,
             (key >> _CELL_WB_SHIFT) & _CELL_BLOCK_MASK,
             key & _CELL_BLOCK_MASK)
 
@@ -321,8 +317,7 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     uniq, cell = np.unique(key, return_inverse=True)
     n_cells = len(uniq)
     slot = (wire % pw) * S + off[band] + (tau + shift[band]) % n_tau[band]
-    cell_gid, cell_band, cell_wb, cell_tb = (
-        a.astype(np.int64) for a in unpack_cell_key(uniq))
+    cell_gid, cell_wb, cell_tb = (a.astype(np.int64) for a in unpack_cell_key(uniq))
 
     occ = np.zeros((n_cells, nslot), bool)
     inp = np.zeros((n_cells, nslot), np.float32)
@@ -352,14 +347,14 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     # for contiguous gids.
     nw = np.asarray(n_wires, np.int64)[gid_rows(cell_gid, gids)]
     wi = np.arange(pw)[None, :]
-    sb = cell_band[:, None] + np.asarray(cfg.slot_band[:S], np.int64)[None, :]   # (n_cells, S): each slot's band
-    tau_s = cell_tb[:, None] * n_tau[sb] + (np.arange(S)[None, :] - off[sb]) - shift[sb]
+    sb = np.asarray(cfg.slot_band[:S], np.int64)                  # (S,): each slot's band
+    tau_s = cell_tb[:, None] * n_tau[sb] + (np.arange(S) - off[sb]) - shift[sb]
     wok = (cell_wb[:, None] * pw + wi) < nw[:, None]
     if wire_valid is not None:
         wv = np.asarray(wire_valid, bool)
         w_abs = np.minimum(cell_wb[:, None] * pw + wi, wv.shape[1] - 1)
         wok &= wv[gid_rows(cell_gid, gids)[:, None], w_abs]
-    tok = (tau_s >= 0) & (tau_s < bl[sb])
+    tok = (tau_s >= 0) & (tau_s < bl[sb][None, :])
     valid = (wok[:, :, None] & tok[:, None, :]).reshape(n_cells, nslot)
 
     dead = np.zeros((n_cells, pw), bool)
@@ -374,19 +369,18 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
 
     # RoPE time coord: the centre of the patch's tick range, which depends only on WHICH cell it
     # is (never on its contents: `t_phys` is the masked tokens' position), TOFF-corrected so
-    # planes share a zero. A token's range is its band 0's (`cell_band` is 0).
-    dec = (1 << np.asarray(cfg.lev, np.int64)).astype(np.float32)
+    # planes share a zero. A token's range is its band 0's.
+    dec = np.float32(1 << int(cfg.lev[0]))
     toff = np.asarray(cfg.toff, np.float32)
-    nt = n_tau.astype(np.float32)[cell_band]
-    center_tau = cell_tb.astype(np.float32) * nt + nt / 2.0 - shift.astype(np.float32)[cell_band]
-    cell_t = ((center_tau + np.asarray(cfg.delta, np.float32)[cell_band]) * dec[cell_band]
-              - toff[cell_gid % 3]).astype(np.float32)
+    nt = np.float32(n_tau[0])
+    center_tau = cell_tb.astype(np.float32) * nt + nt / 2.0 - np.float32(shift[0])
+    cell_t = ((center_tau + np.float32(cfg.delta[0])) * dec - toff[cell_gid % 3]).astype(np.float32)
 
     return dict(
         band=band, val=val, cell=cell.astype(np.int64),
         slot=slot.astype(np.int64), n_cells=n_cells,
         occ=occ.astype(np.float32), inp=inp, tgt=tgt, valid=valid,
-        dead=dead.astype(np.float32), cell_band=cell_band, cell_gid=cell_gid,
+        dead=dead.astype(np.float32), cell_gid=cell_gid,
         # The sorted unique cell keys, in CELL-INDEX order — so `cell_key(...)`
         # for a pixel can be searchsorted into this to find its feature row.
         # Returned rather than recomputed by callers: `np.unique` already
@@ -471,15 +465,14 @@ def _close_open_edges(edges):
 NW_MAX = 1969.0
 
 #: ``assemble`` output name -> the name the FM gathers from its batch.
-FM_RENAME = {"cell_band": "band_id", "cell_gid": "plane_id",
-             "cell_t": "t_phys", "cell_wire": "wire_pos"}
+FM_RENAME = {"cell_gid": "plane_id", "cell_t": "t_phys", "cell_wire": "wire_pos"}
 
 
 def to_fm(tok: dict, *, nw_max: float = NW_MAX) -> dict:
     """Tokenizer output -> the key names the FM consumes.
 
     ``assemble`` speaks in cells (``cell_*``); the model gathers
-    ``band_id``/``plane_id``/``t_phys``/``wire_pos`` plus a ``wirefeat`` derived
+    ``plane_id``/``t_phys``/``wire_pos`` plus a ``wirefeat`` derived
     here.
 
     Pass ``nw_max=meta['n_wires'].max()`` to derive the normaliser from the

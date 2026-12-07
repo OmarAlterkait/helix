@@ -210,8 +210,7 @@ def _batch(n_cells=48, n_slot=16, seed=7):
     r = lambda *s: torch.rand(*s, generator=g)
     occ = (r(n_cells, n_slot) < 0.4).float()
     tgt = torch.randn(n_cells, n_slot, generator=g)
-    return dict(band_id=torch.randint(0, 4, (n_cells,), generator=g),
-                plane_id=torch.randint(0, 6, (n_cells,), generator=g),
+    return dict(plane_id=torch.randint(0, 6, (n_cells,), generator=g),
                 t_phys=torch.randn(n_cells, generator=g) * 500,
                 wire_pos=r(n_cells) * 1900, wirefeat=r(n_cells, 1),
                 inp=torch.randn(n_cells, n_slot, generator=g), occ=occ,

@@ -1,4 +1,6 @@
-"""The categorical objective: its contracts, the per-band binning, and the bin centroids."""
+"""The categorical objective: its contracts (on the dense reference :func:`losses_cat`, which
+tests/test_attention.py holds the shipped sparse path to), the per-band binning, and the bin
+centroids."""
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -6,8 +8,23 @@ torch = pytest.importorskip("torch")
 import torch.nn.functional as F                                    # noqa: E402
 import numpy as np
 
-from helix.model.loss import bucketize_bins, losses_cat            # noqa: E402
+from helix.model.loss import bucketize_bins, cat_head_sparse       # noqa: E402
 from helix.model.tokenize import bin_centroids_ratio
+
+
+def losses_cat(occ, logits, B, tok_mask, edges, slot_band):
+    """The objective over the dense grid -- :func:`helix.model.loss.cat_head_sparse`'s ``(occ_nats,
+    val_nats, n)`` from the whole ``(n_cells, n_slot, K)`` value output ``logits``, the masked rows
+    ``tok_mask`` weighted: the reference the sparse path is held to. ``slot_band`` (n_slot,):
+    each slot's band, whose edges bin its value."""
+    valid, occ_t, tgt = B["valid"], B["occ"], B["tgt"]
+    mrow = tok_mask[:, None]
+    bce_e = F.binary_cross_entropy_with_logits(occ, occ_t, reduction="none")
+    K = logits.shape[-1]
+    binid = bucketize_bins(tgt, slot_band[None, :].expand_as(tgt), edges, K)
+    ce_e = F.cross_entropy(logits.reshape(-1, K), binid.reshape(-1), reduction="none").view_as(tgt)
+    act = occ_t.bool() & valid & mrow
+    return (bce_e * (mrow & valid)).sum(), (ce_e * act).sum(), act.sum()
 
 
 # ---- loss contracts ----------------------------------------------------------------------
@@ -26,11 +43,12 @@ def _batch(n_cells=6, n_slot=4, seed=0):
     g = torch.Generator().manual_seed(seed)
     occ = (torch.rand(n_cells, n_slot, generator=g) < 0.6)
     return dict(occ=occ.float(), tgt=torch.randn(n_cells, n_slot, generator=g),
-                valid=torch.ones(n_cells, n_slot, dtype=torch.bool),
-                band_id=torch.randint(0, 2, (n_cells,), generator=g), n_cells=n_cells)
+                valid=torch.ones(n_cells, n_slot, dtype=torch.bool), n_cells=n_cells)
 
 
 EDGES = torch.linspace(-3, 3, K_C + 1).repeat(2, 1)
+EDGES[1] *= 0.5
+SB = torch.tensor([0, 1, 0, 1])                    # each of _batch's slots' band
 
 
 def test_occupancy_nats_are_masked_only_and_are_the_summed_bce():
@@ -42,7 +60,7 @@ def test_occupancy_nats_are_masked_only_and_are_the_summed_bce():
     logits = torch.randn(6, 4, K_C, generator=g)
     m = torch.zeros(6, dtype=torch.bool); m[::2] = True
 
-    bce, _, _ = losses_cat(occ_logit, logits, B, m, EDGES)
+    bce, _, _ = losses_cat(occ_logit, logits, B, m, EDGES, SB)
     sel = m[:, None] & B["valid"]
     want = F.binary_cross_entropy_with_logits(occ_logit[sel], B["occ"][sel], reduction="sum")
     assert torch.allclose(bce, want), "BCE is not the masked-only BCE it claims"
@@ -50,7 +68,7 @@ def test_occupancy_nats_are_masked_only_and_are_the_summed_bce():
     # and it must actually IGNORE the visible half: perturbing visible logits
     # cannot move it.
     pert = occ_logit.clone(); pert[~m] += 5.0
-    bce2, _, _ = losses_cat(pert, logits, B, m, EDGES)
+    bce2, _, _ = losses_cat(pert, logits, B, m, EDGES, SB)
     assert torch.allclose(bce, bce2), "visible occupancy leaked into the BCE"
 
 
@@ -60,30 +78,24 @@ def test_value_nats_are_the_summed_cross_entropy_of_the_true_bin_on_masked_activ
     logits = torch.randn(6, 4, K_C, generator=g)
     m = torch.zeros(6, dtype=torch.bool); m[:3] = True
 
-    _, val, n = losses_cat(torch.zeros(6, 4), logits, B, m, EDGES)
+    _, val, n = losses_cat(torch.zeros(6, 4), logits, B, m, EDGES, SB)
     act = m[:, None] & B["valid"] & B["occ"].bool()
-    binid = bucketize_bins(B["tgt"], B["band_id"], EDGES, K_C)
+    binid = torch.stack([torch.bucketize(B["tgt"][:, j], EDGES[SB[j], 1:-1], right=True) for j in range(4)], 1)
     want = F.cross_entropy(logits[act], binid[act], reduction="sum")
     assert torch.allclose(val, want) and int(n) == int(act.sum())
 
 
-# ---- per-band binning (bucketize_bins, losses_cat) ---------------------------------------
+# ---- per-band binning (bucketize_bins) ---------------------------------------------------
 
-# `losses_cat`'s bin assignment must be identical after the memory fix.
-#
-# The original computed the true bin as
+# The direct expression of the true bin is
 #
 #     binid = (tgt.unsqueeze(-1) >= edges[band][:, None, 1:-1]).sum(-1)
 #
-# which materialises an ``(n_cells, n_slot, K-1)`` tensor — and because the
-# comparison is bool while ``.sum(-1)`` accumulates in **int64**, at 8 bytes per
-# element. For a 37k-cell event at K=128 that is 4.66 GiB, and it OOM'd an 11 GB
-# card at step 4 of the first real training launch.
-#
+# which materialises an ``(n_cells, n_slot, K-1)`` int64 tensor (bucketize_bins' docstring).
 # `bucketize` per band gives the same answer with no intermediate. The whole risk
-# of that swap is the tie-break: `>=` sends a value landing exactly ON an edge to
+# of that form is the tie-break: `>=` sends a value landing exactly ON an edge to
 # the upper bin, and `bucketize` only matches with ``right=True``. So these tests
-# compare against the ORIGINAL expression, and go out of their way to put values
+# compare against the direct expression, and go out of their way to put values
 # exactly on edges — with random data the probability of a tie is zero, and the
 # test would pass while proving nothing.
 
@@ -93,17 +105,9 @@ N_SLOT = 32
 
 
 def _reference_binid(tgt, band_id, edges, K):
-    """The pre-fix expression, verbatim, as the thing to match."""
+    """The direct expression, as the thing to match."""
     ec = edges[band_id]
     return (tgt.unsqueeze(-1) >= ec[:, None, 1:-1]).sum(-1).clamp(0, K - 1)
-
-
-#: The SHIPPED binning, imported — not a local copy of it. This file used to
-#: define its own `_bucketized_binid` labelled "what losses_cat now does" and
-#: compare that to the reference, so every assertion below was about a
-#: duplicate: the tie-break, the clamp and the missing-band guard could all have
-#: changed in loss.py without failing a thing.
-_bucketized_binid = bucketize_bins
 
 
 def _edges():
@@ -114,16 +118,16 @@ def _edges():
     return e
 
 
-def test_matches_the_original_on_random_values():
+def test_matches_the_direct_expression_on_random_values():
     g = torch.Generator().manual_seed(0)
     tgt = torch.randn(300, 32, generator=g) * 3
     band_id = torch.randint(0, N_BAND, (300,), generator=g)
     e = _edges()
-    assert torch.equal(_bucketized_binid(tgt, band_id, e, K),
+    assert torch.equal(bucketize_bins(tgt, band_id, e, K),
                        _reference_binid(tgt, band_id, e, K))
 
 
-def test_matches_the_original_ON_the_edges():
+def test_matches_the_direct_expression_ON_the_edges():
     """The tie-break is the whole risk of the swap. Random data never lands on an
     edge, so this places values exactly there — and just below/above."""
     e = _edges()
@@ -136,35 +140,9 @@ def test_matches_the_original_ON_the_edges():
                                interior + 1e-6,
                                torch.tensor([-1e9, 1e9])]))
     tgt = torch.stack(rows)
-    assert torch.equal(_bucketized_binid(tgt, band_id, e, K),
+    assert torch.equal(bucketize_bins(tgt, band_id, e, K),
                        _reference_binid(tgt, band_id, e, K)), \
         "tie-break differs: a value exactly on an edge lands in a different bin"
-
-
-def test_losses_cat_value_bins_as_the_reference():
-    """End to end: the loss itself, not just the index."""
-    g = torch.Generator().manual_seed(3)
-    n_cells, n_slot = 200, 32
-    tgt = torch.randn(n_cells, n_slot, generator=g) * 3
-    occ = (torch.rand(n_cells, n_slot, generator=g) < 0.4).float()
-    B = dict(valid=(torch.rand(n_cells, n_slot, generator=g) < 0.9),
-             occ=occ, tgt=tgt,
-             band_id=torch.randint(0, N_BAND, (n_cells,), generator=g))
-    logits = torch.randn(n_cells, n_slot, K, generator=g)
-    occ_logit = torch.randn(n_cells, n_slot, generator=g)
-    mask = torch.zeros(n_cells, dtype=torch.bool); mask[::2] = True
-    e = _edges()
-
-    _, val, _ = losses_cat(occ_logit, logits, B, mask, e)
-
-    # recompute with the reference index
-    import torch.nn.functional as F
-    binid = _reference_binid(tgt, B["band_id"], e, K)
-    ce_e = F.cross_entropy(logits.reshape(-1, K), binid.reshape(-1),
-                           reduction="none").view_as(tgt)
-    act = occ.bool() & B["valid"] & mask[:, None]
-    want = (ce_e * act).sum()
-    assert torch.equal(val, want), f"loss changed: {float(val)} vs {float(want)}"
 
 
 def test_no_large_intermediate():
@@ -179,20 +157,20 @@ def test_no_large_intermediate():
     e = torch.linspace(-4, 4, big_K + 1).repeat(N_BAND, 1).contiguous()
     would_be = n_cells * n_slot * (big_K - 1) * 8
     assert would_be > 4e8, "fixture too small to be meaningful"
-    out = _bucketized_binid(tgt, band_id, e, big_K)   # must simply not blow up
+    out = bucketize_bins(tgt, band_id, e, big_K)   # must simply not blow up
     assert out.shape == (n_cells, n_slot)
     assert out.dtype == torch.long
 
 
 def test_a_band_missing_from_the_table_raises_instead_of_reading_garbage():
     """`torch.empty` + an unwritten slot = a loss that varies between identical
-    calls. The original indexed `edges[band_id]` and raised; so must this."""
+    calls. The direct expression indexes `edges[band]` and raises; so must this."""
     e = _edges()[:2]                              # a table covering only 2 bands
     tgt = torch.randn(16, N_SLOT)
     band_id = torch.full((16,), 3, dtype=torch.long)
     with pytest.raises(IndexError) as ei:
         bucketize_bins(tgt, band_id, e, K)
-    assert "band_id up to 3" in str(ei.value) and "only 2 rows" in str(ei.value)
+    assert "band up to 3" in str(ei.value) and "only 2 rows" in str(ei.value)
 
 
 def test_out_of_range_targets_clamp_into_the_open_end_bins():
@@ -202,31 +180,6 @@ def test_out_of_range_targets_clamp_into_the_open_end_bins():
     got = bucketize_bins(tgt, band_id, e, K)
     assert int(got[0].min()) == 0 and int(got[0].max()) == 0
     assert int(got[1].min()) == K - 1 and int(got[1].max()) == K - 1
-
-
-def test_losses_cat_uses_this_function():
-    """Mutation guard: break `bucketize_bins` and the shipped loss must move."""
-    import helix.model.loss as L
-
-    torch.manual_seed(0)
-    n = 24
-    e = _edges()
-    B = dict(tgt=torch.randn(n, N_SLOT), occ=torch.ones(n, N_SLOT),
-             valid=torch.ones(n, N_SLOT, dtype=torch.bool),
-             band_id=torch.randint(0, N_BAND, (n,)))
-    mask = torch.ones(n, dtype=torch.bool)
-    logits = torch.randn(n, N_SLOT, K)
-    occ_logit = torch.randn(n, N_SLOT)
-    base = float(losses_cat(occ_logit, logits, B, mask, e)[1])
-
-    orig = L.bucketize_bins
-    try:
-        L.bucketize_bins = lambda t, b, ed, k: torch.zeros_like(orig(t, b, ed, k))
-        mutated = float(losses_cat(occ_logit, logits, B, mask, e)[1])
-    finally:
-        L.bucketize_bins = orig
-    assert abs(mutated - base) > 1e-3, \
-        "losses_cat did not route through bucketize_bins; the test pins a copy"
 
 
 # ---- merged tokens: each slot binned with its own band's edges ---------------------------
@@ -242,9 +195,7 @@ def _tokens(cfg):
     raw = (rng.standard_normal(len(band)) * 8).astype(np.float32)
     tok = assemble(band, gid, wire, tau, raw, gids=np.array([0, 1]), n_wires=np.array([40, 40]),
                    band_lengths=lens, norm_sigma=np.ones((2, 4), np.float32), cfg=cfg)
-    B = {k: torch.as_tensor(tok[k]) for k in ("occ", "tgt", "valid", "cell", "slot", "band", "val")}
-    B["band_id"] = torch.as_tensor(tok["cell_band"])
-    return B
+    return {k: torch.as_tensor(tok[k]) for k in ("occ", "tgt", "valid", "cell", "slot", "band", "val")}
 
 
 def _perfect_logits(B, e):
@@ -257,13 +208,23 @@ def _perfect_logits(B, e):
     return L
 
 
-def test_every_coefficients_bin_is_its_own_bands():
-    """Every coefficient is binned with its own band's edges, through both shipped losses (the
-    dense ``losses_cat`` and the training path ``cat_head_sparse``): logits that are certain of each
-    coefficient's own-band bin cost ~0 nats. Binning a token by ``band_id`` alone (``slot_band``
-    dropped) bins every slot with A4's edges, which this would see -- the control at the end."""
+def _sparse(L, e, sb):
+    """A model whose ``cat_head_sparse`` logits are ``L`` (n_cells, n_slot, K): one-hot features,
+    one row per cell."""
     from types import SimpleNamespace
-    from helix.model.loss import cat_head_sparse
+    n_cells, n_slot = L.shape[:2]
+    head = torch.nn.Linear(n_cells, n_slot * K)
+    with torch.no_grad():
+        head.weight.copy_(L.reshape(n_cells, -1).T)
+        head.bias.zero_()
+    return SimpleNamespace(n_slot=n_slot, n_bins=K, readout_mult=1.0, bin_edges=e, slot_band=sb,
+                           occ_head=torch.nn.Linear(n_cells, n_slot), val_head=head)
+
+
+def test_every_coefficients_bin_is_its_own_bands():
+    """Every coefficient is binned with its own band's edges, through the shipped loss and the dense
+    reference: logits that are certain of each coefficient's own-band bin cost ~0 nats. Binning
+    every slot with band 0's edges (``slot_band`` zeros) would see it -- the control at the end."""
     from helix.model.tokenize import PatchConfig
     cfg = PatchConfig()
     B = _tokens(cfg)
@@ -273,22 +234,28 @@ def test_every_coefficients_bin_is_its_own_bands():
     sb = torch.as_tensor(cfg.slot_band)
     all_rows = torch.ones(n_cells, dtype=torch.bool)
 
-    _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e, slot_band=sb)
+    _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e, sb)
+    assert int(n) == len(B["val"]) and float(val) < 1e-6 * int(n)
+    _, val, n = cat_head_sparse(_sparse(L, e, sb), torch.eye(n_cells), B, torch.arange(n_cells))
     assert int(n) == len(B["val"]) and float(val) < 1e-6 * int(n)
 
-    # cat_head_sparse reads its logits off val_head: one-hot features, one row per cell
-    head = torch.nn.Linear(n_cells, n_slot * K)
-    with torch.no_grad():
-        head.weight.copy_(L.reshape(n_cells, -1).T)
-        head.bias.zero_()
-    occ_head = torch.nn.Linear(n_cells, n_slot)
-    model = SimpleNamespace(n_slot=n_slot, n_bins=K, readout_mult=1.0, bin_edges=e, slot_band=sb,
-                            occ_head=occ_head, val_head=head)
-    _, val, n = cat_head_sparse(model, torch.eye(n_cells), B, torch.arange(n_cells))
-    assert int(n) == len(B["val"]) and float(val) < 1e-6 * int(n)
-
-    _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e)     # the control: band_id alone
+    _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e, torch.zeros_like(sb))
     assert float(val) > 1.0 * int(n)
+
+
+def test_the_shipped_loss_bins_through_bucketize_bins(monkeypatch):
+    """Mutation guard: break ``bucketize_bins`` and ``cat_head_sparse`` must move, so the binning
+    tests above test the shipped code."""
+    import helix.model.loss as Lm
+    from helix.model.tokenize import PatchConfig
+    cfg = PatchConfig()
+    B, e = _tokens(cfg), _edges()
+    L = _perfect_logits(B, e)
+    model, rows, feat = _sparse(L, e, torch.as_tensor(cfg.slot_band)), torch.arange(len(L)), torch.eye(len(L))
+    base = float(cat_head_sparse(model, feat, B, rows)[1])
+    orig = Lm.bucketize_bins
+    monkeypatch.setattr(Lm, "bucketize_bins", lambda t, b, ed, k: (orig(t, b, ed, k) + 1).clamp(max=k - 1))
+    assert float(cat_head_sparse(model, feat, B, rows)[1]) > base + 1.0
 
 
 # ---- the categorical head's bin centroids ------------------------------------------------

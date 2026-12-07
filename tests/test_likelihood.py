@@ -18,7 +18,7 @@ torch = pytest.importorskip("torch")
 import torch.nn.functional as F                                    # noqa: E402
 
 from helix.model import build_fm                                   # noqa: E402
-from helix.model.loss import cat_head_sparse, losses_cat            # noqa: E402
+from helix.model.loss import cat_head_sparse                        # noqa: E402
 from helix.model.tokenize import CoeffTokenize, patch_config        # noqa: E402
 
 NS, K, D = 3, 2, 8
@@ -33,7 +33,7 @@ class Head:
         self.occ_head = torch.nn.Linear(D, NS).double()
         self.val_head = torch.nn.Linear(D, NS * K).double()
         self.bin_edges = torch.tensor([[-1e18, 0.0, 1e18]]).double()
-        self.slot_band = torch.zeros(NS, dtype=torch.long)       # band tokens (FMModel.slot_band)
+        self.slot_band = torch.zeros(NS, dtype=torch.long)       # FMModel.slot_band
 
 
 def _outcomes():
@@ -45,7 +45,7 @@ def _batch(outcomes):
     o = torch.tensor(outcomes)
     n = len(outcomes)
     return dict(occ=(o >= 0).double(), tgt=torch.where(o == 1, 1.0, -1.0).double(),
-                valid=torch.ones(n, NS, dtype=torch.bool), band_id=torch.zeros(n, dtype=torch.long))
+                valid=torch.ones(n, NS, dtype=torch.bool))
 
 
 def _nats(h, feat, outcome):
@@ -72,20 +72,14 @@ def test_separately_averaged_terms_are_not_a_likelihood():
     assert abs(sum(math.exp(-old(o)) for o in _outcomes()) - 1) > 0.5
 
 
-def test_sparse_is_dense_and_the_sums_add_over_events():
-    """The value head's sparse path forms the dense sums, and the nats of two sets of rows add: no
-    per-event denominator is hidden in them."""
+def test_the_sums_add_over_events():
+    """The nats of two sets of rows add: no per-event denominator is hidden in them."""
     h = Head()
     out = _outcomes()
     B = _batch(out)
     feat = torch.randn(len(out), D, generator=torch.Generator().manual_seed(3)).double()
     rows = torch.arange(len(out))
     got = cat_head_sparse(h, feat, B, rows)
-    occ = h.occ_head(feat) * h.readout_mult
-    val = (h.val_head(feat) * h.readout_mult).view(-1, NS, K)
-    ref = losses_cat(occ, val, B, torch.ones(len(out), dtype=torch.bool), h.bin_edges)
-    for a, b in zip(got, ref):
-        assert float(a) == pytest.approx(float(b), rel=1e-6)
     parts = [cat_head_sparse(h, feat[s], B, rows[s]) for s in (slice(0, 7), slice(7, None))]
     for j in range(3):
         assert float(sum(p[j] for p in parts)) == pytest.approx(float(got[j]), rel=1e-6)
@@ -128,7 +122,7 @@ def test_the_step_is_the_hidden_tokens_nats_per_occupied_slot():
         got = m(B, tok_mask=mask)
         f, rows = m.forward_feat(B, mask, masked_only=True)
         valid, occ_t, tgt = B["valid"][rows], B["occ"][rows].bool(), B["tgt"][rows]
-        band = B["band_id"][rows][:, None] + m.slot_band[None, :]           # each slot's own band
+        band = m.slot_band[None, :]                                         # each slot's own band
         lg = m.occ_head(f) * m.readout_mult
         lq = (m.val_head(f) * m.readout_mult).view(-1, 128, 8).log_softmax(-1)
         k = (tgt[..., None] >= m.bin_edges[band][..., 1:-1]).sum(-1)
