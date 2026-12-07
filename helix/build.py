@@ -2,8 +2,7 @@
 
 A source is a small class that only reads, kept next to its reader: :class:`SimSource` here (the
 JAXTPC campaign, :mod:`helix.tpc.io`; here rather than there because it densifies with pimm-data,
-which ``helix.tpc`` may not import), ``SBNDSource`` in :mod:`helix.tpc.io_sbnd`, ``GoopSource``
-in :mod:`helix.optical.goop` (:data:`SOURCES`). The command line names one:
+which ``helix.tpc`` may not import), ``SBNDSource`` in :mod:`helix.tpc.io_sbnd` (:data:`SOURCES`). The command line names one:
 
     python -m helix.build SOURCE --input FILE [FILE ...] --output DIR/PREFIX --device cuda \\
         [--first 0] [--count N | --spread N] [--events-per-shard 100] [--shard-start K] \\
@@ -11,7 +10,7 @@ in :mod:`helix.optical.goop` (:data:`SOURCES`). The command line names one:
         [--optical-config ...] [--no-optical] [--workers 4] [--deflate 4] [--events-log F] [--profile]
     python -m helix.build SOURCE plan OUT RUN_DIR... [--events-per-task 500] [--events-per-shard 100]
 
-``SOURCE`` is a :data:`SOURCES` name (sim, sbnd, goop) or ``module:Class``; :func:`main` gives
+``SOURCE`` is a :data:`SOURCES` name (sim, sbnd) or ``module:Class``; :func:`main` gives
 the same command line to any source class. ``scripts/corpus.sh`` runs a whole corpus of it on
 the site's scheduler. A source:
 
@@ -69,12 +68,6 @@ def normalization_table(events) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------------- shards
-def _stack_padded(arrays):
-    """Stack arrays of one rank, each axis zero-padded to the largest."""
-    shape = np.max([a.shape for a in arrays], axis=0)
-    return np.stack([np.pad(a, [(0, s - n) for s, n in zip(shape, a.shape)]) for a in arrays])
-
-
 class ShardWriter:
     """Shard k of PREFIX per ``events_per_shard`` events: coeff and optical files."""
 
@@ -86,9 +79,9 @@ class ShardWriter:
         self._reset()
 
     def _reset(self):
-        self.noisy, self.seeds, self.truth, self.ow, self.n = [], [], {}, None, 0
+        self.noisy, self.seeds, self.ow, self.n = [], [], None, 0
 
-    def add(self, ce, ores, ident, truth):
+    def add(self, ce, ores, ident):
         from helix.optical.shard import OpticalWriter
         if ce is not None:
             self.noisy.append(ce); self.seeds.append(ident.get("noise_seed", -1))
@@ -96,8 +89,6 @@ class ShardWriter:
             if self.ow is None:
                 self.ow = OpticalWriter(self.path("optical") + ".part", level=self.deflate)
             self.ow.add(ores, **{k: v for k, v in ident.items() if k != "noise_seed"})
-        for name, arr in (truth or {}).items():
-            self.truth.setdefault(name, []).append(np.asarray(arr))
         self.n += 1
         if self.n >= self.eps:
             self.close()
@@ -124,8 +115,6 @@ class ShardWriter:
             p = self.path("coeff") + ".part"
             write_coeff_shard(p, self.noisy, **kw); audit_shard(p); self._done("coeff")
         if self.ow is not None:
-            for name, arrs in self.truth.items():
-                self.ow.f.create_dataset(f"truth/{name}", data=_stack_padded(arrs))
             self.ow.close(); self._done("optical")
         if self.n:
             self.k += 1
@@ -214,7 +203,7 @@ def build(source, prefix, *, indices, chain=None, ochain=None, events_per_shard=
             ce = tpc_chain.coeff_event(chain, res, run=idn["run"], source_file=idn["source_file"], event=idn["event"])
             kept.append(sum(int(r["n_kept"]) for r in res))
         if calibrate is None:
-            q.put((ce, ores, idn, ev.get("truth")))
+            q.put((ce, ores, idn))
         else:
             cal.append(ce)
         for r in ores:
@@ -376,8 +365,7 @@ def main(Source, argv=None, prog=None):
 
 
 #: The sources by name: ``python -m helix.build NAME`` builds from ``module:Class``.
-SOURCES = {"sim": "helix.build:SimSource", "sbnd": "helix.tpc.io_sbnd:SBNDSource",
-           "goop": "helix.optical.goop:GoopSource"}
+SOURCES = {"sim": "helix.build:SimSource", "sbnd": "helix.tpc.io_sbnd:SBNDSource"}
 
 
 def source(name):

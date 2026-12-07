@@ -1,11 +1,5 @@
 """``python -m helix.eval DENOISER_RUN --out e.json`` (see helix.eval).
 
-    python -m helix.eval --probe FM_RUN [--metrics uprobe,motif,pid,presence] --out p.json
-
-runs the frozen probes of a pretrained FM run (helix.eval.probe; ``--uprobe`` is ``--probe
---metrics uprobe``): ``metrics.<metric>.<arm>`` for the arms geo / trained / untrained / raw, and
-``metrics.<metric>.d_over_<ref>`` the paired differences.
-
 The per-window scores go beside it, ``e.windows.npz``: the fine-tuned ``presence`` (log-odds)
 and the fit-free ``amplitude``, on the same windows. Two runs scored on the same events and seed
 share their windows (truth and ``[seed, event]`` place them), so their difference is paired:
@@ -22,11 +16,6 @@ the training-seed spread too; ``seed_half_range`` is the pairs' (max - min) / 2.
 both scores come from ``--a`` (``--arm presence --arm-b amplitude``: what the fine-tune adds over
 the corpus gate). ``views`` puts each per-view number's U / V / Y differences side by side, so a
 pooled difference carried by one view shows (``same_sign``).
-
-    python -m helix.eval rescore A.windows.npz [A_s1.windows.npz ...] --out a.json
-
-re-scores dumps with the current window numbers -- an arm's seeds averaged, seeds then events
-resampled -- so a past evaluation reads in today's definitions without a GPU.
 
     python -m helix.eval heldout FM_RUN [FM_RUN ...] --out h.json
     python -m helix.eval card {extract,fit,uprobe,assemble} [FM_RUN] --work DIR [...]
@@ -135,47 +124,6 @@ def compare(argv):
     return 0
 
 
-def rescore(argv):
-    """Every window number of one arm's windows dumps (one per training seed, averaged), each
-    ``[point, lo, hi]`` over seeds-then-events resamples, for every score the dumps hold."""
-    import numpy as np
-
-    from helix.eval.events import HEADLINE, LEVEL, SECONDARY, bootstrap, window_stat
-
-    ap = argparse.ArgumentParser(prog="python -m helix.eval rescore", description=rescore.__doc__)
-    ap.add_argument("dumps", nargs="+", help="the arm's windows dumps, one per training seed")
-    ap.add_argument("--boot", type=int, default=200)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--level", type=float, default=LEVEL)
-    ap.add_argument("--out", required=True)
-    a = ap.parse_args(argv)
-    try:
-        zs, meta = _load_windows(list(a.dumps))
-    except SystemExit as e:
-        raise SystemExit(f"rescore: {e}") from None
-    names = sorted({x[6:] for x in zs[a.dumps[0]].files if x.startswith("score/")})
-    k = len(a.dumps)
-    res = {}
-    for name in names:
-        stats = [window_stat(s, meta) for s in _scores(zs, a.dumps, name)]
-        n, counts = stats[0][1], stats[0][2]
-
-        def mean_stat(m, s=None, stats=stats):
-            vs = [st(m) for st, _, _ in stats]
-            w = np.ones(len(vs)) if s is None else np.asarray(s, np.float64)
-            return {key: float(np.average([v[key] for v in vs], weights=w)) for key in vs[0]}
-        r = bootstrap(mean_stat, n, a.boot, a.seed, n_seeds=k if k > 1 else None, level=a.level)
-        r["n_windows"] = counts
-        res[name] = r
-    out = dict(dumps=list(a.dumps), n_events=n, level=a.level, n_seeds=k,
-               resampled="training seeds, then events" if k > 1 else "events",
-               headline={nm: {h: res[nm][h] for h in HEADLINE + SECONDARY} for nm in names}, scores=res)
-    with open(a.out, "w") as fh:
-        json.dump(out, fh, indent=1, sort_keys=True, default=str)
-    print(f"[helix.eval rescore] -> {a.out}", flush=True)
-    return 0
-
-
 def _write(res, out):
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
@@ -255,25 +203,21 @@ def pairs(argv):
 def main(argv=None):
     import sys
     argv = sys.argv[1:] if argv is None else list(argv)
-    sub = {"compare": compare, "rescore": rescore, "heldout": heldout, "card": card, "pairs": pairs}
+    sub = {"compare": compare, "heldout": heldout, "card": card, "pairs": pairs}
     if argv[:1] and argv[0] in sub:
         return sub[argv[0]](argv[1:])
     import helix.eval as E
 
     ap = argparse.ArgumentParser(prog="python -m helix.eval", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("run", help="a fine-tuned denoiser run (save_path) or one checkpoint inside it; "
-                    "with --probe / --uprobe, a pretrained FM run")
-    ap.add_argument("--probe", action="store_true", help="score the frozen probes of an FM run instead (--metrics)")
-    ap.add_argument("--metrics", default=None, help="--probe: a comma list of uprobe,motif,pid,presence (default all)")
-    ap.add_argument("--uprobe", action="store_true", help="the frozen along-wire probe alone: --probe --metrics uprobe")
+    ap.add_argument("run", help="a fine-tuned denoiser run (save_path) or one checkpoint inside it")
     ap.add_argument("--out", required=True, help="results JSON (written whole)")
     ap.add_argument("--corpus", default=None, help="the run's corpus at this site, where its recorded path is "
                     "absent and this site's corpus root does not hold it")
     ap.add_argument("--fm", default=None, help="the denoiser's FM run at this site, where its recorded model.fm "
                     "is absent and does not map onto this site's HELIX_EXP")
     ap.add_argument("--max-events", type=int, default=None, help="only the first N events of the probe split")
-    ap.add_argument("--seed", type=int, default=0, help="window placement (and the probe's init)")
+    ap.add_argument("--seed", type=int, default=0, help="window placement")
     ap.add_argument("--boot", type=int, default=200, help="event-bootstrap resamples")
     ap.add_argument("--level", type=float, default=0.95, help="the bootstrap interval's coverage")
     ap.add_argument("--presence-q", type=float, default=25.0, help="the presence label, q > this (e-)")
@@ -282,24 +226,11 @@ def main(argv=None):
     ap.add_argument("--dump-cells", default=None, metavar="DIR",
                     help="write each event's per-cell outputs (charged, window and sampled cells, with "
                     "weights) to DIR/ev<index>.npz")
-    ap.add_argument("--probe-seeds", type=int, default=2, help="--probe: fits per arm (seeds seed+k, same rows)")
     a = ap.parse_args(argv)
 
     common = dict(corpus=a.corpus, max_events=a.max_events, seed=a.seed, n_boot=a.boot)
-    if a.uprobe and a.metrics:
-        raise SystemExit("--uprobe is --probe --metrics uprobe; give one")
-    if a.metrics and not a.probe:
-        raise SystemExit("--metrics chooses the frozen probes: add --probe")
-    if a.probe or a.uprobe:
-        if a.fm or a.dump_cells:
-            raise SystemExit("--fm and --dump-cells are a denoiser's; --probe reads an FM run")
-        metrics = ("uprobe",) if a.uprobe else (tuple(x.strip() for x in a.metrics.split(",") if x.strip())
-                                               if a.metrics else None)
-        res = E.evaluate_probe(a.run, metrics=metrics, probe_seeds=a.probe_seeds,
-                               presence_q=a.presence_q, empty_frac=a.empty_frac, **common)
-    else:
-        res = E.evaluate(a.run, fm=a.fm, presence_q=a.presence_q,
-                         empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells, **common)
+    res = E.evaluate(a.run, fm=a.fm, presence_q=a.presence_q,
+                     empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells, **common)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     win = {}
     for r in (res.get("metrics") or {}).values():

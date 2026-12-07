@@ -188,9 +188,9 @@ def _events(run, ds):
     return list(events(ds, run.tokenizer, torch.device("cpu")))
 
 
-def _pctx(run, n, n_boot=20, probe_seeds=2):
+def _pctx(run, n, n_boot=20):
     from helix.eval.probe import ProbeContext, split_events, untrained_model
-    return ProbeContext(run, run.model, untrained_model(run, 0), split_events(n), 0, n_boot, probe_seeds)
+    return ProbeContext(run, run.model, untrained_model(run, 0), split_events(n), 0, n_boot)
 
 
 def _dctx(run, denoiser, n_boot=20):
@@ -237,14 +237,13 @@ def test_the_raw_arm_on_raw_features_is_the_trained_arm(synth):
     from helix.eval.probe import UProbe
     d, ds = synth
     run = load_run(d, device="cpu")
-    m = UProbe(_pctx(run, len(ds), probe_seeds=1))
+    m = UProbe(_pctx(run, len(ds)))
     for e in _events(run, ds):
         e._feats[run.model] = e.raw_inputs()                   # the encoder's cached 'features'
         assert e.features(run.model).shape == (len(e.cell_key), 2 * SMALL["n_slot"])
         m.add(e)
     up = m.result()
     assert up["trained"]["r2"] == up["raw"]["r2"] and up["d_over_raw"] == [0.0, 0.0, 0.0]
-    assert up["trained"]["seed_half_range"]["r2"] == 0.0                         # one seed: no spread
 
 
 def test_uprobe_learns_u_and_geometry_alone_does_not(synth):
@@ -279,8 +278,8 @@ def test_balanced_accuracy_weighs_every_class_the_same():
 
 def test_a_classifier_probe_does_not_trade_a_rare_class_away():
     """Class-balanced cross-entropy: a 2% class 3 sigma off is recalled at the balanced threshold
-    (~93%; unweighted, the threshold moves to ~2.8 sigma and recall to ~58%), the probe selects on
-    the balanced accuracy, and its log-odds order the cells as its argmax does."""
+    (~93%; unweighted, the threshold moves to ~2.8 sigma and recall to ~58%), and the probe
+    selects on the balanced accuracy."""
     from helix.eval.probe import balanced_accuracy, fit_probe
     rng = np.random.default_rng(0)
     n = 12000
@@ -293,7 +292,6 @@ def test_a_classifier_probe_does_not_trade_a_rare_class_away():
     p = pr.predict(Xt, none)
     assert p.dtype == np.int64 and (p[y == 1] == 1).mean() > 0.8
     assert balanced_accuracy(p, y, 2) > 0.85 and 0.5 < pr.val_score <= 1
-    assert np.array_equal(pr.logodds(Xt, none) > 0, p == 1)
 
 
 def test_the_untrained_arm_is_the_architecture_at_random_init_drawn_under_its_seed(synth):
@@ -315,57 +313,6 @@ def test_the_untrained_arm_is_the_architecture_at_random_init_drawn_under_its_se
     assert len(w) > 10 and all(not torch.equal(sa[k], st[k].to(sa[k].dtype)) for k in w)
     assert not torch.isfinite(a.bin_edges).any()                               # nothing loaded, not even bins
     assert not a.training and not any(q.requires_grad for q in a.parameters())
-
-
-def _class_feature(e, task="trk_motif"):
-    return _token_feature(e, np.maximum(C.cell_class(e.cells, task), 0).astype(np.float64))
-
-
-def test_labels_read_the_class_a_feature_carries_and_the_layout_does_not(synth):
-    from helix.eval.probe import ARMS, REFS, Labels
-    d, ds = synth
-    run = load_run(d, device="cpu")
-    m = Labels(_pctx(run, len(ds), probe_seeds=2), ("motif",))
-    for e in _events(run, ds):
-        e._feats[run.model] = _class_feature(e)
-        m.add(e)
-    out = m.result()
-    assert set(out) == {"motif"}
-    r = out["motif"]
-    assert r["trained"]["macro_recall"][0] > 0.7 > 0.45 > r["geo"]["macro_recall"][0]
-    assert set(r["trained"]["recall"]) == set(C.MOTIF_NAMES) and sum(r["prior"].values()) == pytest.approx(1, abs=1e-3)
-    assert set(ARMS) <= set(r) and all(f"d_over_{x}" in r for x in REFS)
-    dd, lo, hi = r["d_over_geo"]
-    assert dd == pytest.approx(r["trained"]["macro_recall"][0] - r["geo"]["macro_recall"][0], abs=1e-3) and lo <= dd <= hi
-    assert len(r["trained"]["val_macro_recall_seeds"]) == 2 and "macro_recall" in r["trained"]["seed_half_range"]
-    assert "d_over_raw" in r["seed_half_range"]
-
-
-def test_frozen_presence_scores_the_denoisers_cells_and_windows(synth):
-    """A feature that carries charge finds the charged cells far from any other charge, the layout
-    alone does not; the windows are the denoiser's (same seed, same events)."""
-    from helix.eval.denoise import Denoise
-    from helix.eval.probe import ARMS, REFS, Presence
-    d, ds = synth
-    run = load_run(d, device="cpu")
-    ctx = _pctx(run, len(ds), probe_seeds=2)
-    m, den = Presence(ctx), Denoise(_dctx(run, _oracle()))
-    for e in _events(run, ds):
-        e._feats[run.model] = _token_feature(e, (np.asarray(e.cells["q"]) > 25).astype(np.float64))
-        m.add(e)
-        if e.index >= ctx.n_train:
-            den.add(e)
-    out = m.result()
-    assert set(ARMS) <= set(out) and all(f"d_over_{x}" in out for x in REFS)
-    t, g = out["trained"], out["geo"]
-    assert t["ap_far"][0] > 0.8 and out["d_over_geo"]["ap_far"][0] > 0.1
-    assert t["ap"][0] > out["prevalence"]["prevalence"]
-    assert set(W.HEADLINE + W.SECONDARY) <= set(t) and set(W.HEADLINE) <= set(out["amplitude"])
-    assert set(t["seed_half_range"]) == {k for k in t if k.startswith(("ap", "lauc", "floor"))}
-    assert set(out["d_over_raw"]["seed_half_range"]) == set(t["seed_half_range"])
-    ref = den.result()                                             # the denoiser on the scored events
-    np.testing.assert_equal(ref["headline"]["amplitude"], {h: out["amplitude"][h] for h in W.HEADLINE + W.SECONDARY})
-    assert ref["cells"]["detection"]["prevalence"] == out["prevalence"]["prevalence"]
 
 
 def test_patch_rows_label_is_the_dominant_cells_charge_weighted_u():
@@ -441,11 +388,11 @@ class _Fit:                                       # a fitted probe, as far as re
     val_score = 0.5
 
 
-def _scored(cls, n_seeds=1, **state):
+def _scored(cls, **state):
     """A probe metric in its scored state, set by hand (the rows a probe would have predicted)."""
     from helix.eval.probe import ProbeContext
     m = cls.__new__(cls)
-    m.ctx = ProbeContext(None, None, None, 3, 0, 20, n_seeds)
+    m.ctx = ProbeContext(None, None, None, 3, 0, 20)
     m.n_fit, m.n_patch = 10, 0
     for k, v in state.items():
         setattr(m, k, v)
@@ -456,14 +403,13 @@ def test_uprobe_ev_r2_weighs_every_group_equally():
     """One (event, plane) group of 200 rows predicted perfectly, three of 4 rows predicted
     backwards: the pooled R^2 follows the big group, the group-equal one the many small ones."""
     from helix.eval.probe import group_r2, plane_group
-    from helix.eval.probe import ARMS, UProbe, seed_name
+    from helix.eval.probe import ARMS, UProbe
     rng = np.random.default_rng(0)
     sizes = [200, 4, 4, 4]
     grp = np.concatenate([np.full(s, plane_group(i, 0)) for i, s in enumerate(sizes)])
     y = rng.standard_normal(len(grp)).astype(np.float32)
     p = np.where(grp == plane_group(0, 0), y, -y)
-    m = _scored(UProbe, probes={a: [_Fit()] for a in ARMS},
-                p={seed_name(a, 0): [p] for a in ARMS}, y=[y], grp=[grp])
+    m = _scored(UProbe, probes={a: _Fit() for a in ARMS}, p={a: [p] for a in ARMS}, y=[y], grp=[grp])
     out = m.result()["trained"]
     _, sse, sst = group_r2(p, y, grp)
     n = np.array(sizes)
@@ -782,49 +728,6 @@ def test_the_cli_scores_a_fine_tuned_denoiser_run(synth, tmp_path, monkeypatch):
                  "--boot", "5", "--out", str(pa)]) == 0
     r = json.load(open(pa))
     assert r["arm_b"] == "amplitude" and "floor_eff1pct_clear_0.1-0.2_mean" in r["a_minus_b"]
-
-
-def test_the_cli_runs_the_along_wire_probe_on_an_fm_run(synth, tmp_path, monkeypatch):
-    pytest.importorskip("pimm_data", reason="the result records provenance, which names pimm-data")
-    import helix.eval as E
-    from helix.eval.__main__ import main
-    d, ds = synth
-    monkeypatch.setattr(E, "_corpus", _fake_corpus(ds))
-    out = tmp_path / "u.json"
-    assert main(["--uprobe", str(d), "--out", str(out), "--probe-seeds", "1", "--boot", "5"]) == 0
-    res = json.load(open(out))
-    assert set(res["metrics"]) == {"uprobe"} and res["run"]["weights"] == "last" and res["probe_seeds"] == 1
-    assert res["n_events"] == len(ds) and res["metrics"]["uprobe"]["n_train_events"] == 6
-    assert "r2" in res["metrics"]["uprobe"]["trained"] and not (tmp_path / "u.windows.npz").exists()
-    assert {"untrained", "d_over_untrained"} <= set(res["metrics"]["uprobe"]) and res["untrained"]["seed"] == 0
-    with pytest.raises(SystemExit, match="--fm"):
-        main(["--uprobe", str(d), "--fm", str(d), "--out", str(out)])
-
-
-def test_the_cli_runs_the_probe_suite_on_an_fm_run(synth, tmp_path, monkeypatch):
-    """``--probe``: the four metrics on one pass, every arm and paired difference in each; the
-    uprobe numbers are the ones ``--uprobe`` gives alone (same rows, seeds and resamples)."""
-    pytest.importorskip("pimm_data", reason="the result records provenance, which names pimm-data")
-    import helix.eval as E
-    from helix.eval.__main__ import main
-    from helix.eval.probe import ARMS, METRICS, REFS
-    d, ds = synth
-    monkeypatch.setattr(E, "_corpus", _fake_corpus(ds))
-    out, up = tmp_path / "p.json", tmp_path / "u.json"
-    assert main(["--probe", str(d), "--out", str(out), "--probe-seeds", "1", "--boot", "5"]) == 0
-    res = json.load(open(out))["metrics"]
-    assert set(res) == set(METRICS)
-    for name, r in res.items():
-        assert set(ARMS) <= set(r) and all(f"d_over_{x}" in r for x in REFS), name
-    assert set(res["motif"]["trained"]["recall"]) <= set(C.MOTIF_NAMES) and "ap" in res["presence"]["trained"]
-    assert main(["--uprobe", str(d), "--out", str(up), "--probe-seeds", "1", "--boot", "5"]) == 0
-    np.testing.assert_equal(json.load(open(up))["metrics"]["uprobe"], res["uprobe"])
-    assert main(["--probe", str(d), "--metrics", "pid,motif", "--out", str(out), "--probe-seeds", "1", "--boot", "5"]) == 0
-    assert set(json.load(open(out))["metrics"]) == {"pid", "motif"}
-    with pytest.raises(ValueError, match="choose from"):
-        main(["--probe", str(d), "--metrics", "floor", "--out", str(out)])
-    with pytest.raises(SystemExit, match="--probe"):
-        main([str(d), "--metrics", "pid", "--out", str(out)])
 
 
 def test_resolve_exp_relocates_another_sites_run(tmp_path, monkeypatch):
@@ -1439,31 +1342,6 @@ def test_compare_shows_a_difference_carried_by_some_views(tmp_path):
     v = json.load(open(tmp_path / "ab.json"))["views"]["floor_eff1pct_clear_0.1-0.2"]
     assert v["U"] == 0 and v["V"] > 0.9 and v["Y"] > 0.9 and not v["same_sign"]
     assert v["mean"] == pytest.approx((v["U"] + v["V"] + v["Y"]) / 3, abs=1e-3)
-
-
-def test_rescore_reads_a_dump_in_todays_definitions(tmp_path):
-    """One dump: rescore's numbers are score_windows' on the same windows; two seed dumps: the
-    mean of the seeds, its interval carrying their spread."""
-    from helix.eval.__main__ import main as cli
-    rng = np.random.default_rng(3)
-    meta = _clear_meta()
-    is_iso = np.array([m["kind"] == "iso" for m in meta])
-    s_bg = rng.random(len(meta))
-    a = np.where(is_iso, rng.random(len(meta)) + 0.5, s_bg)
-    b = np.where(is_iso, rng.random(len(meta)) + 0.2, s_bg)
-    _dump(tmp_path / "a.npz", meta, presence=a, amplitude=s_bg)
-    _dump(tmp_path / "b.npz", meta, presence=b, amplitude=s_bg)
-    assert cli(["rescore", str(tmp_path / "a.npz"), "--boot", "20", "--out", str(tmp_path / "r.json")]) == 0
-    r = json.load(open(tmp_path / "r.json"))
-    ref = W.score_windows(np.repeat(a, N_CELL), meta, n_boot=20)
-    k = "lauc_clear_0.1-0.2"
-    assert r["scores"]["presence"][k] == ref[k] and set(r["headline"]) == {"presence", "amplitude"}
-    assert cli(["rescore", str(tmp_path / "a.npz"), str(tmp_path / "b.npz"), "--boot", "50",
-                "--out", str(tmp_path / "r2.json")]) == 0
-    r2 = json.load(open(tmp_path / "r2.json"))
-    rb = W.score_windows(np.repeat(b, N_CELL), meta, n_boot=5)
-    assert r2["scores"]["presence"][k][0] == pytest.approx((ref[k][0] + rb[k][0]) / 2, abs=1e-4)
-    assert r2["n_seeds"] == 2
 
 
 def test_the_cli_writes_the_window_scores_beside_the_json(tmp_path, monkeypatch):

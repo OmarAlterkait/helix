@@ -7,7 +7,7 @@ Stages, each resumable (a stage whose output exists is skipped), all under one w
               share of the events per rank)  -> WORK/feat/
     fit       linear and MLP heads for particle type (``motif``) and ``pid`` (:func:`fit`)
                                              -> WORK/labels.json, WORK/pred_<arm>_<task>_s<seed>.npy
-    uprobe    the suite's along-wire probe (:class:`helix.eval.probe.UProbe`; a diagnostic, never a
+    uprobe    the along-wire probe (:class:`helix.eval.probe.UProbe`; a diagnostic, never a
               ranking: its pretraining-seed spread is +-0.03) on probe events (:func:`uprobe`)
                                              -> WORK/uprobe.json
     assemble  the card                       -> OUT.json (:func:`assemble`)
@@ -19,9 +19,9 @@ Events, fixed for every checkpoint so cards pair:
         id ``100000 + j``; at most :data:`CAP_FIT` rows each;
   test  probe-role positions :data:`S_TEST` (200 events), at most :data:`CAP_TEST` rows each.
 
-Rows: the probe suite's particle-label rows (:class:`helix.eval.probe.Labels`: signal cells a token
-covers, with a motif or pid class; the covering token's features plus the aux columns), a uniform
-sample per event under ``[0, id, 3]``. Heads: :func:`helix.eval.probe.fit_probe`, one linear layer
+Rows: the particle-label rows -- signal cells a token covers, with a motif or pid class
+(:func:`helix.data.cells.cell_class`); the covering token's features plus the aux columns
+(:func:`helix.model.cells_join.cell_inputs`) -- a uniform sample per event under ``[0, id, 3]``. Heads: :func:`helix.eval.probe.fit_probe`, one linear layer
 (``*_lin``, the headline) or the MLP (``*_mlp``), balanced accuracy on the test events with its
 event-bootstrap interval. ``baselines`` adds the same heads on an untrained encoder of the
 architecture (seed 0) and on the raw tokenizer inputs: once per architecture, not per checkpoint.
@@ -101,6 +101,7 @@ def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_l
     from helix.data.cells import cell_class
     from helix.eval import probe as P
     from helix.eval.events import events
+    from helix.model.cells_join import cell_inputs
     from helix.model.checkpoint import load_run
 
     out = f"{work}/feat"
@@ -116,7 +117,6 @@ def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_l
             [(p, probe, p, CAP_TEST) for p in range(*S_TEST) if p < len(probe)]
     mine = items[rank::world]
     unt = P.untrained_model(run, 0) if baselines else None
-    lab = P.Labels(P.ProbeContext(run, run.model, unt, 1), TASKS)
     nmax = sum(it[3] for it in mine)
     mm, meta, n, t0, rej = {}, {}, 0, time.time(), []
     for ev in events(_Items(mine), run.tokenizer, dev, len(mine), rejected=rej):
@@ -125,7 +125,7 @@ def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_l
         keys = np.asarray(c["key"], np.int64)
         sig = np.asarray(c["q"], np.float64) > 0
         cls = {t: cell_class(c, P.TASKS[t][0])[sig] for t in TASKS}
-        idx, aux = (np.asarray(a) for a in lab.cells(ev, keys[sig]))
+        idx, aux = (np.asarray(a) for a in cell_inputs(keys[sig], ev.cell_key, ev.band_lengths, run.tokenizer, ev.grid))
         sel = np.nonzero((idx >= 0).any(1) & ((cls["motif"] >= 0) | (cls["pid"] >= 0)))[0]
         pick = sel if len(sel) <= cap else np.sort(np.random.default_rng([0, eid, 3]).choice(sel, cap, replace=False))
         k = len(pick)
@@ -254,17 +254,24 @@ def uprobe(path, work, n_events=400, *, baselines=False, corpus=None, log=_log):
     if os.path.exists(outp):
         log("uprobe: exists, skipped")
         return
-    import helix.eval as E
+    from helix.eval import _corpus, _score
+    from helix.eval import probe as P
+    from helix.model.checkpoint import load_run
     t0 = time.time()
-    arms = ("geo", "trained", "untrained", "raw") if baselines else ("geo", "trained")
-    r = E.evaluate_probe(path, metrics=("uprobe",), arms=arms, corpus=corpus or default_corpus(),
-                         max_events=n_events, probe_seeds=1, n_boot=200, log=log)
-    u = r["metrics"]["uprobe"]
+    arms = P.ARMS if baselines else ("geo", "trained")
+    run = load_run(path)
+    ds, _ = _corpus(run, corpus or default_corpus())
+    n = min(int(n_events), len(ds))
+    ctx = P.ProbeContext(run, run.model, P.untrained_model(run, 0) if baselines else None, P.split_events(n),
+                         arms=arms)
+    m = P.UProbe(ctx)
+    n, rejected, _ = _score(run, ds, m, n, log)
+    u = m.result()
     keep = {a: {k: u[a][k] for k in ("r2", "r2_U", "r2_V", "r2_Y", "r2_ev", "val_r2") if k in u[a]}
             for a in arms if a in u}
     keep.update({k: v for k, v in u.items() if k.startswith("d_over_") and not k.endswith("_ev")})
-    out = dict(n_events=r["n_events"], n_train_events=u["n_train_events"], n_fit_rows=u["n_fit_rows"],
-               n_patch=u["n_patch"], rejected=r["rejected"], arms=keep, seconds=round(time.time() - t0, 1),
+    out = dict(n_events=n, n_train_events=u["n_train_events"], n_fit_rows=u["n_fit_rows"],
+               n_patch=u["n_patch"], rejected=rejected, arms=keep, seconds=round(time.time() - t0, 1),
                note="helix.eval.probe.UProbe on probe-split events [0, N), fit on the first 2/3; r2 = pooled "
                     "within-(event, plane) R^2 of u, [point, lo, hi] (200 event-bootstrap, 95%)")
     json.dump(out, open(outp + ".tmp", "w"), indent=1)

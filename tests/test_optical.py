@@ -262,50 +262,6 @@ def test_residual_keeps_what_is_not_light():
     np.testing.assert_array_equal(out[0.0][1], out[5.0][1])                # noise-only windows unchanged
 
 
-def _goop_file(path, n_events=2, seed=16):
-    """A small goop-format light file: 2 sides x 3 PMTs, one chunk each (a pulse train on white
-    noise around the 29490 pedestal), pe_counts per side."""
-    import h5py
-    rng = np.random.default_rng(seed)
-    h = codec.load_templates("goop")[0]["goop_response"]; hp = int(np.argmax(h))
-    with h5py.File(path, "w") as f:
-        f.create_group("config").attrs.update(pedestal=29490.3, tick_ns=1.0, n_bits=15, baseline_noise_std=2.6)
-        for e in range(n_events):
-            for side in ("east", "west"):
-                g = f.create_group(f"event_{e:03d}/{side}")
-                chunks = []
-                for _ in range(3):
-                    n = int(rng.integers(3000, 6000)); s = np.zeros(n)
-                    for p in rng.choice(np.arange(100, n - 100), 12, replace=False):
-                        s[p - hp:p - hp + len(h)] += 13 * h[:max(0, min(len(h), n - (p - hp)))]
-                    chunks.append(np.round(29490.3 - s + rng.normal(0, 2.6, n)).astype(np.uint16))
-                g["adc"] = np.concatenate(chunks); g["offsets"] = np.r_[0, np.cumsum([len(c) for c in chunks])]
-                g["pmt_id"] = np.arange(3, dtype=np.int32); g["t0_ns"] = np.zeros(3, np.float32)
-                f[f"event_{e:03d}"][f"pe_counts_{side}"] = np.full(3, 12, np.int32)
-    return path
-
-
-def test_goop_build_writes_readable_optical_shards(tmp_path):
-    import h5py
-    from helix.build import cli
-    from helix.optical.goop import GoopSource
-    from helix.optical.shard import read_optical
-    src = _goop_file(tmp_path / "light.h5"); out = tmp_path / "goop_optical_0000.h5"
-    cli(["goop", "--input", str(src), "--output", str(tmp_path / "goop")])
-    ch = OpticalChain(codec.GOOP, templates="goop")
-    with h5py.File(src, "r") as f:
-        wf, pe = GoopSource.waveforms(f, "event_001")
-    rec = ch.reconstruct(ch.process("goop", wf))
-    got = read_optical(out, "goop", 1)
-    assert len(got) == 6 and pe.shape == (2, 3)
-    for k, g in enumerate(got):
-        x = codec.unhaar(g["coarse"][None], [d[None] for d in g["details"]], [s_[None] for s_ in g["stored"]])[0]
-        np.testing.assert_array_equal(x[:g["length"]], rec[k])
-    with h5py.File(out, "r") as o:
-        assert o["truth/pe_counts"].shape == (2, 2, 3)
-        assert o["config"].attrs["n_events"] == 2
-
-
 def test_calibrate_recovers_a_known_response():
     """fit_response on white noise with photons of a known response injected, starting from a
     wrong (30% wider) response: one pass brings the core within 0.1 of the peak, three passes closer."""

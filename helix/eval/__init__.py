@@ -24,13 +24,6 @@ windows; the headline is the LAUC, the efficiency averaged over log-FPR in [1e-3
 cell, charge accuracy in bins of the predicted charge, and the presence calibration, on the
 natural covered cells (:mod:`helix.eval.denoise`).
 
-The frozen probe suite (:mod:`helix.eval.probe`; ``python -m helix.eval --probe FM_RUN``) reads a
-pretrained FM run's encoder without training it: ``uprobe`` (the along-wire coordinate),
-``motif`` and ``pid`` (the particle class of a signal cell) and ``presence`` (charge in a covered
-cell), each beside the same probe on an untrained encoder of the same architecture, the raw
-tokenizer inputs and the layout alone. It fits on the first two thirds of the probe events and
-scores the rest.
-
 A run is a pimm run directory (its ``model/last``) or one checkpoint inside it. Everything else
 comes from the run: the events are its config's corpus restricted to the ``probe`` role of its
 holdout -- every probe event is scored, except one the dataset rejects (its truth off its planes;
@@ -50,7 +43,7 @@ from __future__ import annotations
 import os
 from dataclasses import asdict, dataclass
 
-__all__ = ["Context", "evaluate", "evaluate_probe", "resolve_exp"]
+__all__ = ["Context", "evaluate", "resolve_exp"]
 
 
 @dataclass
@@ -168,35 +161,5 @@ def evaluate(path, *, corpus=None, fm=None, max_events=None, seed=0, n_boot=200,
     out = _record(run, n, rejected, ident, cinfo, seed, n_boot)
     out.update(fm=fmrec, presence_q=float(presence_q), level=float(level), dump_cells=dump_cells,
                metrics={"denoise": m.result()})
-    return out
-
-
-def evaluate_probe(path, *, metrics=None, arms=None, corpus=None, max_events=None, seed=0, n_boot=200,
-                   probe_seeds=2, presence_q=25.0, empty_frac=0.05, device=None, log=print):
-    """The frozen probes ``metrics`` (default all, :data:`helix.eval.probe.METRICS`) of the FM run
-    at ``path`` on one pass over its probe events (:class:`helix.eval.probe.Suite`), for the arms
-    ``arms`` (default all, :data:`helix.eval.probe.ARMS`); the untrained arm's encoder is drawn
-    under ``seed``."""
-    from helix.eval.probe import ARMS, METRICS, ProbeContext, Suite, split_events, untrained_model
-    from helix.model.checkpoint import load_run
-
-    if int(probe_seeds) < 1:
-        raise ValueError(f"probe_seeds={probe_seeds}: a probe arm needs at least one fit")
-    run = load_run(path, device=device)
-    if run.config["model"].get("type") == "Coeff-Denoise":
-        raise ValueError(f"{path}: a denoiser run; the frozen probes read a pretrained FM's encoder")
-    ds, cinfo = _corpus(run, corpus)
-    n = len(ds) if not max_events else min(int(max_events), len(ds))
-    arms = tuple(arms or ARMS)
-    unt = untrained_model(run, seed) if "untrained" in arms else None
-    ctx = ProbeContext(run, run.model, unt, split_events(n), seed, n_boot, int(probe_seeds),
-                       float(presence_q), float(empty_frac), arms)
-    m = Suite(ctx, metrics or METRICS)
-    log(f"[helix.eval] probes {','.join(m.names)} {run.provenance['run']} weights={run.provenance['weights']} "
-        f"step={run.provenance['step']} events={n} (fit on {ctx.n_train}) corpus={cinfo['resolved']} ({cinfo['check']})")
-    n, rejected, ident = _score(run, ds, m, n, log)
-    out = _record(run, n, rejected, ident, cinfo, seed, n_boot)
-    out.update(probe_seeds=int(probe_seeds), untrained=dict(seed=int(seed), note="the run's architecture, "
-               "random initial weights drawn under this seed"), metrics=m.result())
     return out
 
