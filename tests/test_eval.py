@@ -696,8 +696,8 @@ def _fake_corpus(ds, seen=None):
     def corpus(run, override):
         if seen is not None:
             seen["override"] = override
-        return ds, dict(recorded="/nowhere", resolved=override or "/nowhere", check="corpus identity NOT "
-                        "RECORDED by this run (predates the stamp); reading basis_digest=... unchecked")
+        return ds, dict(recorded="/nowhere", resolved=override or "/nowhere",
+                        check="corpus identity OK (basis_digest=abc…)")
     return corpus
 
 
@@ -721,7 +721,7 @@ def test_the_cli_scores_a_fine_tuned_denoiser_run(synth, tmp_path, monkeypatch):
     assert res["n_events"] == 3 and set(res["metrics"]) == {"denoise"} and seen["override"] == "/here"
     assert res["run"]["weights"] == "last" and res["run"]["checkpoint"].endswith(os.path.join("last", "weights.pth"))
     assert res["fm"] == dict(recorded=str(d), resolved=str(d), note="as recorded")
-    assert res["corpus"]["resolved"] == "/here" and "unchecked" in res["corpus"]["check"]
+    assert res["corpus"]["resolved"] == "/here" and "OK" in res["corpus"]["check"]
     assert set(res["truth"]) == {"q_cut", "q_cut_source"} and "_windows" not in res["metrics"]["denoise"]
     assert set(res["metrics"]["denoise"]) == {"presence", "amplitude", "cells", "headline"} and res["rejected"] == []
     z = np.load(tmp_path / "e.windows.npz")

@@ -73,12 +73,13 @@ def test_the_gate_difference_is_refused(tmp_path):
     assert "corpus mismatch" in str(e.value) and "tau" in str(e.value) and "different DSP" in str(e.value)
 
 
-def test_an_unstamped_run_warns_but_does_not_fail(tmp_path):
-    """Checkpoints trained before the stamp have no record: unchecked, and saying so."""
+def test_an_unstamped_run_is_refused(tmp_path):
+    """A run with no corpus record (or a failed stamp) cannot be held to a corpus."""
     _shard(tmp_path, *R1)
     actual = corpus_identity(str(tmp_path))
-    for recorded in (None, {}, {"basis_digest": ""}):
-        assert "NOT RECORDED" in check_corpus_matches(recorded, actual, where="x")
+    for recorded in (None, {}, {"basis_digest": ""}, {"error": "OSError: x"}):
+        with pytest.raises(ValueError, match="records no corpus identity"):
+            check_corpus_matches(recorded, actual, where="x")
 
 
 def test_resolve_corpus_finds_a_moved_corpus_by_its_name(tmp_path, monkeypatch):
@@ -108,14 +109,14 @@ def test_resolve_corpus_finds_a_moved_corpus_by_its_name(tmp_path, monkeypatch):
         resolve_corpus("/sdf/data/neutrino/omara/coeff_tpc_nope", identity=ident)
 
 
-def test_resolve_corpus_refuses_another_dsp_and_passes_an_unstamped_run(tmp_path):
+def test_resolve_corpus_refuses_another_dsp_and_an_unstamped_run(tmp_path):
     run = tmp_path / "coeff_tpc" / "j000000"
     run.mkdir(parents=True)
     _shard(run, *LEGACY)
     with pytest.raises(ValueError, match="corpus mismatch"):
         resolve_corpus(str(run.parent), identity={"basis_digest": R1[0], "removal_json": R1[1]}, split=["j000000"])
-    path, note = resolve_corpus(str(run.parent), identity=None, split=["j000000"])
-    assert path == str(run.parent) and "unchecked" in note
+    with pytest.raises(ValueError, match="records no corpus identity"):
+        resolve_corpus(str(run.parent), identity=None, split=["j000000"])
 
 
 def test_a_corpus_mismatch_on_RESUME_reaches_the_caller(tmp_path, monkeypatch):

@@ -59,16 +59,14 @@ def corpus_identity(data_root, dataset_name="sim_wire", split=None):
 
 
 def check_corpus_matches(recorded, actual, *, where=""):
-    """Refuse when a run's recorded corpus identity disagrees with the one open; returns a note.
-
-    A MISSING record passes with a note (checkpoints trained before the stamp have none); a
-    PRESENT record that disagrees always raises -- the case where a number would otherwise come
-    out plausible and wrong."""
+    """Refuse when a run's recorded corpus identity is missing or disagrees with the one open;
+    returns a note. A disagreement is the case where a number would otherwise come out plausible
+    and wrong; a run that records no identity cannot be held to any corpus."""
     if actual is None:
         raise ValueError(f"{where}: no coeff shard found — this is not a corpus")
     if not recorded or not recorded.get("basis_digest"):
-        return ("corpus identity NOT RECORDED by this run (predates the stamp); "
-                f"reading basis_digest={actual['basis_digest'][:12]}… unchecked")
+        raise ValueError(f"{where}: the run records no corpus identity (its provenance.json corpus "
+                         f"stamp: {recorded!r}), so it cannot be held to a corpus")
     a, b = str(recorded["basis_digest"]), str(actual["basis_digest"])
     if a != b:
         raise ValueError(
@@ -90,7 +88,7 @@ def resolve_corpus(recorded_root, *, override=None, identity=None, dataset_name=
     ``HELIX_CORPUS``'s parent when that is ``<name>`` (the tail rule :func:`read_plan` applies to
     a moved plan). Whatever is found is then held to ``identity``, the run's recorded
     :func:`corpus_identity`, by :func:`check_corpus_matches`: a different ``basis_digest`` is
-    refused, a run that recorded none is let through with "unchecked" in the note. ``split``
+    refused, and so is a run that recorded none. ``split``
     (one run directory, or the run's list of them: the first is read) locates a shard."""
     from helix import paths
 

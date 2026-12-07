@@ -38,7 +38,7 @@ class HelixProvenance(HookBase):
         plausible number -- see helix.data.verify.
 
         Best-effort by design: a run must not die because provenance could not be
-        read; an unstamped run is simply unchecked.
+        read; an unstamped run cannot be evaluated (helix.data.verify refuses it).
         """
         try:
             from helix.data.verify import corpus_identity
