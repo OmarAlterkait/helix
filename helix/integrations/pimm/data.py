@@ -123,5 +123,10 @@ class CoeffTPCDataset(Dataset):
         """The raw nested sample, untransformed."""
         return self._inner.get_data(idx)
 
+    def _subset(self, n, seed):
+        """Keep a fixed nested ``n`` of the split (``helix.data.CoeffTPCDataset._subset``): how
+        ``FMTrainer`` cuts the training set to a run's events budget."""
+        self._inner._subset(n, seed)
+
     def __getitem__(self, idx):
         return self.transform(self.get_data(idx))
