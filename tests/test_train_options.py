@@ -1,5 +1,5 @@
 """Training-step options (2026-12-03 profile and hyperparameter review): the K-bin heads' gather,
-batch-dependent optimizer scaling (``batch_scaling="sde"``), no
+batch-dependent optimizer scaling (the sde rule), no
 GradScaler under bf16, and the timed resume-state save."""
 import importlib.util
 import logging
@@ -102,7 +102,7 @@ def test_index_select_gather_matches_advanced_indexing_under_bf16_on_gpu():
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
 
 
-# ---- 2. batch_scaling="sde" --------------------------------------------------------------
+# ---- 2. the sde batch rule ----------------------------------------------------------------
 
 def test_sde_rule_is_the_identity_at_the_reference_batch():
     assert cadence.sde_adamw((0.9, 0.95), 1e-8, 0.05, 1.0) == ((0.9, 0.95), 1e-8, 0.05)
@@ -159,15 +159,14 @@ def _stub_trainer(world, monkeypatch, **cfg):
 
 
 @needs_pimm
-@pytest.mark.parametrize("scaling", [None, "lr"])
-def test_without_sde_the_optimizer_and_warmup_are_as_before(monkeypatch, scaling):
-    extra = {} if scaling is None else dict(batch_scaling=scaling)
-    t = _stub_trainer(4, monkeypatch, **extra)
+def test_an_absolute_lr_moves_nothing_with_the_batch(monkeypatch):
+    """``lr_ref_world=None`` (the denoiser's): the optimizer and the warmup are the config's."""
+    t = _stub_trainer(4, monkeypatch, lr_ref_world=None)
     opt = t.build_optimizer()
     for g in opt.param_groups:
         assert g["betas"] == (0.9, 0.95) and g["eps"] == 1e-8
     assert {g["weight_decay"] for g in opt.param_groups} <= {0.0, 0.05, 0.05 * 2}
-    assert opt.param_groups[0]["lr"] == pytest.approx(4.4e-3 * 0.5)
+    assert opt.param_groups[0]["lr"] == pytest.approx(4.4e-3)
     t._resolve_cadence()
     assert t.cfg.scheduler.warmup == cadence.warmup_steps(40_000, 256, 128)
 
@@ -176,7 +175,7 @@ def test_without_sde_the_optimizer_and_warmup_are_as_before(monkeypatch, scaling
 def test_sde_scales_every_group_and_the_warmup_in_events(monkeypatch):
     ref = _stub_trainer(16, monkeypatch)
     ref_opt = ref.build_optimizer()
-    t = _stub_trainer(4, monkeypatch, batch_scaling="sde")
+    t = _stub_trainer(4, monkeypatch)
     opt = t.build_optimizer()
     k = 0.25
     for g, r in zip(opt.param_groups, ref_opt.param_groups):
@@ -189,7 +188,7 @@ def test_sde_scales_every_group_and_the_warmup_in_events(monkeypatch):
     w16 = cadence.warmup_steps(10_000, 256, 128)
     assert t.cfg.scheduler.warmup == round(w16 / k)
     # an explicit warmup is in steps at lr_ref_world
-    t = _stub_trainer(4, monkeypatch, batch_scaling="sde",
+    t = _stub_trainer(4, monkeypatch,
                       scheduler=dict(type="WSDCooldownLR", warmup=100))
     t._resolve_cadence()
     assert t.cfg.scheduler.warmup == 400
@@ -198,23 +197,24 @@ def test_sde_scales_every_group_and_the_warmup_in_events(monkeypatch):
 @needs_pimm
 def test_sde_counts_save_spacing_in_events(monkeypatch):
     """A written save_freq is steps at lr_ref_world; "auto" is the reference run's over the same
-    events; "epoch" is an epoch (events already). Off, all three are as before."""
+    events; "epoch" is an epoch (events already). With an absolute LR, all three are steps."""
     hooks = lambda: [dict(type="CheckpointSaverIteration", save_freq=1000),
                      dict(type="CheckpointSaverIteration", save_freq="auto"),
                      dict(type="CheckpointSaverIteration", save_freq="epoch")]
-    t = _stub_trainer(4, monkeypatch, batch_scaling="sde", hooks=hooks())
+    t = _stub_trainer(4, monkeypatch, hooks=hooks())
     t._resolve_cadence()
     assert [h["save_freq"] for h in t.cfg.hooks] == [
         4000, round(cadence.save_every(10_000) / 0.25), 40_000]
-    t = _stub_trainer(4, monkeypatch, hooks=hooks())
+    t = _stub_trainer(4, monkeypatch, lr_ref_world=None, hooks=hooks())
     t._resolve_cadence()
     assert [h["save_freq"] for h in t.cfg.hooks] == [1000, cadence.save_every(40_000), 40_000]
 
 
 @needs_pimm
 def test_sde_at_the_reference_world_changes_nothing(monkeypatch):
-    a = _stub_trainer(16, monkeypatch)
-    b = _stub_trainer(16, monkeypatch, batch_scaling="sde")
+    """At lr_ref_world ranks every value is the config's: the same as an absolute LR."""
+    a = _stub_trainer(16, monkeypatch, lr_ref_world=None)
+    b = _stub_trainer(16, monkeypatch)
     for ga, gb in zip(a.build_optimizer().param_groups, b.build_optimizer().param_groups):
         for key in ("lr", "betas", "eps", "weight_decay"):
             assert ga[key] == gb[key], key
@@ -223,9 +223,12 @@ def test_sde_at_the_reference_world_changes_nothing(monkeypatch):
 
 
 @needs_pimm
-def test_an_unknown_batch_scaling_is_refused(monkeypatch):
-    with pytest.raises(ValueError, match="batch_scaling"):
-        _stub_trainer(4, monkeypatch, batch_scaling="linear").build_optimizer()
+def test_a_batch_scaling_key_is_refused(monkeypatch):
+    """The choice was removed (the sde rule is the one there is): a config still naming it would
+    otherwise be read as asking for something it no longer gets."""
+    for mode in ("lr", "sde"):
+        with pytest.raises(ValueError, match="batch_scaling"):
+            _stub_trainer(4, monkeypatch, batch_scaling=mode).build_optimizer()
 
 
 # ---- 3. no GradScaler under bf16 ---------------------------------------------------------

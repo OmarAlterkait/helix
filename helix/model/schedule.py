@@ -125,9 +125,9 @@ def save_every(steps, ckpt_seconds=CKPT_SECONDS, step_seconds=STEP_SECONDS, over
 
 # ---- batch-size scaling ----------------------------------------------------------------------
 #
-# The peak LR scales as sqrt(batch) (FMTrainer's ``scaled_lr``; the batch is the world size).
-# Under ``batch_scaling="sde"`` the rest of the optimizer follows the batch too, so a run at another
-# GPU count is the same optimizer PER EVENT (hparams/LIT_REVIEW.md, 2026-12-03), for
+# The peak LR scales as sqrt(batch) (FMTrainer's ``scaled_lr``; the batch is the world size), and
+# the rest of the optimizer follows the batch too, so a run at another GPU count is the same
+# optimizer PER EVENT (hparams/LIT_REVIEW.md, 2026-12-03), for
 # kappa = world / lr_ref_world:
 #
 # * beta2 -> beta2 ** kappa: the second moment's half-life stays fixed in events (0.95 -> 0.987
@@ -140,15 +140,14 @@ def save_every(steps, ckpt_seconds=CKPT_SECONDS, step_seconds=STEP_SECONDS, over
 # * a weight EMA, if one is ever configured, would need rho -> rho ** kappa (none is: the
 #   WeightEMA hook is retired).
 #
-# At kappa = 1 every value is the config's.
-
-BATCH_SCALING = ("lr", "sde")
+# At kappa = 1 every value is the config's. A config with ``lr_ref_world=None`` (an absolute LR:
+# the denoiser's) moves nothing.
 
 
 def sde_kappa(world, ref_world):
     """``world / ref_world``: the batch relative to the one a config's hyperparameters are for."""
     if not ref_world:
-        raise ValueError("batch_scaling='sde' needs lr_ref_world: the batch the hyperparameters "
+        raise ValueError("the sde rule needs lr_ref_world: the batch the hyperparameters "
                          "were set at")
     return float(world) / float(ref_world)
 

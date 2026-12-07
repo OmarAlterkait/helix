@@ -58,7 +58,7 @@ model = dict(
     compile_blocks=True,
 )
 optimizer = dict(lr=3e-3)
-lr_ref_world = None                     # the denoiser's LR is absolute (fm.py's scales with sqrt(world))
+lr_ref_world = None                     # the denoiser's optimizer is absolute (fm.py's follows the sde rule)
 scheduler = dict(_delete_=True, type="WarmupCosineLR", warmup="auto", floor=0.02)
 
 # ---------------------------------------------------------------------------- data

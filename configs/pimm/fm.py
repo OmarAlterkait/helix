@@ -107,8 +107,10 @@ model = dict(
     compile_blocks=True,
     fused_qk=True,
 )
-# The peak LR at ``lr_ref_world`` ranks (FMTrainer: x sqrt(world / lr_ref_world)); muP transfers it
-# across width. 3.11e-3 is the 5-epoch optimum of the width x LR bracket (d768-d1536).
+# The optimizer at ``lr_ref_world`` ranks; muP transfers the LR across width. At another rank count
+# FMTrainer applies the sde rule (helix.model.schedule): peak LR x sqrt(kappa), beta2 ** kappa,
+# weight decay x sqrt(kappa), warmup and save spacing in events (kappa = world / lr_ref_world), so
+# the run is the same optimizer per event; at lr_ref_world ranks every value is the one written here.
 optimizer = dict(type="AdamW", lr=3.11e-3, weight_decay=0.05, betas=(0.9, 0.95), fused=True)
 lr_ref_world = 16
 scheduler = dict(type="WSDStableLR", warmup="auto")

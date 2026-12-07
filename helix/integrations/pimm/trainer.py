@@ -44,13 +44,12 @@ class FMTrainer(Trainer):
     pimm's own machinery covers everything else — DDP, resume, logging, hooks,
     the loop itself, the training step. Five things cannot be expressed in
     config: the one-event-per-rank check, muP's param groups, the peak LR's
-    sqrt(world) scaling (:func:`scaled_lr`; with ``batch_scaling="sde"`` also AdamW's
-    beta2 and weight decay, and warmup and save spacing in events: :mod:`helix.model.schedule`),
+    sqrt(world) scaling (:func:`scaled_lr`) with the rest of the sde rule (AdamW's beta2 and
+    weight decay, and warmup and save spacing in events: :mod:`helix.model.schedule`),
     the ``"auto"`` cadences that follow from the run's step count, and a
     ``CoeffTokenize`` with ``cfg="model"`` -- the tokenizer of the FM run a model is
     built on, known only once the model is (:func:`resolve_tokenizer`). Besides: no
-    GradScaler under bf16, the global step handed to the model's masking draw, and an
-    optional timed resume-state save (``save_every_minutes``).
+    GradScaler under bf16 and an optional timed resume-state save (``save_every_minutes``).
     """
 
     def build_train_loader(self):
@@ -124,7 +123,7 @@ class FMTrainer(Trainer):
                 g["betas"], g["eps"], g.get("weight_decay"), kappa)
         g0 = opt.param_groups[0]
         self.logger.info(
-            f"batch_scaling=sde: kappa = {comm.get_world_size()} / {self.cfg.lr_ref_world} = "
+            f"sde rule: kappa = {comm.get_world_size()} / {self.cfg.lr_ref_world} = "
             f"{kappa:g}; betas {tuple(self.cfg.optimizer.get('betas', ()))} -> "
             f"({g0['betas'][0]:.6g}, {g0['betas'][1]:.6g}), eps {g0['eps']:.6g}, "
             f"weight_decay x{kappa ** 0.5:.6g} -> "
@@ -197,7 +196,7 @@ class FMTrainer(Trainer):
             ref = (cadence.warmup_steps(round(steps * kappa), fm.d, fm.d_base)
                    if sch.get("warmup") == "auto" else int(sch.get("warmup")))
             sch.warmup = cadence.sde_steps(ref, kappa)
-            self.logger.info(f"batch_scaling=sde: warmup {ref} steps at {self.cfg.lr_ref_world} "
+            self.logger.info(f"sde rule: warmup {ref} steps at {self.cfg.lr_ref_world} "
                              f"ranks = {ref * self.cfg.lr_ref_world} events -> {sch.warmup} steps "
                              f"at {comm.get_world_size()}; run {steps} steps "
                              f"= {steps * comm.get_world_size()} events")
@@ -222,19 +221,20 @@ class FMTrainer(Trainer):
 
 
 def batch_kappa(cfg):
-    """``world / lr_ref_world`` under ``batch_scaling="sde"``; None under ``"lr"`` (the default:
-    only the peak LR follows the batch)."""
-    mode = getattr(cfg, "batch_scaling", None) or "lr"
-    if mode not in cadence.BATCH_SCALING:
-        raise ValueError(f"batch_scaling={mode!r}: one of {cadence.BATCH_SCALING}")
-    if mode == "lr":
-        return None
-    return cadence.sde_kappa(comm.get_world_size(), getattr(cfg, "lr_ref_world", None))
+    """``world / lr_ref_world``: the batch relative to the one the config's optimizer is written
+    for (the sde rule, :mod:`helix.model.schedule`); None for an absolute LR (``lr_ref_world=None``,
+    the denoiser's), which nothing moves."""
+    mode = getattr(cfg, "batch_scaling", None)
+    if mode is not None:
+        raise ValueError(f"batch_scaling={mode!r}: the option was removed; the sde rule applies "
+                         f"whenever lr_ref_world is set, and nothing scales without it")
+    ref = getattr(cfg, "lr_ref_world", None)
+    return cadence.sde_kappa(comm.get_world_size(), ref) if ref else None
 
 
 def scaled_lr(lr, ref_world, world):
     """``lr * sqrt(world / ref_world)``: the peak LR scales as sqrt(batch), and the batch is the
-    world size. A config's ``optimizer.lr`` is the LR at ``lr_ref_world`` ranks (fm.py: 4.4e-3 at
+    world size. A config's ``optimizer.lr`` is the LR at ``lr_ref_world`` ranks (fm.py: 3.11e-3 at
     16), so it states one number for any GPU count; ``ref_world=None`` keeps it absolute (the
     denoiser's)."""
     if not ref_world or lr is None:
