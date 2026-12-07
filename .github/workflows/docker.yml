@@ -147,6 +147,18 @@ jobs:
           echo "digest: ${{ steps.build.outputs.digest }}"
           echo "apptainer pull helix-train.sif docker://${IMAGE}@${{ steps.build.outputs.digest }}"
 
+      # Not pushed (a pull request): the test job below has no image to pull and skips, so the
+      # suite runs here, in the image just loaded into this runner's daemon, by its id.
+      - name: Run the suite inside the just-built image
+        if: steps.push.outputs.enabled != 'true'
+        env:
+          REF: ${{ steps.build.outputs.imageid }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e PYTHONNOUSERSITE=1 -e PYTHONPATH=/work -e HELIX_ROOT=/work \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+            "$REF" /opt/pimm/.venv/bin/python -m pytest tests -q
+
   # The image is only useful if helix runs in it. The suite needs no GPU and no
   # production data -- the data-dependent tests skip themselves.
   test:
@@ -257,6 +269,18 @@ jobs:
         run: |
           echo "digest: ${{ steps.build.outputs.digest }}"
           echo "podman-hpc pull ${NERSC_IMAGE}@${{ steps.build.outputs.digest }}"
+
+      # Not pushed (a pull request): the test job below has no image to pull and skips, so the
+      # suite runs here, in the image just loaded into this runner's daemon, by its id.
+      - name: Run the suite inside the just-built image
+        if: steps.push.outputs.enabled != 'true'
+        env:
+          REF: ${{ steps.build.outputs.imageid }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e PYTHONNOUSERSITE=1 -e PYTHONPATH=/work -e HELIX_ROOT=/work \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+            "$REF" /opt/pimm/.venv/bin/python -m pytest tests -q
 
   test-nersc:
     needs: build-nersc
