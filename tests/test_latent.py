@@ -193,6 +193,7 @@ def test_capi_clustering_gradient_reaches_only_its_prototypes():
 def test_targets_default_is_the_layernormed_last_layer_and_centring_removes_position_means():
     m = lat("l2")
     B = batch()
+    B["t_phys"] = B["t_phys"].abs()                                   # drift times are >= 0
     t = m.latent_targets(B)
     ref = torch.nn.functional.layer_norm(m.teacher_encode(B).float(), (SMALL["d"],))
     assert torch.allclose(t, ref, atol=1e-5)
