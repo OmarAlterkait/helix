@@ -109,7 +109,6 @@ def _event(seed=0):
                                    value=rng.normal(size=len(u)) * 4, _meta=dict(norm_sigma=np.ones((3, 5)), **GEO)))
     out = CoeffTokenize(part="coeff", cfg=CFG)(s)["coeff"]
     B = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in out.items() if isinstance(v, np.ndarray)}
-    B["n_cells"] = B["plane_id"].shape[0]
     return B
 
 
@@ -119,8 +118,8 @@ def test_the_step_is_the_hidden_tokens_nats_per_occupied_slot():
     m, B = _fm(), _event()
     with torch.no_grad():
         mask = m.make_mask(B, gen=torch.Generator().manual_seed(3))
-        got = m(B, tok_mask=mask)
-        f, rows = m.forward_feat(B, mask, masked_only=True)
+        got = m(B, mask=mask)
+        f, rows = m.forward_feat(B, mask.tokens, masked_only=True)
         valid, occ_t, tgt = B["valid"][rows], B["occ"][rows].bool(), B["tgt"][rows]
         band = m.slot_band[None, :]                                         # each slot's own band
         lg = m.occ_head(f) * m.readout_mult

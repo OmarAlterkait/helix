@@ -126,8 +126,8 @@ def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
 #: cooled, each evaluated.
 STUDY = dict(
     config="fm", submit=["--resources.nnodes", "4"], overrides={"epoch": 4},
-    arms={"bs0": {"overrides": {"model.block_scales": 0, "data.train.n_events": 1000}}},
-    grid={"model.block_scales": [2, 3], "seed": 7},
+    arms={"bs0": {"overrides": {"model.max_scale": 0, "data.train.n_events": 1000}}},
+    grid={"model.max_scale": [2, 3], "seed": 7},
     then=dict(config="fm_cooldown", suffix="_cool", overrides={"model.init": "{run}@last"}),
     after_each=dict(command="python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json",
                     time="02:00:00"),
@@ -158,7 +158,7 @@ def test_sweep_renders_every_arm_of_a_study(tmp_path, env, monkeypatch, capsys):
     subs = [ln.split() for ln in log.read_text().splitlines()]
     then = spec.get("then")
     arms = dict(spec["arms"], **sweep.grid_arms(spec["grid"]))
-    assert sorted(sweep.grid_arms(spec["grid"])) == ["block_scales2_seed7", "block_scales3_seed7"]
+    assert sorted(sweep.grid_arms(spec["grid"])) == ["max_scale2_seed7", "max_scale3_seed7"]
     assert len(subs) == len(arms) * (2 if then else 1)
     by_name = {s[s.index("--run.name") + 1]: s for s in subs}
     for tag, arm in arms.items():

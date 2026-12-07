@@ -190,12 +190,17 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
 - **FiLM** (`ResponseFiLM`) conditions every token on (plane, wire feature); its band input is
   0 for every token (a token holds every band; `band_emb` goes at the next canonical retrain). **RoPE** is
   axial on (time, wire) in every layer.
-- **Masking** (`make_mask`, `mask_mode="block"`): whole blocks of a view with every band's tokens
-  together, a location (16 wires x 128 ticks) times 2**s, s drawn per step from
-  0..`block_scales`, on a randomly offset grid; blocks exist only where tokens are and are hidden
-  until the step's share is (`mask_ratio`, a fixed value or a range drawn per step). With
-  probability `plane_frac` (0.1) a step hides one whole view per volume instead. Grouped by
-  `plane_id`, the token set is order-free.
+- **Masking** (`helix.model.mask`, one transform `hide`): each step draws one family of boxes:
+  a single-view box (a location, 16 wires x 128 ticks, times 2**s on both axes), an all-view
+  drift-time slab of a volume (128 x 2**s ticks), or one whole view per volume (probabilities
+  `p_view` 0.1, `p_slab` 0.3, boxes otherwise; s from 0..`max_scale` 3). Boxes lie on a randomly
+  offset grid over the whole detector, empty ones included, and are hidden per volume until the
+  step's share of its tokens is (U[`ratio_lo`, `ratio_hi`] = U[0.5, 0.95]); a view step ignores it. The hidden
+  EMPTY positions are queried too (sampled at min(1, hidden tokens / hidden empty), weight
+  1 / rate): the objective scores the region's existence map (`existence`, one `Linear(d, 1)`
+  head) beside its content. The mask is drawn inside the model, not by a data transform: it is
+  part of the objective, the evaluator replays it with fixed generators, and feature readers
+  (probes, denoiser) never draw one. Grouped by `plane_id`, the token set is order-free.
 - **Decoder:** 4 CrossMAE blocks; masked queries cross-attend the visible encoded tokens in
   drift-time chunks: the keys in equal counts, each query in the chunk covering its time.
 - **Head and loss** (`loss.py`): per slot an occupancy logit and a **categorical value head**
@@ -267,9 +272,11 @@ the denoiser on `model.fm`.
 An FM checkpoint is scored twice, on fixed events, so any two checkpoints pair:
 
 - **Held-out nats** (`helix.eval.heldout`, `python -m helix.eval heldout RUN...`): the training
-  objective on the first 60 probe-split events under two fixed masks per event (75 % in location
-  blocks, `block_scales` 0, seeded by the event; one whole view per volume). Beside the total,
-  `reducible` = total - `NOISE_FLOOR`, the loss of the exact noise posterior on these events
+  objective on the first 60 probe-split events under fixed masks per event: block75 (75 % in
+  location blocks drawn among the tokens, as every run before `helix.model.mask` trained; content
+  only), view (one whole view per volume), box75 and slab75 (`hide` at scale 0; view, box75 and
+  slab75 query every empty hidden position, so `exist` is exact). Beside the content,
+  `reducible` = content - `NOISE_FLOOR`, the loss of the exact noise posterior on these events
   (block75 3.226, view 3.247); it is reported only on the corpus and event count the floor was
   measured on.
 - **The probe card** (`helix.eval.card`, `scripts/card.sh RUN out.json`): the encoder's

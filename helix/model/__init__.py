@@ -12,7 +12,9 @@ helix.model import build_fm`` still works.
 _LAZY = {
     "FMModel": "helix.model.fm",
     "build_fm": "helix.model.fm",
-    "make_mask": "helix.model.fm",
+    "hide": "helix.model.mask",
+    "draw_mask": "helix.model.mask",
+    "Mask": "helix.model.mask",
 }
 
 __all__ = sorted(_LAZY) + ["tokenize"]

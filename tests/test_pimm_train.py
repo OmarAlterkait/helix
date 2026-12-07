@@ -35,7 +35,7 @@ from helix.model.tokenize import PatchConfig
 #   * the batch stayed nested under its part, so the model saw no ``plane_id``
 #   * ``collate_fn`` STACKS non-tensor leaves (numpy -> ``default_collate``) while
 #     it CONCATENATES tensors, giving ``inp`` a spurious ``(1, n_cells, n_slot)``
-#   * ``n_cells`` arrived as ``tensor([30976])`` where ``make_mask`` wants an int
+#   * ``n_cells`` arrived as ``tensor([30976])`` where the model wants an int
 #
 # pimm's helpers are compiled from their source rather than imported, because
 # importing ``pimm.datasets`` pulls optional dependencies (pyarrow, addict) that a
@@ -166,18 +166,15 @@ def test_full_pimm_step_path(pimm_collate, pimm_to_device, sample):
 @pimm_src
 @corpus
 def test_n_cells_is_derived_not_collated(pimm_collate, sample):
-    """`n_cells` must not survive collate as a tensor: make_mask does
-    torch.rand(n) with it. forward derives it from plane_id instead."""
+    """No `n_cells` survives collate (it would arrive as a tensor): the token count is
+    plane_id's length, and a mask is drawn over the collated tokens."""
     assert "n_cells" not in sample
     out = pimm_collate([sample])
     assert "n_cells" not in out
     from helix.model import build_fm
     m = build_fm(dict(n_slot=sample["inp"].shape[1], slot_band=list(PatchConfig().slot_band), n_band=4,
                       n_plane=6, d=64, blocks=1, dec_blocks=1, n_bins=16))
-    B = dict(out)
-    B.setdefault("n_cells", B["plane_id"].shape[0])
-    assert isinstance(B["n_cells"], int)
-    assert m.make_mask(B).shape == (sample["plane_id"].shape[0],)
+    assert m.make_mask(dict(out)).tokens.shape == (sample["plane_id"].shape[0],)
 
 
 # ---- AMP, resume and the schedule --------------------------------------------------------
@@ -203,15 +200,8 @@ LR, WD = 3e-4, 0.05
 
 
 def _batch(n_cells=48, n_slot=16, seed=7):
-    g = torch.Generator().manual_seed(seed)
-    r = lambda *s: torch.rand(*s, generator=g)
-    occ = (r(n_cells, n_slot) < 0.4).float()
-    tgt = torch.randn(n_cells, n_slot, generator=g)
-    return dict(plane_id=torch.randint(0, 6, (n_cells,), generator=g),
-                t_phys=torch.randn(n_cells, generator=g) * 500,
-                wire_pos=r(n_cells) * 1900, wirefeat=r(n_cells, 1),
-                inp=torch.randn(n_cells, n_slot, generator=g), occ=occ,
-                valid=(r(n_cells, n_slot) < 0.9), tgt=tgt, n_cells=n_cells)
+    from _fm_batch import make_batch
+    return make_batch(n_cells=n_cells, n_slot=n_slot, seed=seed)
 
 
 def _model(**over):
@@ -244,9 +234,9 @@ def test_bf16_autocast_loss_is_finite_and_close_to_fp32():
     mask = torch.zeros(B["n_cells"], dtype=torch.bool); mask[::2] = True
 
     with torch.no_grad():
-        fp32 = float(m(B, tok_mask=mask)["loss"])
+        fp32 = float(m(B, mask=mask)["loss"])
         with torch.autocast("cpu", dtype=torch.bfloat16):
-            bf16 = float(m(B, tok_mask=mask)["loss"])
+            bf16 = float(m(B, mask=mask)["loss"])
     assert torch.isfinite(torch.tensor(bf16)), "bf16 loss is not finite"
     # The 1% bound is loose enough not to be brittle and tight enough that a
     # real precision regression — e.g. a reduction moved into bf16 — would trip it.
@@ -319,7 +309,7 @@ def test_step_after_resume_matches_uninterrupted_training(tmp_path):
         for i in range(3):
             B = _batch(n_slot=ARCH["n_slot"], seed=100 + i)
             mask = torch.zeros(B["n_cells"], dtype=torch.bool); mask[::2] = True
-            loss = m(B, tok_mask=mask)["loss"]
+            loss = m(B, mask=mask)["loss"]
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
         if save_restore:
             p = tmp_path / "mid.pt"
@@ -332,7 +322,7 @@ def test_step_after_resume_matches_uninterrupted_training(tmp_path):
             opt.load_state_dict(blob["o"])
         B = _batch(n_slot=ARCH["n_slot"], seed=999)
         mask = torch.zeros(B["n_cells"], dtype=torch.bool); mask[::2] = True
-        loss = m(B, tok_mask=mask)["loss"]
+        loss = m(B, mask=mask)["loss"]
         opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
         return float(loss), {n: p.detach().clone() for n, p in m.named_parameters()}
 

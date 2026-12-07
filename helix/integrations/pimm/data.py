@@ -29,7 +29,7 @@ TRANSFORMS.register_module(module=DenoiseBlocks, name="DenoiseBlocks")
 class CoeffCollect:
     """Tokenised part -> the flat tensor dict ``FMModel.forward`` consumes.
 
-    The terminal per-event transform, and it exists for three specific reasons
+    The terminal per-event transform, and it exists for two specific reasons
     that only show up when you run pimm's actual collate over a real sample:
 
     1. **Flatten.** ``CoeffTokenize`` leaves tokens nested under its part, but
@@ -40,11 +40,6 @@ class CoeffCollect:
        STACKS. Handing it numpy would produce ``inp`` of shape
        ``(1, n_cells, n_slot)`` — a spurious batch dimension the model cannot
        consume. Converting here puts us on the concatenating path.
-
-    3. **Drop ``n_cells``.** It is an int, so collate turns it into
-       ``tensor([30976])`` while ``make_mask`` does ``torch.rand(n)``.
-       ``FMModel.forward`` derives it from ``plane_id.shape[0]`` anyway, which is
-       also correct for a concatenated batch.
 
     Deliberately does NOT emit ``offset``. pimm's ``run_step`` does
     ``if "offset" in input_dict: input_dict["coord"].shape[0]`` — an offset
@@ -57,8 +52,6 @@ class CoeffCollect:
 
     scope = "sample"
 
-    #: int/scalar sample fields that must not reach the model as 0-d tensors
-    DROP = ("n_cells",)
     KEEP = ("name", "ident")
 
     def __init__(self, part="coeff"):
@@ -75,7 +68,7 @@ class CoeffCollect:
                 f"{sorted(data)}) — it must run AFTER CoeffTokenize")
         out = {}
         for k, v in sub.items():
-            if k.startswith("_") or k in self.DROP:
+            if k.startswith("_"):
                 continue
             if isinstance(v, np.ndarray):
                 out[k] = torch.from_numpy(np.ascontiguousarray(v))

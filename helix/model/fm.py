@@ -10,9 +10,11 @@ pimm Trainer contract (``model(batch) -> dict`` with a ``loss`` key).
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from helix.model.blocks import (Block, CrossBlock, ResponseFiLM, _blocks, _ckpt, _inverse,
                                 _permute, rope_angles, rope_tables)
 from helix.model.loss import cat_head_sparse
+from helix.model.mask import Mask, check_policy, draw_mask
 
 
 # Training-policy options: how to mask, how a step executes. They carry no
@@ -20,15 +22,11 @@ from helix.model.loss import cat_head_sparse
 # the architecture, which keeps a checkpoint's architecture metadata and its
 # parameter tree in exact correspondence. build_fm() sets them as attributes.
 #
-# plane_frac mixes the masking modes PER STEP: whole-view masking with that
-# probability, mask_mode otherwise (it is NOT mask_mode="plane", which masks that
-# way every step). block_scales is the largest block of mask_mode="block", in
-# doublings of a location (make_mask).
-#
-# mask_ratio is a number (every block step hides that share) or a pair (lo, hi): each
-# block step draws its share uniformly from [lo, hi] (make_mask), so the model does not
-# learn to expect one hidden share. Plane steps ignore it. The loss is per occupied hidden slot,
-# so a varying share needs no reweighting.
+# The mask (helix.model.mask.draw_mask): a view step with probability p_view, a time-slab step
+# with p_slab, a single-view box step otherwise; a box or slab step's scale is drawn from
+# 0..max_scale and its hidden share uniformly from [ratio_lo, ratio_hi] (so the model does not
+# learn to expect one share). The loss is per occupied hidden slot, so a varying share needs no
+# reweighting. Every knob is a scalar: the launcher word-splits a list-valued override.
 #
 # act_ckpt recomputes each block's activations in the backward pass instead of
 # storing them: ~1.3x the step for a fraction of the activation memory, which is
@@ -43,139 +41,12 @@ from helix.model.loss import cat_head_sparse
 # fused_qk runs QK-norm + RoPE as one Triton kernel each way on CUDA
 # (helix.model.kernels); the same arithmetic to ~1e-5, so it is an
 # implementation choice, not an architecture one. Off the GPU the unfused path runs.
-_TRAIN_OPTS = dict(mask_mode="block", mask_ratio=0.75, n_planes=1,
-                   plane_frac=0.0, block_scales=0,
+_TRAIN_OPTS = dict(p_view=0.1, p_slab=0.3, max_scale=3, ratio_lo=0.5, ratio_hi=0.95,
                    compile_blocks=False, act_ckpt=False, fused_qk=True)
 
 #: Fixed architecture: attention head dim (heads = d / 64), the MLP's width multiple, the RoPE
 #: wavelength bands per axis (time, wire) and muP's base width.
 HEAD_DIM, FFN_MULT, LAM_T, LAM_W, D_BASE = 64, 4, (8.0, 4336.0), (32.0, 2048.0), 128
-
-
-# ---- MAE token masking ----------------------------------------------------------------------
-# Model-owned: the mask is part of the objective, and the one-argument ``model(batch)`` contract
-# leaves nowhere to pass one in.
-
-#: Views (U, V, Y) per TPC volume. `plane_id` is the global plane gid, so
-#: ``gid // VIEWS_PER_VOLUME`` is the volume and ``gid % VIEWS_PER_VOLUME`` the
-#: view — the same decomposition tokenize and probe/designs already assume.
-VIEWS_PER_VOLUME = 3
-
-
-#: A location: a token's 16 wires (``wire_pos``, which every band shares) by the coarsest band's
-#: patch in time (8 coefficients at level 4 = 128 ticks). The smallest block.
-LOCATION = (16, 128)
-
-
-def block_ids(B, scale, offset):
-    """``(inv, counts)``: each token's block -- a view's :data:`LOCATION` x 2**``scale`` region --
-    and the tokens per block, on a grid shifted by ``offset`` (2,) in [0, 1) of a block. Only
-    blocks holding tokens exist."""
-    bw, bt = LOCATION[0] << int(scale), LOCATION[1] << int(scale)
-    off = offset.to(device=B["plane_id"].device, dtype=torch.float64)
-    w = torch.div(B["wire_pos"].double() + off[0] * bw, bw, rounding_mode="floor").long()
-    t = torch.div(B["t_phys"].double() + off[1] * bt, bt, rounding_mode="floor").long()
-    _, inv, cnt = torch.unique(torch.stack([B["plane_id"].long(), w, t], 1), dim=0,
-                               return_inverse=True, return_counts=True)
-    return inv, cnt
-
-
-def block_mask(B, ratio, scale, offset, gen=None):
-    """``ratio`` of the tokens hidden in whole blocks (:func:`block_ids`), drawn in a random order
-    until that share of the tokens is hidden: the block crossing it is hidden if its midpoint is
-    below it, so the hidden share is ``ratio`` within half a block's tokens."""
-    inv, cnt = block_ids(B, scale, offset)
-    order = torch.randperm(cnt.numel(), generator=gen, device=cnt.device)
-    c = cnt[order].cumsum(0)
-    hide = torch.zeros(cnt.numel(), dtype=torch.bool, device=cnt.device)
-    hide[order] = (c - cnt[order] / 2) < ratio * B["n_cells"]
-    return hide[inv]
-
-
-def mask_ratio_spec(ratio):
-    """``ratio`` as :func:`make_mask` takes it: a float in [0, 1], or a ``(lo, hi)`` pair with
-    ``0 <= lo <= hi <= 1`` (a list, as a config read back from JSON holds it, becomes a tuple)."""
-    if isinstance(ratio, (list, tuple)):
-        if len(ratio) != 2:
-            raise ValueError(f"mask_ratio {ratio!r}: a number or a pair (lo, hi)")
-        lo, hi = float(ratio[0]), float(ratio[1])
-        if not 0.0 <= lo <= hi <= 1.0:
-            raise ValueError(f"mask_ratio {ratio!r}: needs 0 <= lo <= hi <= 1")
-        return lo, hi
-    r = float(ratio)
-    if not 0.0 <= r <= 1.0:
-        raise ValueError(f"mask_ratio {ratio!r}: needs 0 <= ratio <= 1")
-    return r
-
-
-def draw_ratio(ratio, rnd):
-    """One step's hidden share: ``ratio`` itself if a number, else ``lo + (hi - lo) * u`` with
-    ``u`` one draw of ``rnd`` (make_mask's, which honours its generator). A number draws nothing,
-    so a fixed-ratio mask is the same draw sequence as before ranges existed."""
-    r = mask_ratio_spec(ratio)
-    if isinstance(r, float):
-        return r
-    lo, hi = r
-    return lo + (hi - lo) * float(rnd(1)[0])
-
-
-def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
-    """mode: block | plane.
-
-    ``ratio`` is a number or a ``(lo, hi)`` pair, drawn uniformly once per call for the block
-    mode (:func:`draw_ratio`).
-
-    * ``block``  -- ``ratio`` of the tokens, hidden in whole BLOCKS: a view's wire x time region,
-      every band's tokens in it together. A block is a :data:`LOCATION` times 2**s on both axes,
-      s drawn per call uniformly from 0..``block_scales`` (0: locations only), on a grid at a
-      random offset. Only blocks holding tokens exist, so a block over empty detector hides
-      nothing and is never drawn; blocks are hidden in a random order until ``ratio`` of the
-      tokens are (the block that crosses it by its midpoint), so every step hides the same
-      share of the event's data whatever its blocks hold.
-    * ``plane``  -- ``n_planes`` whole views PER VOLUME; every volume punctured (``ratio`` unused).
-
-    Hiding single tokens instead (random masking, removed) left 57% of hidden tokens overlapping,
-    in ticks, a visible token of another band -- the same signal at another scale; whole
-    locations leave 18%, at their edges.
-    """
-    n = B["n_cells"]; dev = B["plane_id"].device
-    own = gen is not None and gen.device.type == dev.type
-    rnd = (lambda *s: torch.rand(*s, generator=gen, device=dev)) if own else (lambda *s: torch.rand(*s, device=dev))
-    if mode == "block":
-        r = draw_ratio(ratio, rnd)
-        sc = int(torch.randint(0, int(block_scales) + 1, (), generator=gen if own else None,
-                               device=dev if own else "cpu"))
-        return block_mask(B, r, sc, rnd(2).double(), gen if own else None)
-    if mode != "plane":
-        raise ValueError(f"mask mode must be 'block' or 'plane', got {mode!r}")
-    # Cross-plane: hide whole planes. Puncturing EVERY volume, measured on a real
-    # R1 event (gids 0..5 = 2 volumes x 3 views):
-    #
-    #   n=1   32.9% of cells   every volume down to 2/3 views
-    #   n=2   66.1% of cells   every volume down to 1/3 views
-    #
-    # Difficulty is set by the views left in a punctured volume. Scored on a
-    # cooldown checkpoint, 388-event probe split:
-    #
-    #   random, 0.75   masked   var_expl 0.703
-    #   plane,  n=1    0.333    var_expl 0.506
-    #   plane,  n=2    0.665    var_expl 0.015   <- one view left: collapse
-    #
-    # Hiding a third of the cells as whole planes is far harder than hiding 75%
-    # at random: cross-plane is the hard axis, not the masked fraction.
-    #
-    # randperm takes the generator, so a fixed `gen` reproduces the mask (the
-    # evaluator relies on that).
-    gid = B["plane_id"]
-    gids = torch.unique(gid)
-    shuffle = lambda g: g[torch.randperm(len(g), generator=gen, device=dev)]
-    # volume = gid // 3, view = gid % 3: the convention across the codebase
-    # (`toff[plane_gid % 3]` in tokenize's tick transform, `vol, pl = plane // 3,
-    # plane % 3` in probe/designs).
-    vol = torch.div(gids, VIEWS_PER_VOLUME, rounding_mode="floor")
-    pick = torch.cat([shuffle(gids[vol == v])[:n_planes]
-                      for v in torch.unique(vol)])
-    return torch.isin(gid, pick)
 
 
 class FMModel(nn.Module):
@@ -200,10 +71,15 @@ class FMModel(nn.Module):
     ``slot_band`` (n_slot,): the tokenizer's :attr:`~helix.model.tokenize.PatchConfig.slot_band`,
     the band whose bin edges each slot's value is binned with (:func:`helix.model.loss.
     cat_head_sparse`). A model config states it, so a run reads back with it;
-    :meth:`check_tokenizer` refuses a tokenizer it does not match."""
+    :meth:`check_tokenizer` refuses a tokenizer it does not match.
+
+    ``existence`` adds the existence head, ``Linear(d, 1)`` read out like ``occ_head`` and
+    ``val_head``: the model scores which hidden positions hold a token beside their content
+    (:meth:`forward`). False (the default) is the model without it, as every run before it was
+    trained and records it."""
 
     def __init__(self, n_slot, n_band, n_plane, n_bins, slot_band, d=1024, blocks=12, dec_blocks=4,
-                 gp=4096, gd=8192, gdec=None, lin_amp_scale=0.0):
+                 gp=4096, gd=8192, gdec=None, lin_amp_scale=0.0, existence=False):
         super().__init__()
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
@@ -273,6 +149,10 @@ class FMModel(nn.Module):
                 self.embed.weight.zero_()
                 self.embed.weight[:, :old.in_features].copy_(old.weight)
                 self.embed.bias.copy_(old.bias)
+        # Built last, so every other parameter draws the random numbers it draws without it.
+        self.existence = bool(existence)
+        if self.existence:
+            self.exist_head = nn.Linear(d, 1)
 
     # ---- muP machinery (Tensor Programs V, arXiv:2203.03466; mup pkg; EleutherAI guide) ----
     # Category map for THIS model. INPUT = fixed-fan_in maps into width-d space
@@ -289,7 +169,7 @@ class FMModel(nn.Module):
             for i in range(len(blocks)):
                 for nm in ("qkv", "proj", "mlp.0", "mlp.2", "q", "kv"):
                     hidden.add(f"{stack}.{i}.{nm}.weight")
-        output = {"occ_head.weight", "val_head.weight"}
+        output = {"occ_head.weight", "val_head.weight", "exist_head.weight"}
         cats = {}
         for n, p in self.named_parameters():
             if n in hidden:       cats[n] = "hidden"
@@ -458,10 +338,18 @@ class FMModel(nn.Module):
         self._encode(B, None, at, aw, taps)
         return taps
 
-    def forward_feat(self, B, tok_mask, masked_only=False):
+    def forward_feat(self, B, tok_mask, masked_only=False, empty=None):
         """(N, d) decoded features: visible rows are the encoder's output, masked
         rows the decoder's. ``masked_only`` -> (decoded rows, their indices), for
-        an objective that reads nothing else."""
+        an objective that reads nothing else.
+
+        ``empty`` (with ``masked_only``): positions holding no token, as :meth:`empty_queries`
+        gives them, decoded as further queries after the masked rows. A query is built from its
+        position alone, so an empty position's query is built exactly as a hidden token's; the
+        decoder's queries attend only the visible tokens, never each other, so adding them changes
+        no masked row's feature."""
+        if empty is not None and not masked_only:
+            raise ValueError("empty positions have no row in the token grid: pass masked_only=True")
         at, aw = self._angles(B)
         # ONE host sync (the visible count) instead of one per boolean-mask index
         # below: a stable argsort of the mask lists visible rows then masked rows,
@@ -473,17 +361,44 @@ class FMModel(nn.Module):
         xv = self._encode(B, vis_idx, atv, awv)
 
         # the mask queries carry the (known) position and response conditioning
-        plane = B["plane_id"][mask_idx]
+        q = {k: B[k][mask_idx] for k in ("plane_id", "wirefeat", "t_phys")}
+        qat, qaw = at[mask_idx], aw[mask_idx]
+        if empty is not None:
+            eat, eaw = self._angles(empty)
+            q = {k: torch.cat([v, empty[k].to(v.dtype)]) for k, v in q.items()}
+            qat, qaw = torch.cat([qat, eat]), torch.cat([qaw, eaw])
+        plane = q["plane_id"]
         band = torch.zeros_like(plane)
-        g, b = self.film(band, plane, B["wirefeat"][mask_idx])
-        qm = g * self.mask_tok.expand(mask_idx.numel(), self.d) + b
+        g, b = self.film(band, plane, q["wirefeat"])
+        qm = g * self.mask_tok.expand(plane.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
-        qm = self._decode(qm, xv, (B["t_phys"][mask_idx], at[mask_idx], aw[mask_idx]),
+        qm = self._decode(qm, xv, (q["t_phys"], qat, qaw),
                           (B["t_phys"][vis_idx], atv, awv), B["t_phys"])
         if masked_only:
             return self.dec_norm(qm), mask_idx
         x = torch.zeros(B["inp"].shape[0], self.d, dtype=xv.dtype, device=xv.device)
         return self.dec_norm(x.index_copy(0, vis_idx, xv).index_copy(0, mask_idx, qm))
+
+    @staticmethod
+    def empty_queries(B, empty):
+        """The positions ``empty`` (``(row, wire block, tick block)`` into the batch's ``grid_*``
+        tables, a :class:`~helix.model.mask.Mask`'s) as query attributes: their plane,
+        ``wirefeat``, ``t_phys`` and ``wire_pos`` -- the tokenizer's own values for those positions
+        (:func:`helix.model.tokenize.token_grid`)."""
+        r, w, t = empty
+        dev = B["plane_id"].device
+        return dict(plane_id=B["grid_gid"].to(dev)[r].to(B["plane_id"].dtype),
+                    wirefeat=B["grid_wirefeat"].to(dev)[w], t_phys=B["grid_t"].to(dev)[r, t],
+                    wire_pos=B["grid_wire"].to(dev)[w])
+
+    def exist_nats(self, feat_tok, feat_empty, w_empty):
+        """The existence term in nats: binary cross-entropy of the existence head, target 1 at the
+        hidden tokens (``feat_tok``), 0 at the sampled empty positions (``feat_empty``), each of
+        those weighted ``w_empty`` (1 / their sampling rate), so its expectation over the sampling
+        is the sum over every hidden position."""
+        lt = (self.exist_head(feat_tok) * self.readout_mult).float()[:, 0]
+        le = (self.exist_head(feat_empty) * self.readout_mult).float()[:, 0]
+        return F.softplus(-lt).sum() + float(w_empty) * F.softplus(le).sum()
 
     # ---- objective -----------------------------------------------------------
 
@@ -532,43 +447,28 @@ class FMModel(nn.Module):
                              f"n_slot=cfg.n_slot, slot_band=cfg.slot_band")
         return self
 
-    def make_mask(self, B, ratio=None, mode=None, n_planes=None, gen=None):
-        """Draw a token mask for this batch under the model's configured policy.
+    def make_mask(self, B, gen=None):
+        """This step's :class:`~helix.model.mask.Mask` under the model's policy (``p_view``,
+        ``p_slab``, ``max_scale``, ``ratio_lo`` / ``ratio_hi``; :func:`helix.model.mask.draw_mask`).
+        A view step makes the model reconstruct a view it cannot see, which nothing else forces
+        (the frozen probe fell 0.527 -> 0.330 without them); a slab step hides the same drift
+        times in every view of a volume."""
+        return draw_mask(B, p_view=self.p_view, p_slab=self.p_slab, max_scale=self.max_scale,
+                         ratio_lo=self.ratio_lo, ratio_hi=self.ratio_hi, gen=gen)
 
-        ``plane_frac`` mixes the modes PER STEP: with that probability the step
-        masks whole views (``"plane"``), otherwise it uses ``mask_mode``. That mix
-        is the point -- a run that never masks a view never has to reconstruct one
-        it cannot see, so nothing forces cross-view triangulation (the frozen
-        probe falls 0.527 -> 0.330 without it), and a run that only ever masks
-        views never learns the within-view task.
+    def forward(self, batch, mask=None):
+        """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``: the hidden region's
+        negative log-likelihood in nats per occupied hidden slot, and its parts.
 
-        An explicit ``mode=`` overrides the policy and skips the draw, so callers
-        that want one specific mode (evaluation, tests) are unaffected.
-        """
-        m = self.mask_mode if mode is None else mode
-        if mode is None and self.plane_frac > 0:
-            # torch, not numpy's global RNG: the draw stays on the batch's device
-            # and honours `gen`.
-            dev = B["plane_id"].device
-            r = float(torch.rand((), generator=gen, device=dev)
-                      if (gen is not None and gen.device.type == dev.type)
-                      else torch.rand((), device=dev))
-            if r < self.plane_frac:
-                m = "plane"
-        return make_mask(B, m,
-                         self.mask_ratio if ratio is None else ratio,
-                         self.n_planes if n_planes is None else n_planes, gen=gen,
-                         block_scales=self.block_scales)
-
-    def forward(self, batch, tok_mask=None):
-        """pimm Trainer contract: ``model(batch) -> dict`` carrying ``loss``: the masked tokens'
-        negative log-likelihood in nats, per occupied masked slot (``occ + val``, its parts).
-
-        Draws the mask (unless one is supplied), decodes the masked rows and applies the
-        objective to them."""
+        Hiding a region hides which positions hold a token, which slots of those are occupied,
+        and the values: ``-log p(region) = exist + occ + val`` by the chain rule. ``mask`` is a
+        :class:`~helix.model.mask.Mask` (drawn by :meth:`make_mask` if None) or a bool tensor over
+        the tokens (a region drawn among the tokens: its content only). The hidden tokens and the
+        mask's empty positions are decoded; ``exist`` (a model with ``existence``, a mask with
+        empty positions) scores them all, ``occ`` and ``val`` the hidden tokens' slots."""
         B = dict(batch)
-        B.setdefault("n_cells", B["plane_id"].shape[0])
-        return self._forward_one(B, self.make_mask(B) if tok_mask is None else tok_mask)
+        m = self.make_mask(B) if mask is None else mask
+        return self._forward_one(B, m if isinstance(m, Mask) else Mask(m))
 
     def _forward_one(self, B, m):
         if not getattr(self, "_bins_checked", False):
@@ -578,13 +478,22 @@ class FMModel(nn.Module):
                 ("forward() requires set_bins(edges) first — the edges buffer is "
                  "still unset (NaN). They are training-set statistics the model "
                  "cannot invent.")
-        # Only masked rows enter the objective, so only they are decoded, and the
+        # Only hidden rows (and positions) enter the objective, so only they are decoded, and the
         # value head is evaluated only on the slots it weights.
-        feat, rows = self.forward_feat(B, m, masked_only=True)
-        occ, val, n = cat_head_sparse(self, feat, B, rows)
+        ex = self.existence and m.empty is not None
+        feat, rows = self.forward_feat(B, m.tokens, masked_only=True,
+                                       empty=self.empty_queries(B, m.empty) if ex else None)
+        nr = rows.numel()
+        occ, val, n = cat_head_sparse(self, feat[:nr], B, rows)
         n = n.clamp(min=1)
-        return {"loss": (occ + val) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
-                "masked_frac": m.float().mean().detach()}
+        out = {"occ": (occ / n).detach(), "val": (val / n).detach()}
+        loss = occ + val
+        if ex:
+            e = self.exist_nats(feat[:nr], feat[nr:], m.w_empty)
+            loss = loss + e
+            out["exist"] = (e / n).detach()
+        out["loss"] = loss / n
+        return out
 
 
 for _k, _v in _TRAIN_OPTS.items():       # class defaults; build_fm overrides per instance
@@ -608,10 +517,9 @@ def build_fm(cfg=None, **kw):
     if unknown:
         raise TypeError(f"unknown FM config key(s) {unknown}; known: {sorted(fm_keys())}")
     train = {k: opts.pop(k) for k in list(opts) if k in _TRAIN_OPTS}
-    if "mask_ratio" in train:
-        train["mask_ratio"] = mask_ratio_spec(train["mask_ratio"])
     model = FMModel(**opts)
     train.setdefault("act_ckpt", model.d >= 1536)       # what lets d1536 fit a 40 GB card
     for k, v in train.items():
         setattr(model, k, v)
+    check_policy(model.p_view, model.p_slab, model.max_scale, model.ratio_lo, model.ratio_hi)
     return model

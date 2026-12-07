@@ -7,7 +7,7 @@ import numpy as np
 
 from helix.model import build_fm, FMModel                          # noqa: E402
 from helix.model.denoise import pad_input_columns                  # noqa: E402
-from helix.model.fm import make_mask, VIEWS_PER_VOLUME             # noqa: E402
+from _fm_batch import make_batch                                   # noqa: E402
 from helix.model.schedule import param_group_ratios  # noqa: E402
 
 
@@ -17,29 +17,11 @@ from helix.model.schedule import param_group_ratios  # noqa: E402
 #
 # The arithmetic of the forward is pinned in tests/test_attention.py; this file pins
 # what a caller relies on: ``model(batch)`` returns a loss dict, the head is
-# categorical and refuses to run without its bin edges, the config is strict, and
-# the masking policy mixes modes per step.
+# categorical and refuses to run without its bin edges, and the config is strict.
+# The masking is helix.model.mask's (tests/test_mask.py).
 
 SMALL = dict(n_slot=8, slot_band=[0] * 8, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
              n_bins=16)
-
-
-def make_batch(n_cells=32, n_slot=8, n_band=4, n_plane=6, seed=0):
-    """A batch with the key contract helix.model.tokenize.to_fm() emits."""
-    g = torch.Generator().manual_seed(seed)
-    r = lambda *s: torch.rand(*s, generator=g)
-    return dict(
-        band_id=torch.randint(0, n_band, (n_cells,), generator=g),
-        plane_id=torch.randint(0, n_plane, (n_cells,), generator=g),
-        t_phys=torch.randn(n_cells, generator=g) * 500,
-        wire_pos=r(n_cells) * 1900,
-        wirefeat=r(n_cells, 1),
-        inp=torch.randn(n_cells, n_slot, generator=g),
-        occ=(r(n_cells, n_slot) < 0.3).float(),
-        valid=(r(n_cells, n_slot) < 0.9),
-        tgt=torch.randn(n_cells, n_slot, generator=g),
-        n_cells=n_cells,
-    )
 
 
 def binned(model):
@@ -55,7 +37,7 @@ def test_forward_returns_loss_dict():
     """pimm's Trainer calls ``model(batch)["loss"]``; the loss must carry grad."""
     model = binned(build_fm(SMALL))
     out = model(make_batch(n_slot=SMALL["n_slot"]))
-    assert set(out) >= {"loss", "occ", "val", "masked_frac"}
+    assert set(out) >= {"loss", "occ", "val"}
     assert out["loss"].ndim == 0 and torch.isfinite(out["loss"])
     assert out["loss"].requires_grad
     out["loss"].backward()
@@ -85,11 +67,17 @@ def test_the_head_is_categorical_and_needs_bins():
 
 
 def test_explicit_mask_is_honoured():
-    model = binned(build_fm(SMALL))
+    """A supplied mask is the one scored: the loss is the heads' nats on exactly its rows."""
+    from helix.model.loss import cat_head_sparse
+    model = binned(build_fm(SMALL)).eval()
     B = make_batch(n_slot=SMALL["n_slot"])
-    m = torch.zeros(B["n_cells"], dtype=torch.bool)
+    m = torch.zeros(B["plane_id"].shape[0], dtype=torch.bool)
     m[:4] = True
-    assert model(B, tok_mask=m)["masked_frac"] == pytest.approx(4 / B["n_cells"])
+    with torch.no_grad():
+        feat, rows = model.forward_feat(B, m, masked_only=True)
+        occ, val, n = cat_head_sparse(model, feat, B, rows)
+        assert rows.tolist() == [0, 1, 2, 3]
+        assert float(model(B, mask=m)["loss"]) == pytest.approx(float((occ + val) / n), rel=1e-6)
 
 
 def test_train_opts_are_not_constructor_params():
@@ -98,9 +86,9 @@ def test_train_opts_are_not_constructor_params():
     that record."""
     import inspect
     params = set(inspect.signature(FMModel.__init__).parameters)
-    assert not params & {"mask_mode", "mask_ratio", "plane_frac", "compile_blocks"}
-    m = build_fm(dict(SMALL, mask_ratio=0.6, mask_mode="plane"))
-    assert (m.mask_ratio, m.mask_mode) == (0.6, "plane")
+    assert not params & {"p_view", "p_slab", "max_scale", "ratio_lo", "ratio_hi", "compile_blocks"}
+    m = build_fm(dict(SMALL, ratio_lo=0.6, p_view=0.5))
+    assert (m.ratio_lo, m.ratio_hi, m.p_view) == (0.6, 0.95, 0.5)
 
 
 def test_build_fm_refuses_unknown_keys():
@@ -119,58 +107,12 @@ def test_missing_batch_keys_name_themselves():
         model(B)
 
 
-def test_plane_frac_mixes_modes_per_step():
-    """`plane_frac` is a per-STEP mix, not a mode.
-
-    A run that only ever masks randomly never has to reconstruct a plane it
-    cannot see, so nothing forces cross-plane triangulation -- which is the
-    whole reason the option exists.
-    """
-    B = make_batch(n_slot=SMALL["n_slot"])
-    gid = B["plane_id"]
-
-    def whole_plane(msk):
-        return all(bool(msk[gid == g].all()) or bool((~msk[gid == g]).all())
-                   for g in gid.unique())
-
-    counts = {}
-    for pf in (0.0, 0.5, 1.0):
-        model = build_fm(dict(SMALL), plane_frac=pf)
-        torch.manual_seed(0)
-        counts[pf] = sum(whole_plane(model.make_mask(B)) for _ in range(200))
-
-    assert counts[0.0] == 0, "plane_frac=0 must never mask a whole plane"
-    assert counts[1.0] == 200, "plane_frac=1 must always mask whole planes"
-    assert 60 < counts[0.5] < 140, f"plane_frac=0.5 should mix, got {counts[0.5]}/200"
-
-    # An explicit mode= overrides the policy and skips the draw entirely.
-    model = build_fm(dict(SMALL), plane_frac=1.0)
-    assert not whole_plane(model.make_mask(B, mode="block"))
-
-
 # ---- training contracts ------------------------------------------------------------------
 
-# The training step's CONTRACTS: muP scaling, mask reproducibility, and that a
-# step moves what it should.
+# The training step's CONTRACTS: muP scaling, and that a step moves what it should.
 #
 # These assert invariants rather than recorded outputs: they are what has to stay
 # true across a width change, a new masking policy, or a different bin grid.
-
-def _batch(n=48, seed=0):
-    g = torch.Generator().manual_seed(seed)
-    return dict(n_cells=n, plane_id=torch.arange(n) % 6,
-                wire_pos=torch.rand(n, generator=g) * 1900,
-                band_id=torch.randint(0, 4, (n,), generator=g),
-                t_phys=torch.rand(n, generator=g) * 3000 - 100)
-
-
-def _loc_batch(n=6000, seed=0):
-    """Tokens of all four bands on 16-wire patch columns, so locations hold several bands."""
-    g = torch.Generator().manual_seed(seed)
-    return dict(n_cells=n, plane_id=torch.randint(0, 6, (n,), generator=g),
-                wire_pos=torch.randint(0, 8, (n,), generator=g).float() * 16,
-                band_id=torch.randint(0, 4, (n,), generator=g),
-                t_phys=torch.rand(n, generator=g) * 2000 - 100)
 
 
 # ---------------------------------------------------------------- muP contract
@@ -230,90 +172,6 @@ def test_every_trainable_parameter_lands_in_exactly_one_group():
     assert set(ids) == {id(p) for p in trainable}, "a trainable parameter is unoptimised"
 
 
-# ------------------------------------------------------- mask reproducibility
-
-@pytest.mark.parametrize("mode", ["block", "plane"])
-def test_the_same_generator_seed_gives_the_same_mask(mode):
-    """Reproducibility is the contract; the exact token selection is NOT.
-
-    Pinning which tokens get drawn would break the moment the masking policy
-    changes -- which is planned work. That the same seed reproduces the same
-    draw is what the evaluator relies on and what must survive.
-    """
-    B = _batch()
-    draws = {make_mask(B, mode, 0.5, 1, torch.Generator().manual_seed(11))
-             .numpy().tobytes() for _ in range(6)}
-    assert len(draws) == 1, f"{mode} is not reproducible under a fixed generator"
-
-
-def test_different_seeds_give_different_masks():
-    """The counterpart: a seeded draw must still be a DRAW, not a constant."""
-    B = _batch()
-    draws = {make_mask(B, "block", 0.5, 1, torch.Generator().manual_seed(s))
-             .numpy().tobytes() for s in range(6)}
-    assert len(draws) > 1, "the mask ignores its generator"
-
-
-def _mixed(inv, m):
-    """Blocks (``inv``: each token's) that ``m`` hides only partly."""
-    n = int(inv.max()) + 1
-    hid = torch.zeros(n).index_add_(0, inv, m.float())
-    return int(((hid > 0) & (hid < torch.bincount(inv, minlength=n))).sum())
-
-
-@pytest.mark.parametrize("scale", [0, 2])
-def test_block_mode_hides_every_band_of_a_block_together(scale):
-    """No block is partly hidden: a hidden token never has a visible token of another band in its
-    view's region."""
-    from helix.model.fm import block_ids, block_mask
-    B = _loc_batch()
-    off = torch.tensor([0.3, 0.7])
-    inv, cnt = block_ids(B, scale, off)
-    m = block_mask(B, 0.75, scale, off, torch.Generator().manual_seed(1))
-    assert _mixed(inv, m) == 0
-    assert abs(float(m.float().mean()) - 0.75) <= float(cnt.max()) / (2 * B["n_cells"]) + 1e-9
-
-
-def test_blocks_are_views_regions_and_exist_only_where_tokens_are():
-    """A block is one view's: the same wire x time region of two views are two blocks. And every
-    block holds tokens, so a step's hidden share does not depend on how much of the detector is
-    empty."""
-    from helix.model.fm import LOCATION, block_ids
-    B = _loc_batch()
-    inv, cnt = block_ids(B, 1, torch.zeros(2))
-    assert (cnt > 0).all() and int(cnt.sum()) == B["n_cells"]
-    for b in range(int(inv.max()) + 1):
-        rows = inv == b
-        assert B["plane_id"][rows].unique().numel() == 1
-        w, t = B["wire_pos"][rows], B["t_phys"][rows]
-        assert float(w.max() - w.min()) < 2 * LOCATION[0] and float(t.max() - t.min()) < 2 * LOCATION[1]
-
-
-def test_block_scale_is_drawn_per_step_within_its_range():
-    """Every step is a fresh draw (scale, offset, order) hiding ~``mask_ratio`` of the tokens."""
-    B = _loc_batch()
-    model = build_fm(dict(SMALL, mask_mode="block", block_scales=3))
-    sizes = []
-    for seed in range(40):
-        m = model.make_mask(B, gen=torch.Generator().manual_seed(seed))
-        assert abs(float(m.float().mean()) - 0.75) < 0.2
-        sizes.append(m)
-    assert len({x.numpy().tobytes() for x in sizes}) == 40
-    m0 = build_fm(dict(SMALL, mask_mode="block")).make_mask(B, gen=torch.Generator().manual_seed(0))
-    assert m0.any() and not m0.all()
-
-
-def test_plane_frac_mixes_whole_view_steps_with_block_steps():
-    """plane_frac and mask_mode share one draw per step."""
-    B = _loc_batch()
-    model = build_fm(dict(SMALL, plane_frac=0.3, mask_mode="block"))
-    torch.manual_seed(0)
-    gid = B["plane_id"]
-    views = sum(all(bool(m[gid == g].all()) or bool((~m[gid == g]).all()) for g in gid.unique())
-                for m in (model.make_mask(B) for _ in range(200)))
-    assert 35 < views < 85, views
-
-
 # --------------------------------------------------------- full-step wiring
 
 def test_a_step_updates_exactly_the_parameters_that_got_gradient():
@@ -323,8 +181,7 @@ def test_a_step_updates_exactly_the_parameters_that_got_gradient():
     """
 
     model = binned(build_fm(dict(SMALL)))
-    B = make_batch(n_slot=SMALL["n_slot"], n_band=SMALL["n_band"],
-                   n_plane=SMALL["n_plane"])
+    B = make_batch(n_slot=SMALL["n_slot"], n_plane=SMALL["n_plane"])
     opt = torch.optim.AdamW(model.param_groups(1e-2, weight_decay=0.0))
     before = {n: p.detach().clone() for n, p in model.named_parameters()}
 
@@ -340,56 +197,6 @@ def test_a_step_updates_exactly_the_parameters_that_got_gradient():
     assert moved == got_grad, (
         f"moved-but-no-grad: {sorted(moved - got_grad)}; "
         f"grad-but-unmoved: {sorted(got_grad - moved)}")
-
-
-# ------------------------------------------------ masking policy
-
-def test_plane_mask_punctures_every_volume():
-    """'plane' hides n_planes views PER VOLUME, leaving no volume intact.
-
-    The point of the mode is to force cross-plane triangulation: a volume left
-    fully sighted would let the model interpolate from it instead.
-    """
-    B = _batch()
-    gid = B["plane_id"]
-    gids = gid.unique()
-    vols = torch.div(gids, VIEWS_PER_VOLUME, rounding_mode="floor").unique()
-    assert len(vols) > 1, "fixture must span >1 volume or this proves nothing"
-
-    for n_planes in (1, 2):
-        for seed in range(25):
-            m = make_mask(B, "plane", 0.5, n_planes,
-                          torch.Generator().manual_seed(seed))
-            hit = gid[m].unique()
-            # whole planes, never partial ones
-            for g in hit:
-                assert bool(m[gid == g].all()), f"gid {int(g)} only partly masked"
-            # every volume punctured, exactly n_planes of its views
-            per_vol = torch.div(hit, VIEWS_PER_VOLUME, rounding_mode="floor")
-            for v in vols:
-                k = int((per_vol == v).sum())
-                assert k == n_planes, (
-                    f"volume {int(v)} lost {k} planes, expected {n_planes} — a "
-                    f"fully sighted volume lets the model interpolate instead of "
-                    f"triangulating")
-
-
-def test_unknown_mask_mode_is_refused():
-    with pytest.raises(ValueError, match="mask mode"):
-        make_mask(_batch(), "plane_any", 0.5, 1)
-
-
-def test_plane_frac_steps_mask_planes_in_every_volume():
-    """The mixer's plane steps use the 'plane' selection."""
-    B = _batch()
-    gid = B["plane_id"]
-    vol_of = lambda g: torch.div(g, VIEWS_PER_VOLUME, rounding_mode="floor")
-    vols = vol_of(gid.unique()).unique()
-    model = build_fm(dict(SMALL), plane_frac=1.0, n_planes=1)
-    torch.manual_seed(0)
-    intact = sum(len(vol_of(gid[model.make_mask(B)].unique()).unique()) < len(vols)
-                 for _ in range(50))
-    assert intact == 0, "a plane_frac step left a volume fully sighted"
 
 
 # ---- muP under a schedule (helix.model.schedule) -----------------------------------------
@@ -545,62 +352,11 @@ def test_pad_input_columns_pads_only_the_embedding():
     assert pad_input_columns(new, sd)[k].shape == sd[k].shape
 
 
-# ------------------------------------------------------------ the mask-ratio range
-
-def _drawn(seed, lo, hi):
-    """The share a ``(lo, hi)`` mask draws first from a CPU generator seeded ``seed``."""
-    return lo + (hi - lo) * float(torch.rand(1, generator=torch.Generator().manual_seed(seed))[0])
-
-
-def test_a_ratio_range_draws_a_share_per_step_within_it():
-    """``mask_ratio=(lo, hi)``: each step hides a share drawn uniformly from [lo, hi], and the share
-    varies from step to step."""
-    lo, hi = 0.5, 0.95
-    B = _loc_batch()
-    model = build_fm(dict(SMALL, mask_mode="block", mask_ratio=(lo, hi)))
-    shares = []
-    for seed in range(40):
-        r = _drawn(seed, lo, hi)
-        assert lo <= r <= hi
-        share = float(model.make_mask(B, gen=torch.Generator().manual_seed(seed)).float().mean())
-        assert abs(share - r) < 0.01, (seed, r, share)
-        shares.append(share)
-    assert min(shares) < 0.6 and max(shares) > 0.85, "the share does not span its range"
-    assert len({round(s, 4) for s in shares}) > 30
-
-
-def test_a_ratio_range_is_reproducible_under_a_fixed_generator():
-    B = _loc_batch()
-    draws = {make_mask(B, "block", (0.5, 0.95), 1, torch.Generator().manual_seed(7), block_scales=3)
-             .numpy().tobytes() for _ in range(5)}
-    assert len(draws) == 1
-
-
-def test_a_fixed_ratio_draws_no_share():
-    """A number draws nothing extra, so the evaluator's seeded masks are its own sequence: the
-    scale, then the offset, then the block order."""
-    from helix.model.fm import block_mask
-    B = _loc_batch()
-    g = torch.Generator().manual_seed(5)
-    sc = int(torch.randint(0, 1, (), generator=g))
-    ref = block_mask(B, 0.75, sc, torch.rand(2, generator=g).double(), g)
-    assert torch.equal(make_mask(B, "block", 0.75, 1, torch.Generator().manual_seed(5)), ref)
-
-
-def test_mask_ratio_accepts_a_pair_from_a_config_and_refuses_nonsense():
-    """A config read back from JSON holds the pair as a list; build_fm makes it a tuple of
-    floats. Anything else is refused at build, not on the first step."""
-    from helix.model.fm import mask_ratio_spec
-    assert build_fm(dict(SMALL, mask_ratio=[0.5, 0.95])).mask_ratio == (0.5, 0.95)
-    assert build_fm(dict(SMALL, mask_ratio=0.75)).mask_ratio == 0.75
-    for bad in ((0.9, 0.5), (0.5,), (0.2, 0.5, 0.9), 1.5, (-0.1, 0.5)):
+def test_the_masking_policy_is_checked_at_build():
+    """A policy draw_mask cannot draw from is refused when the model is built, not on the first
+    step."""
+    for bad in (dict(ratio_lo=0.9, ratio_hi=0.5), dict(ratio_hi=1.5), dict(ratio_lo=-0.1),
+                dict(p_view=0.6, p_slab=0.5), dict(p_slab=-0.1), dict(max_scale=-1), dict(max_scale=1.5)):
         with pytest.raises(ValueError):
-            mask_ratio_spec(bad)
-
-
-def test_plane_steps_ignore_the_ratio_range():
-    """A plane step hides whole views whatever ``mask_ratio`` is."""
-    B = _loc_batch()
-    a = make_mask(B, "plane", (0.5, 0.95), 1, torch.Generator().manual_seed(2))
-    b = make_mask(B, "plane", 0.75, 1, torch.Generator().manual_seed(2))
-    assert torch.equal(a, b)
+            build_fm(dict(SMALL, **bad))
+    assert build_fm(dict(SMALL, ratio_lo=0.75, ratio_hi=0.75)).ratio_lo == 0.75     # a fixed share

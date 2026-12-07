@@ -201,7 +201,7 @@ def test_the_sparse_objective_is_the_dense_one_in_value_and_gradient():
     m.set_bins(torch.linspace(-6, 6, m.n_bins + 1)[None] * torch.tensor([1.0, 0.5, 0.25, 2.0])[:, None])
     mask = _mask(B["n_cells"])
     with torch.no_grad():
-        got = m(B, tok_mask=mask)
+        got = m(B, mask=mask)
         ref = dict(zip(("loss", "occ", "val"), _dense(m, B, mask)))
     for k in ref:
         r, g = float(ref[k]), float(got[k])
@@ -213,7 +213,7 @@ def test_the_sparse_objective_is_the_dense_one_in_value_and_gradient():
         return {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
 
     a = grads(lambda: _dense(m, B, mask)[0])
-    b = grads(lambda: m(B, tok_mask=mask)["loss"])
+    b = grads(lambda: m(B, mask=mask)["loss"])
     assert set(a) == set(b)
     worst = max(float((a[k] - b[k]).abs().max() / a[k].abs().max().clamp(min=1e-12)) for k in a)
     assert worst < 1e-4, f"max relative gradient difference {worst}"
@@ -225,7 +225,8 @@ def test_fm_keys_names_every_option_build_fm_consumes():
     """The training entry point validates config keys against this set."""
     from helix.model.fm import fm_keys
     k = fm_keys()
-    assert {"compile_blocks", "gp", "gd", "gdec", "d", "mask_ratio"} <= k
+    assert {"compile_blocks", "gp", "gd", "gdec", "d", "ratio_lo", "ratio_hi", "existence"} <= k
+    assert not ({"mask_ratio", "mask_mode", "plane_frac", "block_scales"} & k)
     assert not ({"self", "args", "kw"} & k)
 
 
@@ -267,7 +268,7 @@ def test_activation_checkpointing_gives_the_same_gradients():
 
     def grads():
         m.zero_grad(set_to_none=True)
-        m.train()(B, tok_mask=mask)["loss"].backward()
+        m.train()(B, mask=mask)["loss"].backward()
         return {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
 
     a = grads()

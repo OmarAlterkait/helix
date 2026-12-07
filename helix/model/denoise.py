@@ -222,7 +222,6 @@ class DenoiseModel(nn.Module):
 
     def forward(self, batch):
         B = dict(batch)
-        B.setdefault("n_cells", B["plane_id"].shape[0])
         y_hat, _, logits = self.outputs(B, *self.join(B))
         y = B["q_y"].float()
         present = (B["q_y"].double() > math.log1p(self.head.support_min_q / Q0)).float()

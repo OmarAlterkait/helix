@@ -12,7 +12,7 @@ import torch.nn.functional as F                                      # noqa: E40
 from helix.model import build_fm                                      # noqa: E402
 from helix.model import schedule as cadence                           # noqa: E402
 from helix.model.loss import bucketize_bins, cat_head_sparse          # noqa: E402
-from test_model import SMALL, _loc_batch, binned, make_batch          # noqa: E402
+from test_model import SMALL, binned, make_batch                     # noqa: E402
 
 
 def _pimm_importable():
@@ -253,7 +253,7 @@ def test_loss_scaling_changes_no_bf16_training_step():
             B = make_batch(n_cells=64, seed=10 + i)
             mask = torch.zeros(64, dtype=torch.bool); mask[i % 2::2] = True
             with torch.autocast("cpu", dtype=torch.bfloat16):
-                loss = m(B, tok_mask=mask)["loss"]
+                loss = m(B, mask=mask)["loss"]
             opt.zero_grad()
             sc.scale(loss).backward()
             sc.unscale_(opt)

@@ -11,8 +11,7 @@ A run is four choices, and only these differ between configs:
 Nothing here is a step count. Warmup and checkpoint cadence are ``"auto"`` / ``"epoch"``: FMTrainer
 derives them from the run's own step count (pimm's ``iters_per_epoch * epoch``, i.e. the split, the
 corpus and the GPU count) through :mod:`helix.model.schedule`. Anything else is a ``key=value``
-override after ``--``, e.g. ``scripts/submit.sh fm -- model.block_scales=0``. A list-valued option
-(``mask_ratio``) cannot be passed that way (the launcher rewrites it): change it in a config file.
+override after ``--``, e.g. ``scripts/submit.sh fm -- model.max_scale=0``.
 
     scripts/submit.sh fm --resources.nnodes 4 [pimm submit flags] [-- key=value ...]
 """
@@ -74,13 +73,18 @@ model = dict(
     # heads of dim 64, QK-norm and muP at base width 128 are fixed), the bin count the table's.
     # Attention groups are chunks of the WHOLE event: masking only removes tokens from them, so
     # which tokens may attend which is the same while pretraining and downstream.
-    # Masking: whole blocks of a view (every band together), each 2**s locations on a side
-    # (a location: 16 wires x 128 ticks), s drawn per step from 0..block_scales (0: locations only);
-    # the hidden share drawn per step from U[0.5, 0.95]; whole views (one per volume) on 10 % of steps.
-    mask_mode="block",
-    block_scales=3,
-    mask_ratio=(0.5, 0.95),
-    plane_frac=0.1,
+    # Masking (helix.model.mask): one view of each volume on 10 % of steps, drift-time slabs across
+    # every view of a volume on 30 %, single-view boxes otherwise; a box is a location (16 wires x
+    # 128 ticks) x 2**s, a slab its time extent x 2**s, s drawn per step from 0..max_scale; the
+    # hidden share drawn per step from U[ratio_lo, ratio_hi]. Boxes are placed over the whole
+    # detector, empty ones included, and the objective scores the hidden region's existence map
+    # beside its content. Every knob is a scalar, so each can be overridden after ``--``.
+    p_view=0.1,
+    p_slab=0.3,
+    max_scale=3,
+    ratio_lo=0.5,
+    ratio_hi=0.95,
+    existence=True,
     compile_blocks=True,
 )
 # The optimizer at ``lr_ref_world`` ranks; muP transfers the LR across width. At another rank count
@@ -92,8 +96,8 @@ lr_ref_world = 16
 scheduler = dict(type="WSDStableLR", warmup="auto")
 
 # ---------------------------------------------------------------------------- data
-# The objective is the likelihood of the hidden tokens' content (summed nats per occupied hidden
-# slot); empty patches are not queried.
+# The objective is the likelihood of the hidden region (summed nats per occupied hidden slot): which
+# positions hold a token, their slots' occupancy and values.
 transform = [
     dict(type="CoeffTokenize", part="coeff", cfg=TOKENIZER),
     dict(type="CoeffCollect", part="coeff"),

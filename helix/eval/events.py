@@ -192,7 +192,6 @@ def events(ds, tokenizer, device, positions=None, rejected=None):
         meta = c["_meta"]
         fm = tokenize(dict(s))["coeff"]
         B = {k: torch.as_tensor(v).to(device) for k, v in fm.items() if isinstance(v, np.ndarray)}
-        B["n_cells"] = B["plane_id"].shape[0]
         cells = s.get("cells")
         amp = None if cells is None else coeff_amplitude(c, tokenizer, grid_of(cells))
         yield Event(index=int(i), cells=cells, coeff_amp=amp, band_lengths=np.asarray(meta["band_lengths"]),

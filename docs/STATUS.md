@@ -25,8 +25,8 @@ fine-tune key) is retired; its numbers are in `git show f3-grid-2026-12:docs/STA
 |---|---|
 | tokens | every band (A4, D4, D3, D2) of 8 wires x 32 ticks in one 128-slot token (`PatchConfig()`); each slot binned with its own band's edges |
 | model | d1024, 16 heads, 12 encoder + 4 decoder blocks; muP (d_base 128, LR reference d768); QK-norm with trained gains; flash varlen attention over event chunks, `gp` 4,096 / `gd` 8,192; `fused_qk`, `compile_blocks` |
-| masking | whole blocks of a view (every band together), 2**s locations on a side (a location: 16 wires x 128 ticks), s from 0..`block_scales` (3); the hidden share per step from U[0.5, 0.95]; one whole view per volume on 10 % of steps |
-| objective | occupancy BCE + categorical value CE, summed nats per occupied hidden slot; empty patches are not queried |
+| masking | one transform (`helix.model.mask.hide`): per step one family, placed over the whole detector without looking at the tokens: single-view boxes (a location, 16 wires x 128 ticks, x 2**s), all-view drift-time slabs of a volume (`p_slab` 0.3), or one whole view per volume (`p_view` 0.1); s from 0..`max_scale` (3); the hidden share per step from U[0.5, 0.95]. Runs before it (block masks among the tokens, `block_scales` 3, `plane_frac` 0.1) read back unchanged |
+| objective | the hidden region's likelihood: existence BCE (hidden tokens vs sampled hidden empty positions, weight 1 / rate) + occupancy BCE + categorical value CE, summed nats per occupied hidden slot |
 | optimizer | AdamW 3.11e-3 at 16 ranks, wd 0.05, betas (0.9, 0.95); at another rank count the sde rule (LR x sqrt(k), beta2^k, wd x sqrt(k), k = world / 16) |
 | schedule | WSD: 16 epochs stable (`WSDStableLR`, warmup "auto"), then a cooldown branch from `model.init=<run>@epoch<k>` or `@last` (no default): `cooldown_frac` 0.2 of the events the run had seen there (`WSDCooldownLR`, 1 - sqrt, floor 1e-3), as whole passes over a nested hashed subset of the split (from e16: 4 passes over 75,955 events); the init run's architecture and optimizer, AdamW moments from zero |
 | saves | one `iter_<N>.pth` per epoch (the branch points), `model/last` every 20 minutes; no EMA, no `model_best`, no in-training evaluation |
@@ -47,7 +47,7 @@ accuracy motif / PID; noise: ±0.03 block, ±0.09 view, ±0.002 card). Sources a
 | one token for every band | on d1m, vs a token per band: type 0.874 vs 0.833, PID 0.705 vs 0.680 | 2026-12-02 |
 | block masking | r1 along-wire probe: locations 0.573, random 0.527, per band 0.526; without view steps 0.330 | 2026-11-30 / 12-01 |
 | event chunks | held-out at 5 % masking 4.13-4.23 vs visible-count groups 6.03-6.98 | 2026-11-28 |
-| noise floor | block75 3.226 (occ 1.123, val 2.103), view 3.247: the reducible loss of d1024 at e16 is 1.95 / 1.10 nats | `noise_floor/` |
+| noise floor | block75 3.226 (occ 1.123, val 2.103), view 3.247: the reducible loss of d1024 at e16 is 1.95 / 1.10 nats. Existence: 0.104 on view / box75 / slab75 (74 % of it at signal-free positions; 43 % of tokens sit there) | `noise_floor/`; `existence/floor_summary.json` |
 
 ## Removed (2026-12-07)
 
@@ -58,7 +58,9 @@ The runs that used these stay readable at the tag `f3-grid-2026-12`.
   runaway it addresses is at 4.4e-3, above the recipe's 3.11e-3.
 - `shared_mask_draw` (one masking draw per step for every rank): held-out 5.367 / 4.675 vs
   control 5.353 / 4.632; its card never finished.
-- `mask_mode="random"`; the default is `"block"`.
+- `mask_mode` ("random", "block", "plane"), `block_scales`, `plane_frac`, `n_planes`, `mask_ratio`:
+  one transform, `helix.model.mask.hide`, replaced the modes (2026-12-07); its knobs are scalars
+  (`p_view`, `p_slab`, `max_scale`, `ratio_lo`, `ratio_hi`).
 - `rope_split` / `wire_rope`: RoPE runs by time and wire in every layer. A run recording another
   value is refused on read.
 - `batch_scaling`: the sde rule is the only one.
@@ -103,7 +105,7 @@ one. Scoring: `/pscratch/sd/o/oalter/helix_work/wirecell/scripts/score_v2.py` (n
 
 | | how | noise | read as |
 |---|---|---|---|
-| held-out nats | `python -m helix.eval heldout RUN...` (`helix.eval.heldout`): 60 probe events under fixed masks (75 % location blocks; one view per volume); nats per occupied hidden slot and `reducible` = total - floor | ±0.03 block, ±0.09 view | the objective; widths and lengths compare on the reducible part |
+| held-out nats | `python -m helix.eval heldout RUN...` (`helix.eval.heldout`): 60 probe events under fixed masks (block75: 75 % location blocks among the tokens; view; box75; slab75); nats per occupied hidden slot (`exist`, `occ`, `val`) and `reducible` = content - floor | ±0.03 block, ±0.09 view | the objective; widths and lengths compare on the reducible part |
 | probe card | `scripts/card.sh RUN out.json` (`helix.eval.card`): heads on the final-layer features of 2,000 fixed train events, tested on 200 fixed probe events; motif and PID balanced accuracy, linear (the headline) and MLP; `headroom` = (score - floor) / (ceiling - floor). `python -m helix.eval pairs A.work B.work`: paired event-bootstrap CIs | ±0.002 (head seed) | the representation. Floor: the untrained encoder of the run's width (`card.FLOOR`; linear motif / PID d512 0.391 / 0.410, d768 0.401 / 0.428, d1024 0.406 / 0.441, d1536 0.413 / 0.457); ceiling: d768 fine-tuned (0.947 / 0.913; PID still rising, provisional) |
 | uprobe | in the card | ±0.03 (pretraining seed) | diagnostic only; never ranks. Floor: the untrained encoder of the run's width (d512 0.044, d768 0.051, d1024 0.059, d1536 0.073); ceiling 0.786 (d768 fine-tuned) |
 | denoiser | `python -m helix.eval RUN`: LAUC clear and crowded@near at 0.1-0.2 MeV per view, ECE, charge spread; `compare`: paired | | the downstream task |
@@ -149,7 +151,7 @@ cross-plane study (`/pscratch/sd/o/oalter/helix_work/xplane/`) and the card's fl
 
 | item | state | what decides it |
 |---|---|---|
-| block_scales 0 vs 3 | cooled held-out A (0) 5.176 / 4.417 vs B (3) 5.284 / 4.527, 3-4x the seed noise (B's 20 % cooldown 5.258 / 4.489); cards tie (motif 0.841 / 0.840); B wins the uprobe, 0.616 vs 0.578. The held-out block mask uses locations, which favours A | the paired card of both cooled arms, a second seed of each, held-out under a multi-scale mask |
+| max_scale (was block_scales) 0 vs 3 | now the transform's `max_scale`. Under the old block masks: cooled held-out A (0) 5.176 / 4.417 vs B (3) 5.284 / 4.527, 3-4x the seed noise (B's 20 % cooldown 5.258 / 4.489); cards tie (motif 0.841 / 0.840); B wins the uprobe, 0.616 vs 0.578. The held-out block mask uses locations, which favours A | the paired card of both cooled arms, a second seed of each, held-out under a multi-scale mask |
 | objective | the loss scores content given the token occupancy map, never where charge is; per-view blocks leave ~46% of hidden tokens visible in another view at the same time → one general masking transform (per-view boxes, all-plane time slabs, whole views; data-independent placement) plus a token-existence term (the full likelihood of the hidden region); d512 pilot on branch `existence` | the pilot's held-out nats and card against its control |
 | flagship width | d1536 has only e2 (5.434); at 5 epochs d1536 ~ d1024 held-out, higher on linear probes | resume `w1536_long` and its branches |
 | LR at 16 epochs | 3.1e-3 is monotone to e16; optimality untested | one 2.2e-3 16-epoch run with its cooldown |

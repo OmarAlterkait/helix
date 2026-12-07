@@ -158,7 +158,7 @@ requeued under the same job id. **S3DF:** QOS normal (not preempted); links end 
 
     scripts/submit.sh fm                                           # stable phase over HELIX_CORPUS's corpus, 4 nodes
     scripts/submit.sh fm_cooldown -- model.init=fm@last           # its 20 % cooldown branch
-    scripts/submit.sh fm --run.name fm_bs0 -- model.block_scales=0
+    scripts/submit.sh fm --run.name fm_s0 -- model.max_scale=0
     scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 1 --chain.jobs 1
     scripts/submit.sh denoise -- model.fm=$HELIX_EXP/fm_cooldown
 

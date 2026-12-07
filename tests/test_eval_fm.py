@@ -23,9 +23,14 @@ def test_the_held_out_masks_are_fixed_by_the_event(synth):
     a, b = held_out_events(ds, run.tokenizer, 4), held_out_events(ds, run.tokenizer, 4)
     assert [i for i, _, _ in a] == [0, 1, 2, 3]
     for (_, Ba, Ma), (_, Bb, Mb) in zip(a, b):
-        assert set(Ma) == {"block75", "view"} and Ba["n_cells"] == Bb["n_cells"]
+        assert set(Ma) == {"block75", "view", "box75", "slab75"} and torch.equal(Ba["cell_key"], Bb["cell_key"])
+        assert Ma["block75"].empty is None
         for k in Ma:
-            assert torch.equal(Ma[k], Mb[k]) and Ma[k].any() and not Ma[k].all()
+            sa, sb = Ma[k], Mb[k]
+            assert torch.equal(sa.tokens, sb.tokens) and sa.tokens.any() and not sa.tokens.all()
+            assert sa.w_empty == 1.0
+            if k != "block75":
+                assert all(torch.equal(x, y) for x, y in zip(sa.empty, sb.empty))
 
 
 def test_held_out_nats_are_the_objective_summed_over_events(synth):
@@ -41,22 +46,59 @@ def test_held_out_nats_are_the_objective_summed_over_events(synth):
     occ = val = n = 0.0
     for _, B, M in ev:
         with torch.no_grad():
-            feat, rows = run.model.forward_feat(B, M["view"], masked_only=True)
+            feat, rows = run.model.forward_feat(B, M["view"].tokens, masked_only=True)
             o, v, k = cat_head_sparse(run.model, feat.float(), B, rows)
         occ, val, n = occ + float(o), val + float(v), n + float(k)
-    assert r["view"]["n_occ"] == n and r["view"]["total"] == pytest.approx((occ + val) / n, rel=1e-5)
-    assert r["view"]["total"] == pytest.approx(r["view"]["occ"] + r["view"]["val"])
+    assert r["view"]["n_occ"] == n and r["view"]["content"] == pytest.approx((occ + val) / n, rel=1e-5)
+    assert r["view"]["content"] == pytest.approx(r["view"]["occ"] + r["view"]["val"])
     assert r == nats(run.model, ev, torch.device("cpu"))
+    # a model without the existence head scores the content only
+    assert all(r[k]["exist"] is None and r[k]["total"] == r[k]["content"] for k in r)
+
+
+def test_held_out_existence_queries_every_empty_position(synth):
+    """The existence term of view, box75 and slab75 is exact: every empty hidden position is
+    queried with weight 1; ``total`` adds it to the content. block75 is drawn among the tokens and
+    has none."""
+    from helix.eval.heldout import held_out_events, nats
+    from helix.model import build_fm
+    from helix.model.checkpoint import load_run
+    from test_eval import SMALL
+    d, ds = synth
+    run = load_run(d, device="cpu")
+    torch.manual_seed(0)
+    m = build_fm(dict(SMALL, existence=True)).eval()
+    m.load_state_dict(run.model.state_dict(), strict=False)
+    ev = held_out_events(ds, run.tokenizer, 3)
+    res = nats(m, ev, torch.device("cpu"))
+    assert res["block75"]["exist"] is None
+    for key in ("view", "box75", "slab75"):
+        r = res[key]
+        ex = n = 0.0
+        with torch.no_grad():
+            for _, B, M in ev:
+                sm = M[key]
+                k = float((B["occ"].bool() & B["valid"])[sm.tokens].sum())           # occupied hidden slots
+                ex, n = ex + float(m(B, mask=sm)["exist"]) * k, n + k
+        assert r["exist"] == pytest.approx(ex / n, rel=1e-4)
+        assert r["total"] == pytest.approx(r["exist"] + r["occ"] + r["val"])
+        assert 0 < r["p_none"] < 1 and r["none"] > 0
 
 
 def test_the_reducible_loss_is_reported_only_on_the_floors_events():
     from helix.eval.heldout import FLOOR_BASIS, NOISE_FLOOR, reducible
-    r = {"block75": dict(total=5.2, occ=1.7, val=3.5, n_occ=10.0), "view": dict(total=4.4, occ=1.4, val=3.0, n_occ=5.0)}
+    r = {"block75": dict(total=5.2, content=5.2, exist=None, occ=1.7, val=3.5, n_occ=10.0),
+         "view": dict(total=4.6, content=4.4, exist=0.2, occ=1.4, val=3.0, n_occ=5.0),
+         "box75": dict(total=5.5, content=5.3, exist=0.2, occ=1.7, val=3.6, n_occ=9.0)}
     on = reducible(r, FLOOR_BASIS)
     assert on["block75"]["reducible"] == pytest.approx(5.2 - NOISE_FLOOR["block75"]["total"])
+    assert on["block75"]["exist_reducible"] is None
+    assert on["view"]["reducible"] == pytest.approx(4.4 - NOISE_FLOOR["view"]["total"])
+    assert on["view"]["exist_reducible"] == pytest.approx(0.2 - NOISE_FLOOR["view"]["exist"])
+    assert on["box75"]["reducible"] is None and on["box75"]["exist_reducible"] == pytest.approx(0.2 - NOISE_FLOOR["box75"]["exist"])
     assert on["view"]["floor"] == NOISE_FLOOR["view"]["total"]
     off = reducible(r, "another")
-    assert off["block75"]["reducible"] is None and off["view"]["total"] == 4.4
+    assert off["block75"]["reducible"] is None and off["view"]["exist_reducible"] is None and off["view"]["total"] == 4.6
 
 
 def test_the_cli_scores_held_out_nats(synth, tmp_path, monkeypatch):

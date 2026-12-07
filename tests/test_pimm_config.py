@@ -439,11 +439,11 @@ def _fm_configs(tmp_path=None):
 
 
 @pimm_required
-def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
-    """fm.py sets ``mask_ratio=(0.5, 0.95)`` in the CONFIG FILE (a ``key=value`` list override is
-    rewritten by the launcher; a config file is not). Through pimm's loader, through its
-    ``config.py`` dump and read-back, and through ``resolved_config.json`` (JSON: a list), the range
-    reaches build_fm as two numbers, in the stable config and its cooldown alike; the cooldown also
+def test_the_recipe_reaches_the_model_with_its_masking_policy(tmp_path):
+    """fm.py's masking policy (scalars: ``p_view``, ``p_slab``, ``max_scale``, ``ratio_lo``,
+    ``ratio_hi``; and ``existence``) reaches build_fm through pimm's loader, through its
+    ``config.py`` dump and read-back, and through ``resolved_config.json``, in the stable config and
+    its cooldown alike; the cooldown also
     reads the stable run's tokenizer, masking and corpus, and starts from its own stable run."""
     import json
 
@@ -459,11 +459,9 @@ def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
     for cfgs in (_fm_configs(), _fm_configs(tmp_path)):
         stable, cool = cfgs
         for c in (stable, cool):
-            assert tuple(c.model["mask_ratio"]) == (0.5, 0.95)
             m = build_fm(dict({k: tuple(v) if isinstance(v, list) else v for k, v in plain(c)["model"].items()
                                if k not in ("type", "bins", "init")}, **small))
-            assert m.mask_ratio == (0.5, 0.95) and all(isinstance(x, float) for x in m.mask_ratio)
-            assert (m.mask_mode, m.plane_frac, m.block_scales) == ("block", 0.1, 3)
+            assert (m.p_view, m.p_slab, m.max_scale, m.ratio_lo, m.ratio_hi, m.existence) == (0.1, 0.3, 3, 0.5, 0.95, True)
             check_tokenizers(c.data, m)
             assert tokenizer_config(plain(c)) == tokenizer_config(plain(stable))
             assert tokenizer_config(plain(c)).tt == 32

@@ -221,7 +221,7 @@ def test_events_are_the_training_tokens_with_their_cells(synth):
     evs = _events(run, ds)
     assert [e.index for e in evs] == list(range(len(ds)))
     e = evs[0]
-    assert e.batch["inp"].shape == (len(e.cell_key), SMALL["n_slot"]) and e.batch["n_cells"] == len(e.cell_key)
+    assert e.batch["inp"].shape == (len(e.cell_key), SMALL["n_slot"]) and e.batch["plane_id"].shape[0] == len(e.cell_key)
     assert (np.diff(e.cell_key) > 0).all() and e.cells is ds[0]["cells"]
     f1 = e.features(run.model)
     assert f1 is e.features(run.model) and f1.shape == (len(e.cell_key), SMALL["d"])
