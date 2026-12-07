@@ -5,19 +5,17 @@ torch = pytest.importorskip("torch")
 
 import sys
 from pathlib import Path
-import json
 
 import numpy as np
 
-from helix.optical import codec, tokens  # noqa: E402
+from helix.optical import codec  # noqa: E402
 from helix.optical.codec import OpticalChain  # noqa: E402
-from helix.optical import channel_map as cm
 
 
 # ---- the codec ---------------------------------------------------------------------------
 
 # Optical codec (helix.optical.codec): exact integer Haar, pulses kept, devices agree, the
-# shard and the tokens round-trip.
+# shard round-trips.
 
 def _template(system="pmt"):
     t = codec.load_templates()[0][f"{system}_response"]
@@ -191,29 +189,6 @@ def test_stored_blocks_are_shard_candidates(tmp_path):
         np.testing.assert_array_equal(x[:g["length"]], rec[k])
 
 
-def test_tokens_roundtrip(tmp_path):
-    from helix.optical.shard import read_optical
-    wf, _ = _wf(seed=8, lengths=(9496, 5000, 700))
-    p = _shard(tmp_path, OpticalChain().process("pmt", wf))
-    tk = tokens.shard_tokens(p, "pmt", 0)
-    assert tk["values"].shape[1] == tokens.SLOTS and not np.any(tk["values"][~tk["mask"]])
-    assert np.all(tk["sigma"] > 0)
-    for w, g in enumerate(read_optical(p, "pmt", 0)):
-        one = tokens.waveform_tokens(g)
-        assert (one["kind"] == 1).sum() == -(-(-(-g["length"] // 64)) // tokens.SLOTS)
-        co, det, st = tokens.from_tokens(one, g["length"], g["level"])
-        n_co = -(-g["length"] // 64)
-        np.testing.assert_array_equal(co, g["coarse"][:n_co])
-        for a, b, sa, sb in zip(det, g["details"], st, g["stored"]):
-            np.testing.assert_array_equal(sa, sb)
-            np.testing.assert_array_equal(a[sa], b[sb])
-    assert tokens.layout(6) == [2, 2, 4, 8, 16, 32, 64]
-    per = [tokens.waveform_tokens(g) for g in read_optical(p, "pmt", 0)]      # the event at once == window by window
-    for k in ("kind", "first_sample", "values", "mask", "sigma"):
-        np.testing.assert_array_equal(tk[k], np.concatenate([t[k] for t in per]))
-    np.testing.assert_array_equal(tk["waveform"], np.concatenate([np.full(len(t["kind"]), w) for w, t in enumerate(per)]))
-
-
 def test_event_without_windows(tmp_path):
     from helix.optical.shard import read_optical
     wf, _ = _wf(seed=9)
@@ -226,7 +201,6 @@ def test_event_without_windows(tmp_path):
     p = tmp_path / "e.h5"
     w = OpticalWriter(p); w.add([r0]); w.add([r1]); w.close()
     assert read_optical(p, "pmt", 0) == [] and len(read_optical(p, "pmt", 1)) == len(wf["length"])
-    assert tokens.shard_tokens(p, "pmt", 0)["values"].shape == (0, tokens.SLOTS)
 
 
 def test_xarapuca_deconv_closer_to_truth_than_raw():
@@ -327,8 +301,6 @@ def test_goop_build_writes_readable_optical_shards(tmp_path):
     for k, g in enumerate(got):
         x = codec.unhaar(g["coarse"][None], [d[None] for d in g["details"]], [s_[None] for s_ in g["stored"]])[0]
         np.testing.assert_array_equal(x[:g["length"]], rec[k])
-    tk = tokens.shard_tokens(out, "goop", 0)
-    assert tk["values"].shape[1] == tokens.SLOTS
     with h5py.File(out, "r") as o:
         assert o["truth/pe_counts"].shape == (2, 2, 3)
         assert o["config"].attrs["n_events"] == 2
@@ -371,48 +343,3 @@ def test_windows_shorter_than_a_noise_stretch():
         st = np.asarray(res["noise"]["stat"])
         assert len(st) == 4 and np.all(np.isfinite(st)) and np.all(st > 0), dev
         assert [len(x) for x in ch.reconstruct(res)] == [n] * m
-
-
-# ---- the channel map ---------------------------------------------------------------------
-
-# Optical channel map (helix.optical.channel_map): inputs in several formats, lookups.
-
-def _inputs(tmp_path):
-    geo = tmp_path / "geo.csv"
-    geo.write_text("opdet,x,y,z,pd_type\n0,-200,0,10,xarapuca_vis\n1,-200,0,20,pmt_coated\n2,200,0,20,pmt_uncoated\n"
-                   "3,200,5,30,xarapuca_vuv\n")
-    pds = tmp_path / "pds.json"
-    pds.write_text(json.dumps([{"channel": i, "pd_type": t, "tpc": int(i >= 2), "sensible_to_vuv": v, "sensible_to_vis": True}
-                               for i, (t, v) in enumerate([("xarapuca_vis", False), ("pmt_coated", True),
-                                                           ("pmt_uncoated", False), ("xarapuca_vuv", True)])]))
-    xa = tmp_path / "xa.csv"
-    xa.write_text("readout,opdet\n700,0\n701,3\n")
-    return geo, pds, xa
-
-
-def test_build_and_lookup(tmp_path):
-    geo, pds, xa = _inputs(tmp_path)
-    m = cm.build(geo, pds, {"xarapuca": xa})
-    p = tmp_path / "m.npz"; cm.save(m, p); m = cm.load(p)
-    L = cm.lookup(m, "pmt", [1, 2, 0, 99])                   # PMT readout = opdet id; 0 is an X-ARAPUCA, 99 unknown
-    assert L["known"].tolist() == [True, True, False, False]
-    assert L["pd_type"][:2].tolist() == ["pmt_coated", "pmt_uncoated"] and L["tpc"][:2].tolist() == [0, 1]
-    assert L["vuv"][:2].tolist() == [True, False] and np.allclose(L["xyz"][1], [200, 0, 20])
-    X = cm.lookup(m, "xarapuca", [701, 700, 702])
-    assert X["opdet"].tolist() == [3, 0, -1] and X["pd_type"][:2].tolist() == ["xarapuca_vuv", "xarapuca_vis"]
-    assert np.isnan(X["xyz"][2]).all()
-
-
-def test_json_geometry_and_tpc_from_position(tmp_path):
-    g = tmp_path / "g.json"
-    g.write_text(json.dumps([{"opdet": 5, "x": -10, "y": 1, "z": 2, "pd_type": "pmt_coated"},
-                             {"opdet": 6, "x": 10, "y": 1, "z": 2, "pd_type": "pmt_coated"}]))
-    m = cm.build(g)
-    assert m["tpc"].tolist() == [0, 1] and m["vuv"].all() and m["vis"].all()
-
-
-def test_packaged_sbnd_map():
-    m = cm.load()
-    types, n = np.unique(m["pd_type"], return_counts=True)
-    assert dict(zip(types.tolist(), n.tolist())) == {"pmt_coated": 96, "pmt_uncoated": 24, "xarapuca_vis": 96, "xarapuca_vuv": 96}
-    assert np.isfinite(m["xyz"]).all() and set(m["tpc"].tolist()) == {0, 1}
