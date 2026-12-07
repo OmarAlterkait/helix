@@ -44,18 +44,18 @@ MASKS = {"r0.75": lambda B: random_mask(B["n_cells"], 0.75, 1),
          "r0.05": lambda B: random_mask(B["n_cells"], 0.05, 2),
          "r0.95": lambda B: random_mask(B["n_cells"], 0.95, 3),
          "views": lambda B: torch.isin(B["plane_id"], torch.tensor([2, 4]))}   # one view per volume
-CASES = {"default": {}, "rope_split": dict(rope_split=True), "no_wire_rope": dict(wire_rope=False),
+CASES = {"default": {},
          "6_blocks_wrap": dict(blocks=6), "2_blocks": dict(blocks=2), "qk_norm": dict(qk_norm=True)}
 
 
 # ---- the references ------------------------------------------------------------------------
 
 def event_chunks(m, B):
-    """Per encoder layout: (the event's order cut into chunks, as lists of token indices,
-    wire RoPE on) -- the definition, from the full token set."""
+    """Per encoder layout: the event's order cut into chunks, as lists of token indices -- the
+    definition, from the full token set."""
     out = []
-    for o, g, uw in m._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
-        out.append(([o[i:i + g] for i in range(0, o.numel(), g)], uw))
+    for o, g in m._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
+        out.append([o[i:i + g] for i in range(0, o.numel(), g)])
     return out
 
 
@@ -83,15 +83,15 @@ def encode_ref(m, B, vis):
     the event's chunks restricted to them."""
     hd = m.d // m.heads
     at = rope_angles(B["t_phys"][vis], hd, *m.lam_t)
-    aw = rope_angles(B["wire_pos"][vis], hd, *m.lam_w) if m.wire_rope else None
+    aw = rope_angles(B["wire_pos"][vis], hd, *m.lam_w)
     local = torch.full((B["plane_id"].shape[0],), -1, dtype=torch.long)
     local[vis] = torch.arange(vis.numel())
     lays = event_chunks(m, B)
     x = m._emb(B, vis).to(m.embed.weight.dtype)
     for i, blk in enumerate(m.enc):
-        chunks, uw = lays[i % len(lays)]
+        chunks = lays[i % len(lays)]
         groups = [local[c][local[c] >= 0] for c in chunks]          # visible members, in order
-        x = self_ref(blk, x, at, aw if uw else None, groups)
+        x = self_ref(blk, x, at, aw, groups)
     return x
 
 
@@ -120,7 +120,7 @@ def forward_feat_ref(m, B, mask):
     xv = encode_ref(m, B, vis)
     hd = m.d // m.heads
     ang = lambda i: (rope_angles(B["t_phys"][i], hd, *m.lam_t),
-                     rope_angles(B["wire_pos"][i], hd, *m.lam_w) if m.wire_rope else None)
+                     rope_angles(B["wire_pos"][i], hd, *m.lam_w))
     (qat, qaw), (kat, kaw) = ang(msk), ang(vis)
     band, plane = B["band_id"][msk], B["plane_id"][msk]
     g, b = m.film(band, plane, B["wirefeat"][msk])
@@ -148,7 +148,7 @@ def forward_feat_ref(m, B, mask):
 def group_ids(m, B, idx):
     """Per layout, the model's group of each row of ``idx`` (from ``_groups``' order and cu)."""
     out = []
-    for o, cu, mx, _ in m._groups(B, idx):
+    for o, cu, mx in m._groups(B, idx):
         gid = torch.empty(o.numel(), dtype=torch.long)
         gid[o] = torch.repeat_interleave(torch.arange(cu.numel() - 1), (cu[1:] - cu[:-1]).long())
         out.append(gid)
@@ -196,7 +196,7 @@ def test_no_group_holds_more_than_its_size_and_the_bound_covers_it():
     m, B = model(), make_batch(900)
     for ratio in (0.0, 0.5, 0.75, 0.95):
         vis = (~random_mask(900, ratio, 5)).nonzero().squeeze(1)
-        for (o, cu, mx, _), g in zip(m._groups(B, vis), (m.gp, m.gd, m.gp, m.gd)):
+        for (o, cu, mx), g in zip(m._groups(B, vis), (m.gp, m.gd, m.gp, m.gd)):
             L = cu[1:] - cu[:-1]
             assert int(L.max()) <= min(mx, g) and int(L.sum()) == vis.numel()
             assert torch.equal(torch.sort(o).values, torch.arange(vis.numel()))

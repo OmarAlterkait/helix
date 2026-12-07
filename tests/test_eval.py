@@ -110,6 +110,20 @@ def test_a_run_recording_retired_options_still_reads():
     assert "cell_t" in TOK and tokenizer_config(cfg) == PatchConfig(pw=4, pt=2)
 
 
+def test_a_run_recording_a_removed_option_reads_at_its_kept_value_only():
+    """The f3 runs record ``rope_split=False`` (and one ``qk_gain`` / ``shared_mask_draw``): the
+    kept architecture and training-only options read; the removed architecture is refused."""
+    from helix.model.checkpoint import model_config
+    cfg = _config()
+    cfg["model"].update(rope_split=False, wire_rope=True, qk_gain="mup", shared_mask_draw=True)
+    assert not {"rope_split", "wire_rope", "qk_gain", "shared_mask_draw"} & set(model_config(cfg))
+    for k, v in (("rope_split", True), ("wire_rope", False)):
+        bad = _config()
+        bad["model"][k] = v
+        with pytest.raises(ValueError, match=k):
+            model_config(bad)
+
+
 def test_load_run_takes_one_checkpoint_and_finds_its_run(tmp_path):
     raw, _ = _write_run(tmp_path, prefix="module.")                  # a DDP-saved state_dict
     f = tmp_path / "model" / "iter_3.pth"

@@ -145,7 +145,7 @@ def test_plane_frac_mixes_modes_per_step():
 
     # An explicit mode= overrides the policy and skips the draw entirely.
     model = build_fm(dict(SMALL), plane_frac=1.0)
-    assert not whole_plane(model.make_mask(B, mode="random"))
+    assert not whole_plane(model.make_mask(B, mode="block"))
 
 
 # ---- training contracts ------------------------------------------------------------------
@@ -235,7 +235,7 @@ def test_every_trainable_parameter_lands_in_exactly_one_group():
 
 # ------------------------------------------------------- mask reproducibility
 
-@pytest.mark.parametrize("mode", ["random", "block", "plane"])
+@pytest.mark.parametrize("mode", ["block", "plane"])
 def test_the_same_generator_seed_gives_the_same_mask(mode):
     """Reproducibility is the contract; the exact token selection is NOT.
 
@@ -252,16 +252,9 @@ def test_the_same_generator_seed_gives_the_same_mask(mode):
 def test_different_seeds_give_different_masks():
     """The counterpart: a seeded draw must still be a DRAW, not a constant."""
     B = _batch()
-    draws = {make_mask(B, "random", 0.5, 1, torch.Generator().manual_seed(s))
+    draws = {make_mask(B, "block", 0.5, 1, torch.Generator().manual_seed(s))
              .numpy().tobytes() for s in range(6)}
     assert len(draws) > 1, "the mask ignores its generator"
-
-
-def test_random_mode_honours_the_ratio():
-    B = _batch(n=4000)
-    for ratio in (0.25, 0.75):
-        m = make_mask(B, "random", ratio, 1, torch.Generator().manual_seed(3))
-        assert abs(float(m.float().mean()) - ratio) < 0.03
 
 
 def _mixed(inv, m):
@@ -274,7 +267,7 @@ def _mixed(inv, m):
 @pytest.mark.parametrize("scale", [0, 2])
 def test_block_mode_hides_every_band_of_a_block_together(scale):
     """No block is partly hidden: a hidden token never has a visible token of another band in its
-    view's region. Random masking leaves most locations partly hidden."""
+    view's region."""
     from helix.model.fm import block_ids, block_mask
     B = _loc_batch()
     off = torch.tensor([0.3, 0.7])
@@ -282,8 +275,6 @@ def test_block_mode_hides_every_band_of_a_block_together(scale):
     m = block_mask(B, 0.75, scale, off, torch.Generator().manual_seed(1))
     assert _mixed(inv, m) == 0
     assert abs(float(m.float().mean()) - 0.75) <= float(cnt.max()) / (2 * B["n_cells"]) + 1e-9
-    loc, _ = block_ids(B, 0, torch.zeros(2))
-    assert _mixed(loc, make_mask(B, "random", 0.75, 1, torch.Generator().manual_seed(1))) > 500
 
 
 def test_blocks_are_views_regions_and_exist_only_where_tokens_are():
@@ -572,19 +563,18 @@ def _drawn(seed, lo, hi):
     return lo + (hi - lo) * float(torch.rand(1, generator=torch.Generator().manual_seed(seed))[0])
 
 
-@pytest.mark.parametrize("mode", ["random", "block"])
-def test_a_ratio_range_draws_a_share_per_step_within_it(mode):
-    """``mask_ratio=(lo, hi)``: each step hides a share drawn uniformly from [lo, hi] -- in both
-    random and block modes -- and the share varies from step to step."""
+def test_a_ratio_range_draws_a_share_per_step_within_it():
+    """``mask_ratio=(lo, hi)``: each step hides a share drawn uniformly from [lo, hi], and the share
+    varies from step to step."""
     lo, hi = 0.5, 0.95
     B = _loc_batch()
-    model = build_fm(dict(SMALL, mask_mode=mode, mask_ratio=(lo, hi)))
+    model = build_fm(dict(SMALL, mask_mode="block", mask_ratio=(lo, hi)))
     shares = []
     for seed in range(40):
         r = _drawn(seed, lo, hi)
         assert lo <= r <= hi
         share = float(model.make_mask(B, gen=torch.Generator().manual_seed(seed)).float().mean())
-        assert abs(share - r) < (0.03 if mode == "random" else 0.01), (seed, r, share)
+        assert abs(share - r) < 0.01, (seed, r, share)
         shares.append(share)
     assert min(shares) < 0.6 and max(shares) > 0.85, "the share does not span its range"
     assert len({round(s, 4) for s in shares}) > 30
@@ -592,19 +582,20 @@ def test_a_ratio_range_draws_a_share_per_step_within_it(mode):
 
 def test_a_ratio_range_is_reproducible_under_a_fixed_generator():
     B = _loc_batch()
-    for mode in ("random", "block"):
-        draws = {make_mask(B, mode, (0.5, 0.95), 1, torch.Generator().manual_seed(7), block_scales=3)
-                 .numpy().tobytes() for _ in range(5)}
-        assert len(draws) == 1, mode
+    draws = {make_mask(B, "block", (0.5, 0.95), 1, torch.Generator().manual_seed(7), block_scales=3)
+             .numpy().tobytes() for _ in range(5)}
+    assert len(draws) == 1
 
 
-def test_a_fixed_ratio_draws_exactly_as_before():
-    """A number draws nothing extra, so a recorded run's masks (and the evaluator's seeded ones)
-    are unchanged: (r, r) is a different draw sequence, a plain r is the old one."""
+def test_a_fixed_ratio_draws_no_share():
+    """A number draws nothing extra, so the evaluator's seeded masks are its own sequence: the
+    scale, then the offset, then the block order."""
+    from helix.model.fm import block_mask
     B = _loc_batch()
     g = torch.Generator().manual_seed(5)
-    old = torch.rand(B["n_cells"], generator=g) < 0.75
-    assert torch.equal(make_mask(B, "random", 0.75, 1, torch.Generator().manual_seed(5)), old)
+    sc = int(torch.randint(0, 1, (), generator=g))
+    ref = block_mask(B, 0.75, sc, torch.rand(2, generator=g).double(), g)
+    assert torch.equal(make_mask(B, "block", 0.75, 1, torch.Generator().manual_seed(5)), ref)
 
 
 def test_mask_ratio_accepts_a_pair_from_a_config_and_refuses_nonsense():

@@ -25,8 +25,8 @@ from helix.model.loss import cat_head_sparse
 # way every step). block_scales is the largest block of mask_mode="block", in
 # doublings of a location (make_mask).
 #
-# mask_ratio is a number (every random / block step hides that share) or a pair (lo, hi): each
-# random / block step draws its share uniformly from [lo, hi] (make_mask), so the model does not
+# mask_ratio is a number (every block step hides that share) or a pair (lo, hi): each
+# block step draws its share uniformly from [lo, hi] (make_mask), so the model does not
 # learn to expect one hidden share. Plane steps ignore it. The loss is per occupied hidden slot,
 # so a varying share needs no reweighting.
 #
@@ -42,29 +42,9 @@ from helix.model.loss import cat_head_sparse
 # fused_qk runs QK-norm + RoPE as one Triton kernel each way
 # (helix.model.kernels); the same arithmetic to ~1e-5, so it is an
 # implementation choice, not an architecture one. Needs qk_norm and head dim 64.
-#
-# shared_mask_draw draws a step's whole-view coin (plane_frac) and its hidden share (a
-# mask_ratio range) from a generator seeded by the global step (``mask_step``, which FMTrainer
-# sets before every step), so every rank masks the same mode at the same share in a step; which
-# tokens are hidden still differs per rank. Off, each rank draws both itself, and a rank that
-# drew 0.95 waits in the gradient all-reduce for one that drew 0.5 (the straggling measured at
-# 4-8 ranks, 2026-12-03: -18 to -25 % step time with it on). It changes the gradient's
-# statistics (a step's events share a mode and share), so it is opt-in until a quality A/B.
-#
-# qk_gain is how the optimizer treats the QK-norm gains (each block's ``qn`` / ``kn`` weight: one
-# head-dim vector shared by every head): "train" (the default, and every run before it existed) in
-# the no-decay group at the base LR; "mup", in their own group at base_lr / m like a hidden weight;
-# "fixed", not trained (requires_grad off at build, so they stay at their init, 1). They are
-# parameters in every mode, so a checkpoint loads into any of them. Why it exists: in fm_f3_w1024
-# (d1024, muP-transferred LR) the gains of enc.11 and dec.0 / dec.1 grew without bound -- the
-# attention logits' bound sum(gq * gk) / sqrt(hd) to 119 / 40, against d768's 37 / 22 -- while
-# d768's saturated (lr_diag/REPORT.md, 2026-12-04).
-_TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
-                   plane_frac=0.0, block_scales=0, shared_mask_draw=False,
-                   compile_blocks=False, act_ckpt=False, fused_qk=False, qk_gain="train")
-
-#: ``qk_gain`` modes (see above).
-QK_GAIN_MODES = ("train", "mup", "fixed")
+_TRAIN_OPTS = dict(mask_mode="block", mask_ratio=0.75, n_planes=1,
+                   plane_frac=0.0, block_scales=0,
+                   compile_blocks=False, act_ckpt=False, fused_qk=False)
 
 
 # ---- MAE token masking ----------------------------------------------------------------------
@@ -135,12 +115,11 @@ def draw_ratio(ratio, rnd):
 
 
 def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
-    """mode: random | block | plane.
+    """mode: block | plane.
 
-    ``ratio`` is a number or a ``(lo, hi)`` pair, drawn uniformly once per call for the random
-    and block modes (:func:`draw_ratio`).
+    ``ratio`` is a number or a ``(lo, hi)`` pair, drawn uniformly once per call for the block
+    mode (:func:`draw_ratio`).
 
-    * ``random`` -- each token hidden with probability ``ratio``.
     * ``block``  -- ``ratio`` of the tokens, hidden in whole BLOCKS: a view's wire x time region,
       every band's tokens in it together. A block is a :data:`LOCATION` times 2**s on both axes,
       s drawn per call uniformly from 0..``block_scales`` (0: locations only), on a grid at a
@@ -150,24 +129,20 @@ def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
       share of the event's data whatever its blocks hold.
     * ``plane``  -- ``n_planes`` whole views PER VOLUME; every volume punctured (``ratio`` unused).
 
-    Random per-token masking leaves 57% of hidden tokens overlapping, in ticks, a visible token
-    of another band in their patch column -- the same signal at another scale; whole locations
-    leave 18%, at their edges (d1m, 120 events). Frozen along-wire probe, one run each (r1,
-    STATUS): random 0.527, locations 0.573, random without whole-view steps 0.330.
+    Hiding single tokens instead (random masking, removed) left 57% of hidden tokens overlapping,
+    in ticks, a visible token of another band -- the same signal at another scale; whole
+    locations leave 18%, at their edges.
     """
     n = B["n_cells"]; dev = B["plane_id"].device
     own = gen is not None and gen.device.type == dev.type
     rnd = (lambda *s: torch.rand(*s, generator=gen, device=dev)) if own else (lambda *s: torch.rand(*s, device=dev))
-    if mode == "random":
-        r = draw_ratio(ratio, rnd)
-        return rnd(n) < r
     if mode == "block":
         r = draw_ratio(ratio, rnd)
         sc = int(torch.randint(0, int(block_scales) + 1, (), generator=gen if own else None,
                                device=dev if own else "cpu"))
         return block_mask(B, r, sc, rnd(2).double(), gen if own else None)
     if mode != "plane":
-        raise ValueError(f"mask mode must be 'random', 'block' or 'plane', got {mode!r}")
+        raise ValueError(f"mask mode must be 'block' or 'plane', got {mode!r}")
     # Cross-plane: hide whole planes. Puncturing EVERY volume, measured on a real
     # R1 event (gids 0..5 = 2 volumes x 3 views):
     #
@@ -199,10 +174,7 @@ def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
 
 
 class FMModel(nn.Module):
-    """``rope_split=True`` rotates by time AND wire on the plane-order layers but
-    by TIME ONLY on the drift-order ones (whose groups mix planes, and wire_pos
-    is a per-plane axis); False rotates by both everywhere. ``wire_rope=False``
-    rotates by time only, everywhere.
+    """Axial RoPE on (time, wire) in every layer, encoder and decoder.
 
     Attention groups are chunks of the WHOLE event: each layout's order is taken over every
     token, masked ones included, and cut into chunks of ``gp`` (plane orders) / ``gd`` (drift
@@ -228,18 +200,14 @@ class FMModel(nn.Module):
 
     def __init__(self, n_slot, n_band, n_plane, n_bins, d=128, blocks=4, dec_blocks=2,
                  heads=4, ffn_mult=4, lam_t=(8.0, 4336.0), lam_w=(32.0, 2048.0),
-                 mup=False, d_base=128, wire_rope=True, qk_norm=False,
-                 rope_split=False, gp=1024, gd=2048, lin_amp_scale=0.0, slot_band=None):
+                 mup=False, d_base=128, qk_norm=False,
+                 gp=1024, gd=2048, lin_amp_scale=0.0, slot_band=None):
         super().__init__()
         if int(n_bins) <= 0:
             raise ValueError(f"n_bins={n_bins}: the value head is categorical and needs >= 1 bin")
         self.d, self.n_slot, self.heads, self.n_bins = d, n_slot, heads, int(n_bins)
         self.lam_t, self.lam_w = lam_t, lam_w     # per-axis RoPE wavelength band (time / wire)
-        # wire_rope=False: RoPE on TIME ONLY. wire_pos is a PER-PLANE projection axis (non-metric
-        # across planes), so relative wire rotation injects nonsense phase onto cross-plane
-        # attention pairs (the triangulation pairs). Wire identity still enters via FiLM.
-        self.wire_rope = wire_rope
-        self.rope_split, self.gp, self.gd = rope_split, gp, gd
+        self.gp, self.gd = gp, gd
         # Not persistent: the model config states it (a checkpoint from before it existed loads).
         sb = torch.zeros(n_slot, dtype=torch.long) if slot_band is None else torch.as_tensor(slot_band, dtype=torch.long)
         if sb.shape != (n_slot,) or int(sb.min()) < 0 or int(sb.max()) >= n_band:
@@ -337,19 +305,14 @@ class FMModel(nn.Module):
         (lr*wd = base_lr*weight_decay) is width-invariant. weight_decay=None leaves
         per-group wd unset (the optimizer's constructor value applies, LR-coupled)."""
         cats = self._mup_categories()
-        qk_mode = getattr(self, "qk_gain", "train")
-        if qk_mode not in QK_GAIN_MODES:
-            raise ValueError(f"qk_gain={qk_mode!r}: one of {QK_GAIN_MODES}")
         # NO-DECAY group (nanoGPT/timm standard): decay only 2-D weight matrices; exclude
         # all 1-D params (biases, LayerNorm) and tokens from weight decay. The split
         # takes effect only when weight_decay is passed.
-        buckets = {"hidden": [], "decay": [], "nodecay": [], "qk_gain": []}
+        buckets = {"hidden": [], "decay": [], "nodecay": []}
         for n, p in self.named_parameters():
             if not p.requires_grad:
                 continue
-            if qk_mode == "mup" and n.endswith((".qn.weight", ".kn.weight")):
-                buckets["qk_gain"].append(p)                                    # QK-norm gains at base_lr / m
-            elif cats.get(n) == "hidden":
+            if cats.get(n) == "hidden":
                 buckets["hidden"].append(p)                                     # muP-scaled 2-D weights
             elif p.dim() >= 2:
                 buckets["decay"].append(p)                                      # other 2-D weights (heads, embed, film)
@@ -371,11 +334,6 @@ class FMModel(nn.Module):
             if weight_decay is not None:
                 g["weight_decay"] = weight_decay * self.m                       # decouple: lr*wd = base_lr*weight_decay
             groups.append(g)
-        if buckets["qk_gain"]:
-            g = {"params": buckets["qk_gain"], "lr": base_lr / self.m}          # qk_gain="mup"
-            if weight_decay is not None:
-                g["weight_decay"] = 0.0
-            groups.append(g)
         return groups
 
     # ---- encoder / decoder -------------------------------------------------
@@ -392,30 +350,28 @@ class FMModel(nn.Module):
         return True
 
     def _layouts(self, plane, t, wire):
-        """The encoder's distinct (order, group size, wire RoPE on) layouts;
-        block i uses ``layouts[i % 4]``."""
+        """The encoder's distinct (order, group size) layouts; block i uses ``layouts[i % 4]``."""
         bp = plane.double()
         o_pt = torch.argsort(bp * 1e9 + t.double())
         o_pw = torch.argsort(bp * 1e13 + wire.double() * 1e6 + t.double())
         o_t = torch.argsort(t.double()); o_ts = torch.roll(o_t, self.gd // 2)
-        dw = not self.rope_split                                   # drift-layer wire RoPE: off if split
-        cell = [(o_pt, self.gp, True), (o_t, self.gd, dw), (o_pw, self.gp, True), (o_ts, self.gd, dw)]
+        cell = [(o_pt, self.gp), (o_t, self.gd), (o_pw, self.gp), (o_ts, self.gd)]
         return cell[:len(self.enc)]
 
     def _groups(self, B, idx):
         """The encoder's layouts over rows ``idx`` of B (None = all): per layout, (the rows'
-        order, varlen ``cu``, a bound on a group's length, wire RoPE on).
+        order, varlen ``cu``, a bound on a group's length).
 
         Each order is taken over EVERY token of B and cut into chunks of the layout's size; the
         rows keep their places in it, and a chunk none of them is in is a zero-length group (no
         host sync to drop it)."""
         N = B["plane_id"].shape[0]
         T, out = (N if idx is None else idx.numel()), []
-        for o, g, uw in self._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
+        for o, g in self._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
             r = _inverse(o) if idx is None else _inverse(o)[idx]   # each row's place in the event's order
             cnt = torch.bincount(r // g, minlength=(N + g - 1) // g)
             cu = torch.cat([cnt.new_zeros(1), torch.cumsum(cnt, 0)]).to(torch.int32)
-            out.append((o if idx is None else torch.argsort(r), cu, min(g, T), uw))
+            out.append((o if idx is None else torch.argsort(r), cu, min(g, T)))
         return out
 
     def _emb(self, B, idx=None):
@@ -431,10 +387,9 @@ class FMModel(nn.Module):
         return g * x + b + self.band_emb(band) + self.plane_emb(plane)
 
     def _angles(self, B):
-        """RoPE angles (time, wire) per token; wire is None when ``wire_rope`` is off."""
+        """RoPE angles (time, wire) per token."""
         hd = self.d // self.heads
-        return (rope_angles(B["t_phys"], hd, *self.lam_t),
-                rope_angles(B["wire_pos"], hd, *self.lam_w) if self.wire_rope else None)
+        return rope_angles(B["t_phys"], hd, *self.lam_t), rope_angles(B["wire_pos"], hd, *self.lam_w)
 
     def _encode(self, B, idx, at, aw, layers=()):
         """The encoder over rows ``idx`` of B (None = all) -> (x, {layer: x}),
@@ -442,8 +397,8 @@ class FMModel(nn.Module):
         stream is fp32 (the weights' dtype), whatever autocast made of the embedding."""
         x = self._emb(B, idx).to(self.embed.weight.dtype)
         lay = []
-        for o, cu, mx, uw in self._groups(B, idx):
-            cos, sin = rope_tables(at[o], aw[o] if (uw and aw is not None) else None, x.dtype)
+        for o, cu, mx in self._groups(B, idx):
+            cos, sin = rope_tables(at[o], aw[o], x.dtype)
             lay.append((o, _inverse(o), cu, mx, cos, sin))
         if not lay:
             return x, {}
@@ -470,11 +425,7 @@ class FMModel(nn.Module):
         time falls in, so a hidden view's queries meet the keys of their own time whatever is
         hidden. A chunk with queries and no keys (only at extreme masking) is merged into the
         nearest earlier chunk that has keys (the first one, if none is earlier). Query and key
-        groups are uneven and may be empty; the varlen ``cu`` boundaries carry both.
-
-        ``rope_split`` does not reach the decoder: it keeps the wire rotation,
-        since it needs the wire address to know which wire it reconstructs
-        (dropping it froze reconstruction, var_expl ~2%)."""
+        groups are uneven and may be empty; the varlen ``cu`` boundaries carry both."""
         (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
         qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
         ta = torch.sort(t_all.double()).values
@@ -487,8 +438,8 @@ class FMModel(nn.Module):
         cuk = torch.cat([ck.new_zeros(1), torch.cumsum(ck, 0)]).to(torch.int32)
         cuq = torch.cat([cq.new_zeros(1), torch.cumsum(cq, 0)]).to(torch.int32)
         mq, mk = torch.stack([cq.max(), ck.max()]).tolist()
-        qcos, qsin = rope_tables(qat[oq], None if qaw is None else qaw[oq], qm.dtype)
-        kcos, ksin = rope_tables(kat[okv], None if kaw is None else kaw[okv], xv.dtype)
+        qcos, qsin = rope_tables(qat[oq], qaw[oq], qm.dtype)
+        kcos, ksin = rope_tables(kat[okv], kaw[okv], xv.dtype)
         cross_blk, fused = _ckpt(_blocks(self)[1], self), self._fused()
         qp, kvp = _permute(qm, oq), _permute(xv, okv)
         for blk in self.dec:
@@ -518,8 +469,7 @@ class FMModel(nn.Module):
         n_vis = int((~tok_mask).sum())
         order = torch.argsort(tok_mask.to(torch.uint8), stable=True)
         vis_idx, mask_idx = order[:n_vis], order[n_vis:]
-        rows = lambda a, i: None if a is None else a[i]
-        atv, awv = at[vis_idx], rows(aw, vis_idx)
+        atv, awv = at[vis_idx], aw[vis_idx]
         xv, _ = self._encode(B, vis_idx, atv, awv)
 
         # the mask queries carry the (known) position and response conditioning
@@ -527,7 +477,7 @@ class FMModel(nn.Module):
         g, b = self.film(band, plane, B["wirefeat"][mask_idx])
         qm = g * self.mask_tok.expand(mask_idx.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
-        qm = self._decode(qm, xv, (B["t_phys"][mask_idx], at[mask_idx], rows(aw, mask_idx)),
+        qm = self._decode(qm, xv, (B["t_phys"][mask_idx], at[mask_idx], aw[mask_idx]),
                           (B["t_phys"][vis_idx], atv, awv), B["t_phys"])
         if masked_only:
             return self.dec_norm(qm), mask_idx
@@ -602,23 +552,7 @@ class FMModel(nn.Module):
 
         An explicit ``mode=`` overrides the policy and skips the draw, so callers
         that want one specific mode (evaluation, tests) are unaffected.
-
-        With ``shared_mask_draw`` and a ``mask_step`` set (FMTrainer sets it every step) and no
-        ``gen``, the mode and the share are drawn from the step's own generator, identically on
-        every rank; without a ``mask_step`` (outside training) it draws as when off.
         """
-        step = getattr(self, "mask_step", None)
-        if self.shared_mask_draw and gen is None and step is not None:
-            # The step's mode and share from a CPU generator seeded by the global step: the
-            # same on every rank. The positions below use the rank's own RNG (gen=None).
-            g = torch.Generator().manual_seed(1000003 * (int(step) + 1))
-            m = self.mask_mode if mode is None else mode
-            if mode is None and float(torch.rand((), generator=g)) < self.plane_frac:
-                m = "plane"
-            r = draw_ratio(self.mask_ratio if ratio is None else ratio,
-                           lambda *s: torch.rand(*s, generator=g))
-            return make_mask(B, m, r, self.n_planes if n_planes is None else n_planes,
-                             block_scales=self.block_scales)
         m = self.mask_mode if mode is None else mode
         if mode is None and self.plane_frac > 0:
             # torch, not numpy's global RNG: the draw stays on the batch's device
@@ -703,12 +637,4 @@ def build_fm(cfg=None, **kw):
     model = FMModel(**opts)
     for k, v in train.items():
         setattr(model, k, v)
-    if model.qk_gain not in QK_GAIN_MODES:
-        raise ValueError(f"qk_gain={model.qk_gain!r}: one of {QK_GAIN_MODES}")
-    if model.qk_gain == "fixed":
-        # At build, before DDP registers which parameters take gradients.
-        for blk in list(model.enc) + list(model.dec):
-            for nm in (blk.qn, blk.kn):
-                if nm is not None:
-                    nm.weight.requires_grad_(False)
     return model

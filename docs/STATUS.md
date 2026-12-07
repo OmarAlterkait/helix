@@ -42,6 +42,23 @@ Frozen references (removed probes, d4a8301 windows): frozen presence 0.34 / 0.10
 
 uprobe (frozen, along-wire R^2): `fm_cooldown` 0.534; NERSC arms 0.445 (2.2e-3) < 0.483 (3.1e-3) < 0.489 / 0.505 (4.4e-3). The fine-tune agrees in direction but cannot resolve it, so uprobe stays as a non-ranking diagnostic of 3D information. The NERSC pipeline reproduces `fm_cooldown` (paired frozen difference -0.005, not significant).
 
+## Removed FM options (2026-12-07)
+
+Removed by decision; the runs that used them stay under the tag `f3-grid-2026-12`.
+
+- `qk_gain` (how the optimizer treats the QK-norm gains; kept: trained at the base LR, "train").
+  The one test, `fm_f3_w1024_qkmup` (gains at base_lr / m) against `fm_f3_w1024`, 3 epochs of
+  5,934 steps, no cooldown and no held-out score: the gains stayed bounded (enc.11 at the end
+  18.3 vs 56.3, `f3train/lr_diag/out/gains_qkmup.json`), and the mean logged training loss over
+  epoch 3 was 6.021 vs 6.103 (epochs 1 / 2: 6.533 / 6.311 vs 6.515 / 6.320). A training-loss
+  difference at one seed, unconfirmed on held-out nats: the runaway it addresses is the d1024
+  stall at LR 4.4e-3, and the recipe's 3.11e-3 sits below it.
+- `shared_mask_draw` (one masking draw per step for every rank): worse, held-out block75 / view
+  5.367 / 4.675 vs control 5.353 / 4.632.
+- `mask_mode="random"`; the default is `"block"`.
+- `rope_split` / `wire_rope`: RoPE by time and wire in every layer. Every f3 run recorded
+  `rope_split=False`; a run recording the removed value is refused on read.
+
 ## Standing decisions
 
 | # | decision | why | would overturn it |

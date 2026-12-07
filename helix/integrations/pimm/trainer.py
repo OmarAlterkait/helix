@@ -161,15 +161,6 @@ class FMTrainer(Trainer):
             self.logger.info(f"resume-state save every {float(minutes):g} min (model/last)")
         return super().register_hooks(hooks)
 
-    def before_step(self):
-        """Tell the model the global step: its ``shared_mask_draw`` seeds the step's masking
-        draw with it (helix.model.fm ``make_mask``)."""
-        core = unwrap_model(self.model)
-        if hasattr(core, "shared_mask_draw"):
-            core.mask_step = (self.epoch * int(self.comm_info.get("iter_per_epoch", 0))
-                              + int(self.comm_info.get("iter", 0)))
-        return super().before_step()
-
     def _total_steps(self):
         """The run's optimizer steps: pimm's own ``iters_per_epoch * epoch``."""
         per_epoch = getattr(self, "_iters_per_epoch", None)

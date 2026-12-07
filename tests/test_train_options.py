@@ -1,5 +1,5 @@
 """Training-step options (2026-12-03 profile and hyperparameter review): the K-bin heads' gather,
-the shared per-step mask draw, batch-dependent optimizer scaling (``batch_scaling="sde"``), no
+batch-dependent optimizer scaling (``batch_scaling="sde"``), no
 GradScaler under bf16, and the timed resume-state save."""
 import importlib.util
 import logging
@@ -10,7 +10,6 @@ torch = pytest.importorskip("torch")
 import torch.nn.functional as F                                      # noqa: E402
 
 from helix.model import build_fm                                      # noqa: E402
-from helix.model import fm as fm_mod                                  # noqa: E402
 from helix.model import schedule as cadence                           # noqa: E402
 from helix.model.loss import bucketize_bins, cat_head_sparse          # noqa: E402
 from test_model import SMALL, _loc_batch, binned, make_batch          # noqa: E402
@@ -103,89 +102,7 @@ def test_index_select_gather_matches_advanced_indexing_under_bf16_on_gpu():
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
 
 
-# ---- 2. the shared mask draw -------------------------------------------------------------
-
-def _record_draws(monkeypatch):
-    """Capture the (mode, ratio) every make_mask call masks with."""
-    seen = []
-    real = fm_mod.make_mask
-
-    def spy(B, mode, ratio, n_planes, gen=None, block_scales=0):
-        seen.append((mode, ratio))
-        return real(B, mode, ratio, n_planes, gen=gen, block_scales=block_scales)
-    monkeypatch.setattr(fm_mod, "make_mask", spy)
-    return seen
-
-
-def _ms_model(**over):
-    return build_fm(dict(SMALL, mask_mode="block", block_scales=3, plane_frac=0.3,
-                         mask_ratio=(0.5, 0.95), **over))
-
-
-def test_shared_draw_gives_every_rank_the_same_mode_and_share(monkeypatch):
-    """Four simulated ranks (their own torch seeds) at one global step: one mode, one share;
-    which tokens are hidden still differs per rank."""
-    seen = _record_draws(monkeypatch)
-    B = _loc_batch()
-    model = _ms_model(shared_mask_draw=True)
-    modes = set()
-    for step in range(30):
-        model.mask_step = step
-        seen.clear()
-        masks = []
-        for rank in range(4):
-            torch.manual_seed(1000 + 17 * rank + step)
-            masks.append(model.make_mask(B))
-        assert len(set(seen)) == 1, (step, seen)
-        mode, ratio = seen[0]
-        modes.add(mode)
-        if mode != "plane":
-            assert 0.5 <= ratio <= 0.95
-            assert len({m.numpy().tobytes() for m in masks}) > 1, "positions must stay per rank"
-    assert modes == {"plane", "block"}, "the whole-view coin is still drawn"
-    shares = set()
-    for step in range(30):
-        model.mask_step = step
-        seen.clear()
-        model.make_mask(B)
-        shares.add(round(seen[0][1], 6))
-    assert len(shares) > 10, "the share varies from step to step"
-
-
-def test_shared_draw_off_is_the_per_rank_draw(monkeypatch):
-    """Off (the default), ``mask_step`` is ignored: each rank draws its own mode and share from
-    its own RNG, exactly the masks of a model without the option."""
-    seen = _record_draws(monkeypatch)
-    B = _loc_batch()
-    off, plain = _ms_model(), _ms_model()
-    assert off.shared_mask_draw is False
-    off.mask_step = 7
-    draws = set()
-    for rank in range(8):
-        torch.manual_seed(1000 + 17 * rank)
-        a = off.make_mask(B)
-        torch.manual_seed(1000 + 17 * rank)
-        b = plain.make_mask(B)
-        assert torch.equal(a, b)
-        draws.add((seen[-1][0], round(float(a.float().mean()), 2)))   # (mode, hidden share)
-    assert len(draws) > 2, f"ranks draw their own mode and share when the option is off: {draws}"
-
-
-def test_shared_draw_without_a_step_or_with_a_generator_draws_as_before():
-    """Outside training (no ``mask_step``) or with an explicit generator (the evaluator), the
-    option changes nothing."""
-    B = _loc_batch()
-    on, off = _ms_model(shared_mask_draw=True), _ms_model()
-    torch.manual_seed(5); a = on.make_mask(B)
-    torch.manual_seed(5); b = off.make_mask(B)
-    assert torch.equal(a, b)
-    on.mask_step = 3
-    a = on.make_mask(B, gen=torch.Generator().manual_seed(9))
-    b = off.make_mask(B, gen=torch.Generator().manual_seed(9))
-    assert torch.equal(a, b)
-
-
-# ---- 3. batch_scaling="sde" --------------------------------------------------------------
+# ---- 2. batch_scaling="sde" --------------------------------------------------------------
 
 def test_sde_rule_is_the_identity_at_the_reference_batch():
     assert cadence.sde_adamw((0.9, 0.95), 1e-8, 0.05, 1.0) == ((0.9, 0.95), 1e-8, 0.05)
@@ -311,7 +228,7 @@ def test_an_unknown_batch_scaling_is_refused(monkeypatch):
         _stub_trainer(4, monkeypatch, batch_scaling="linear").build_optimizer()
 
 
-# ---- 5. no GradScaler under bf16 ---------------------------------------------------------
+# ---- 3. no GradScaler under bf16 ---------------------------------------------------------
 
 @needs_pimm
 def test_bf16_builds_a_disabled_scaler_whose_state_loads_over_an_old_one(monkeypatch):
@@ -433,12 +350,3 @@ def test_save_every_minutes_adds_the_timed_saver_after_the_saver(monkeypatch):
             assert timed == [] and len(t.hooks) == 4
         else:
             assert timed == [want] and t.hooks[want].minutes == 15.0
-
-
-@needs_pimm
-def test_the_trainer_tells_the_model_the_global_step(monkeypatch):
-    t = _stub_trainer(1, monkeypatch)
-    t.hooks, t._trace_hooks, t.epoch = [], False, 2
-    t.comm_info = {"iter": 5, "iter_per_epoch": 100}
-    t.before_step()
-    assert t.model.mask_step == 205

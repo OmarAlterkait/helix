@@ -45,16 +45,9 @@ def rope_angles(pos, dim, lam_min=2.0, lam_max=10000.0):
 def rope_tables(ang_t, ang_w, dtype=None):
     """-> (cos, sin), each ``(T, 1, hd/2)``: the time half, then the wire half.
 
-    Built once per token layout rather than inside every block. ``ang_w=None``
-    leaves the wire half unrotated (cos 1, sin 0) rather than reallocating it to
-    time -- a known defect (REVIEW_FIELD §1.3 at git tag archive-2026-11; docs/STATUS.md), kept because changing it
-    changes the model."""
-    if ang_w is None:
-        c = torch.cat([torch.cos(ang_t), torch.ones_like(ang_t)], -1)
-        s = torch.cat([torch.sin(ang_t), torch.zeros_like(ang_t)], -1)
-    else:
-        c = torch.cat([torch.cos(ang_t), torch.cos(ang_w)], -1)
-        s = torch.cat([torch.sin(ang_t), torch.sin(ang_w)], -1)
+    Built once per token layout rather than inside every block."""
+    c = torch.cat([torch.cos(ang_t), torch.cos(ang_w)], -1)
+    s = torch.cat([torch.sin(ang_t), torch.sin(ang_w)], -1)
     if dtype is not None:
         c, s = c.to(dtype), s.to(dtype)
     return c[:, None, :].contiguous(), s[:, None, :].contiguous()

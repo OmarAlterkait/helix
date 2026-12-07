@@ -77,8 +77,7 @@ def _rope_ref(x, ang_t, ang_w):
         v2 = torch.stack([-v[..., 1::2], v[..., 0::2]], -1).reshape_as(v)
         return v * c + v2 * s
     xt = rot(x[..., :h2], ang_t)
-    xw = rot(x[..., h2:], ang_w) if ang_w is not None else x[..., h2:]
-    return torch.cat([xt, xw], -1)
+    return torch.cat([xt, rot(x[..., h2:], ang_w)], -1)
 
 
 def _attn_groups(q, k, v, qgroups, kgroups):
@@ -122,7 +121,7 @@ def _sched(m, plane, t, wire):
 def _angles_ref(m, B, sel):
     hd = m.d // m.heads
     at = rope_angles(B["t_phys"][sel], hd, *m.lam_t)
-    aw = rope_angles(B["wire_pos"][sel], hd, *m.lam_w) if m.wire_rope else None
+    aw = rope_angles(B["wire_pos"][sel], hd, *m.lam_w)
     return at, aw
 
 
@@ -130,9 +129,9 @@ def _encode_ref(m, B, sel, layers=()):
     at, aw = _angles_ref(m, B, sel)
     x = m._emb(B, None if isinstance(sel, slice) else sel)
     out = {}
-    for i, (blk, (o, g, uw)) in enumerate(
+    for i, (blk, (o, g)) in enumerate(
             zip(m.enc, _sched(m, B["plane_id"][sel], B["t_phys"][sel], B["wire_pos"][sel])), 1):
-        x = _self_ref(blk, x, at, aw if uw else None, o, g)
+        x = _self_ref(blk, x, at, aw, o, g)
         if i in layers:
             out[i] = x
     return x, out
@@ -140,12 +139,11 @@ def _encode_ref(m, B, sel, layers=()):
 
 # ------------------------------------------------------------------ RoPE
 
-@pytest.mark.parametrize("wire", [True, False])
-def test_rope_tables_are_the_strided_formula_exactly(wire):
+def test_rope_tables_are_the_strided_formula_exactly():
     g = torch.Generator().manual_seed(1)
     x = torch.randn(50, 4, 16, generator=g)
     at = rope_angles(torch.randn(50, generator=g) * 500, 16)
-    aw = rope_angles(torch.rand(50, generator=g) * 1900, 16) if wire else None
+    aw = rope_angles(torch.rand(50, generator=g) * 1900, 16)
     assert torch.equal(apply_rope_tables(x, *rope_tables(at, aw)), _rope_ref(x, at, aw))
 
 
@@ -153,8 +151,6 @@ def test_rope_tables_are_the_strided_formula_exactly(wire):
 
 CASES = {
     "default": {},
-    "rope_split": dict(rope_split=True),
-    "no_wire_rope": dict(wire_rope=False),
     "6_blocks_wrap": dict(blocks=6),       # layouts cycle: block 4 follows block 3
     "2_blocks": dict(blocks=2),            # fewer blocks than layouts
     "qk_norm": dict(qk_norm=True),
@@ -232,7 +228,8 @@ def test_fm_keys_names_every_option_build_fm_consumes():
     """The training entry point validates config keys against this set."""
     from helix.model.fm import fm_keys
     k = fm_keys()
-    assert {"compile_blocks", "gp", "gd", "rope_split", "wire_rope", "d", "mask_ratio"} <= k
+    assert {"compile_blocks", "gp", "gd", "d", "mask_ratio"} <= k
+    assert not ({"rope_split", "wire_rope", "qk_gain", "shared_mask_draw"} & k)
     assert not ({"self", "args", "kw", "fast_path"} & k)
 
 

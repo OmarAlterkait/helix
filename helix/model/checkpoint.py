@@ -74,9 +74,27 @@ def run_dir(path):
 #: its charge term's weight (``charge_weight``), training-only, now the plain cross-entropy; the
 #: attention grouping (``groups``), only ever recorded as ``"event"``, the one grouping there is;
 #: whole-location masking mixed per step (``loc_frac``) and its length (``loc_ticks``),
-#: training-only, now ``mask_mode="block"``. (A run's data options, e.g. ``DenoiseBlocks``'
-#: retired ``n_charged``, are never rebuilt when reading it: only its CoeffTokenize is read.)
-RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "charge_weight", "groups", "loc_frac", "loc_ticks")
+#: training-only, now ``mask_mode="block"``; the optimizer's treatment of the QK-norm gains
+#: (``qk_gain``) and one masking draw per step shared by every rank (``shared_mask_draw``), both
+#: training-only. (A run's data options, e.g. ``DenoiseBlocks``' retired ``n_charged``, are never
+#: rebuilt when reading it: only its CoeffTokenize is read.)
+RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "charge_weight", "groups", "loc_frac",
+                      "loc_ticks", "qk_gain", "shared_mask_draw")
+
+#: Architecture options removed at the one value the model keeps: a run recording that value reads
+#: (the option is dropped), any other value is refused -- its weights compute something else.
+#: RoPE by time AND wire in every layer (``rope_split=False``, ``wire_rope=True``).
+RETIRED_ARCH = dict(rope_split=False, wire_rope=True)
+
+
+def _drop_retired(m):
+    """``m`` without :data:`RETIRED_TRAIN_OPTS` and :data:`RETIRED_ARCH`; refuses an architecture
+    the model no longer builds."""
+    for k, keep in RETIRED_ARCH.items():
+        if k in m and m[k] != keep:
+            raise ValueError(f"a run with {k}={m[k]!r}: that option was removed, only {k}={keep!r} "
+                             f"builds (RoPE by time and wire in every layer)")
+    return {k: v for k, v in m.items() if k not in RETIRED_TRAIN_OPTS and k not in RETIRED_ARCH}
 
 
 def model_config(config):
@@ -84,10 +102,9 @@ def model_config(config):
     selector, the bins table (the bins ride in the weights) and the warm start ``init`` (where
     training STARTED; reloading it would read a second run, whose weights are overwritten
     anyway), and without compilation (how the run executed, not what it learned). A run may
-    record a training option since removed (:data:`RETIRED_TRAIN_OPTS`); it never changed the
-    model outside training, so it is dropped."""
-    arch = {k: v for k, v in dict(config["model"]).items()
-            if k not in ("type", "bins", "init") + RETIRED_TRAIN_OPTS}
+    record an option since removed (:data:`RETIRED_TRAIN_OPTS`, :data:`RETIRED_ARCH`)."""
+    arch = {k: v for k, v in _drop_retired(dict(config["model"])).items()
+            if k not in ("type", "bins", "init")}
     arch["compile_blocks"] = False
     for k, v in arch.items():
         if isinstance(v, list):                      # JSON has no tuple
@@ -124,7 +141,7 @@ def build_model(config):
         if dist != "cat":
             raise ValueError(f"a denoiser run with the {dist!r} charge head: that head was removed, "
                              f"only the categorical head ('cat') builds")
-        kw = {k: v for k, v in m.items() if k not in ("type", "fm", "cond_charge") + RETIRED_TRAIN_OPTS}
+        kw = {k: v for k, v in _drop_retired(m).items() if k not in ("type", "fm", "cond_charge")}
         return build_denoise(m["fm"], **dict(kw, pretrained=False, compile_blocks=False))
     from helix.model import build_fm
     return build_fm(model_config(config))
