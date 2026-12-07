@@ -79,6 +79,17 @@ def test_the_bundled_geometry_is_pimm_datas():
     assert hashlib.md5(open(a, "rb").read()).hexdigest() == hashlib.md5(open(b, "rb").read()).hexdigest()
 
 
+@pytest.mark.parametrize("rel", ["noise.py", "data/noise_spectrum.npz"])
+def test_the_noise_model_is_pimm_datas(rel):
+    """The noise model ships twice: helix builds its corpus with it (no pimm-data there), and
+    pimm-data's AddNoise/Digitize add it at load time. One model, so the copies are identical."""
+    pytest.importorskip("torch")
+    pd_noise = pytest.importorskip("pimm_data.noise")
+    from helix.tpc import noise
+    a, b = (os.path.join(os.path.dirname(m.__file__), rel) for m in (noise, pd_noise))
+    assert hashlib.md5(open(a, "rb").read()).hexdigest() == hashlib.md5(open(b, "rb").read()).hexdigest()
+
+
 # ---- pretraining never names the simulation truth ----------------------------------------
 
 #: Supervised on the simulation truth by design.

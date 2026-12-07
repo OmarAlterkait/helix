@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -241,7 +241,7 @@ requires-dist = [
     { name = "h5py", specifier = ">=3.8" },
     { name = "hdf5plugin", marker = "extra == 'probe'", specifier = ">=4.0" },
     { name = "numpy", specifier = ">=1.24" },
-    { name = "pimm-data", marker = "extra == 'pimm'", git = "https://github.com/OmarAlterkait/pimm-data?rev=2b20573ca14f1d06bcc40df8ee8c4e38b13fd94a" },
+    { name = "pimm-data", marker = "extra == 'pimm'", git = "https://github.com/OmarAlterkait/pimm-data?rev=f2cda54fda838f609c8786ef17916845e5170f25" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pywavelets", specifier = ">=1.4" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -781,8 +781,8 @@ wheels = [
 
 [[package]]
 name = "pimm-data"
-version = "0.4.0"
-source = { git = "https://github.com/OmarAlterkait/pimm-data?rev=2b20573ca14f1d06bcc40df8ee8c4e38b13fd94a#2b20573ca14f1d06bcc40df8ee8c4e38b13fd94a" }
+version = "0.6.0"
+source = { git = "https://github.com/OmarAlterkait/pimm-data?rev=f2cda54fda838f609c8786ef17916845e5170f25#f2cda54fda838f609c8786ef17916845e5170f25" }
 dependencies = [
     { name = "h5py" },
     { name = "hdf5plugin" },

@@ -325,7 +325,7 @@ runtime. `container/install.sh` is the one image recipe (`helix-train.def`, `Doc
 
 | | S3DF (`s3df.yaml`) | NERSC (`nersc.yaml`) |
 |---|---|---|
-| container | apptainer `helix-train.sif` | shifter `helix-nersc@sha256:8a4fbb6f...` (by digest); podman-hpc interactive |
+| container | apptainer `helix-train.sif` | shifter `helix-nersc@sha256:60d017b6...` (by digest); podman-hpc interactive |
 | train | `mli:cider-ml`, ampere, QOS normal; pimm not pinned | `m5238_g`, `-C gpu`, QOS preempt (2 h `time_min`); pimm pinned |
 | eval | ampere, 1 GPU, 32 cores, 64 GB | QOS shared, 2 GPUs' share (64 cores, 112 GB) |
 | corpus | `mli:default`, turing, preemptable, `--requeue` | `m5238_g`, `-C gpu`, QOS shared |

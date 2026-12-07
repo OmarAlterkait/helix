@@ -34,7 +34,7 @@ roots:
   # A detached worktree of pimm-private at the pinned commit (scheduler.train.pimm_rev): training
   # runs the pimm that was tested, not whatever branch the development checkout is on. A new pin
   # is a NEW worktree (pimm-pin3, ...): runs in flight reference the old one by path.
-  HELIX_PIMM_ROOT:     $HOME/nu/pimm-pin2
+  HELIX_PIMM_ROOT:     $HOME/nu/pimm-pin3
   # Everything transient, in one place, on Lustre (purged on inactivity; all of it rebuildable):
   #   launcher-venv/   the submitting host's venv (scripts/make_host_env.sh; submit.sh's default)
   #   trees/run-<sha>  frozen helix trees a chain trains from: git worktree add --detach (RUNBOOK §6)
@@ -80,9 +80,9 @@ container:
   # digest reference as it is -- `shifterimg pull`, `shifter --image=`, `#SBATCH --image=`,
   # `podman-hpc pull/run` -- and shifter's image id IS the digest, so `shifterimg images` shows
   # what ran. The digest reaches provenance.json as HELIX_CONTAINER_IMAGE.
-  # Built by .github/workflows/docker.yml from 395c9d6 (fix-infra): no jax. To move it: push,
+  # Built by .github/workflows/docker.yml from cc2b487 (pimm-data f2cda54). To move it: push,
   # read the digest from the workflow (or GHCR), `shifterimg pull` and `podman-hpc pull` it.
-  image: ghcr.io/omaralterkait/helix-nersc@sha256:8a4fbb6f8593808575069ca454b037505314baf4b49bd0c5f9c72a0aa9cbdaff
+  image: ghcr.io/omaralterkait/helix-nersc@sha256:60d017b6c4455475789b6f667ecebf434d733b5f60319020a91b673f78888ef3
   python: /opt/pimm/.venv/bin/python
   # shifter needs no -B: NERSC mounts $HOME, $CFS and $SCRATCH into every image.
   binds: []
@@ -132,10 +132,10 @@ scheduler:
     # is at $HELIX_ARCHIVE/pimm-helix-min.bundle), 39512a9 plus only what helix needs -- the
     # launch preflight without custom imports, external configs by absolute path, and the
     # interactive chain driver (python -m pimm.cli, the submit environment, state in
-    # submit.folder). scripts/submit.sh refuses another HEAD or a dirty checkout at
-    # HELIX_PIMM_ROOT; HELIX_PIMM_UNPINNED=1 overrides. Move it with a NEW detached worktree
+    # submit.folder), and pimm-data pinned to f2cda54. scripts/submit.sh refuses another HEAD or a
+    # dirty checkout at HELIX_PIMM_ROOT; HELIX_PIMM_UNPINNED=1 overrides. Move it with a NEW detached worktree
     # (git -C <pimm-private> worktree add --detach <path> <sha>) and both lines, together.
-    pimm_rev: a7ee1c269007f0f2abc436eb4c5e895fb704f2ba
+    pimm_rev: 81192dcb1c48bb6b0acfbe128cd0f4b1fec93b30
     # NERSC runs PreemptMode=REQUEUE (scontrol show config), the OPPOSITE of
     # S3DF's CANCEL. So a preempted job comes back: submitit requeues the
     # chain (pimm submit) under the same job id. GraceTime on preempt/gpu_preempt is 60s -- below pimm's default

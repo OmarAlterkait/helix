@@ -322,8 +322,8 @@ jobs:
           from pimm_data.transform import TRANSFORMS
           names = set(TRANSFORMS.module_dict)
           assert "Densify" in names, "pimm_data lost Densify"
-          for gone in ("AddNoise", "Digitize"):
-              assert gone not in names, f"pimm_data still registers {gone}: lockstep violated"
+          for need in ("AddNoise", "Digitize"):   # the noise model, pimm-data #14
+              assert need in names, f"pimm_data lacks {need}: older than the pinned revision"
           print(f"OK: h5py {h5py.__version__} (MPI), mpi4py {mpi4py.__version__}, "
                 f"pimm_data {pimm_data.__version__}, pywt {pywt.__version__}, "
                 f"torch {torch.__version__}")

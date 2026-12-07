@@ -420,10 +420,10 @@ class CoeffTPCDataset(ShardEventDataset):
             raise ValueError("modalities must include 'coeff': 'cells' is checked against the coeff event's "
                              "identity, so load it with 'coeff'")
         self._dataset_name = dataset_name
-        # Strict, unlike the other datasets: the corpus is built by hundreds of independent jobs, and
-        # a cells shard short of its coeff shard would otherwise ALIGN quietly on what it found --
-        # a silently shorter corpus.
-        self._strict_lengths = True
+        # Strict: the corpus is built by hundreds of independent jobs, and a cells shard short of its
+        # coeff shard would otherwise ALIGN quietly on what it found -- a silently shorter corpus.
+        # (pimm-data >= 0.6 is strict by default; this states it.)
+        self._allow_partial = False
         self._source_data_root = data_root
         self._source_split = split
 

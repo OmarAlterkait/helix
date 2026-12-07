@@ -39,7 +39,7 @@ LABEL helix.purpose="corpus building and FM training in one image" \
 
 # helix itself is NOT baked in: it comes from a bound checkout on PYTHONPATH,
 # the same way the pimm base treats pimm. pimm-data IS baked, by pinned revision,
-# because the AddNoise/Digitize registration is lockstep and an environment that
+# because helix and pimm-data share the noise model (tests/test_boundary.py) and an environment that
 # resolves two copies is the failure this image exists to prevent.
 WORKDIR /work
 CMD ["bash"]
