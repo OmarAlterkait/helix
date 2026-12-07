@@ -28,10 +28,12 @@ pooled difference carried by one view shows (``same_sign``).
 re-scores dumps with the current window numbers -- an arm's seeds averaged, seeds then events
 resampled -- so a past evaluation reads in today's definitions without a GPU.
 
-    python -m helix.eval subcell --fine FINE_RUN --coarse COARSE_RUN [--coarse-grid 2x16] --out s.json
+    python -m helix.eval heldout FM_RUN [FM_RUN ...] --out h.json
+    python -m helix.eval card {extract,fit,uprobe,assemble} [FM_RUN] --work DIR [...]
+    python -m helix.eval pairs CARD_A.work CARD_B.work [--out d.json]
 
-scores how a fine-grid denoiser shares each bright coarse cell's charge over its sub-cells,
-against the even spread of a coarse-grid run (helix.eval.denoise.SubCell)."""
+score FM checkpoints: held-out nats over the noise floor (helix.eval.heldout), one stage of the
+probe card (helix.eval.card; scripts/card.sh runs them all), and two cards' paired differences."""
 
 from __future__ import annotations
 
@@ -181,43 +183,81 @@ def _write(res, out):
     os.replace(tmp, out)
 
 
-def subcell(argv):
-    """The sub-cell charge score (helix.eval.denoise.SubCell) of a fine-grid denoiser run against
-    the even spread of a coarse-grid one, on the fine run's probe events and fine truth."""
-    import helix.eval as E
+def heldout(argv):
+    """Held-out nats of FM checkpoints on the same events and masks (helix.eval.heldout)."""
+    from helix.eval.heldout import N_EVENTS, evaluate_heldout
 
-    ap = argparse.ArgumentParser(prog="python -m helix.eval subcell", description=subcell.__doc__)
-    ap.add_argument("--fine", required=True, help="the fine-grid denoiser run (its corpus holds the fine truth)")
-    ap.add_argument("--coarse", required=True, help="the coarse-grid denoiser run")
-    ap.add_argument("--coarse-grid", default="2x16", help="the grid --coarse was trained on")
-    ap.add_argument("--corpus", default=None, help="the fine run's corpus root at this site")
-    ap.add_argument("--fm", default=None, help="the runs' FM run at this site")
-    ap.add_argument("--max-events", type=int, default=None)
-    ap.add_argument("--bright-q", type=float, default=None, help="a bright parent's truth charge, e- (default BRIGHT_Q)")
-    ap.add_argument("--presence-q", type=float, default=25.0)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--boot", type=int, default=200)
-    ap.add_argument("--level", type=float, default=0.95)
+    ap = argparse.ArgumentParser(prog="python -m helix.eval heldout", description=heldout.__doc__)
+    ap.add_argument("runs", nargs="+", help="FM run directories or weight files (model/iter_N.pth)")
+    ap.add_argument("--events", type=int, default=N_EVENTS, help="the first N probe events (the floor is for 60)")
+    ap.add_argument("--corpus", default=None, help="the runs' corpus at this site")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    res = E.evaluate_subcell(a.fine, a.coarse, coarse_grid=a.coarse_grid, corpus=a.corpus,
-                             fm=a.fm, max_events=a.max_events, seed=a.seed, n_boot=a.boot,
-                             presence_q=a.presence_q, bright_q=a.bright_q, level=a.level)
+    res = evaluate_heldout(a.runs, n_events=a.events, corpus=a.corpus)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     _write(res, a.out)
-    print(f"[helix.eval subcell] -> {a.out}", flush=True)
+    print(f"[helix.eval heldout] -> {a.out}", flush=True)
+    return 0
+
+
+def card(argv):
+    """One stage of the probe card of an FM checkpoint (helix.eval.card; scripts/card.sh runs
+    them all on one node)."""
+    from helix.eval import card as C
+
+    ap = argparse.ArgumentParser(prog="python -m helix.eval card", description=C.__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stage", choices=("extract", "fit", "uprobe", "assemble"))
+    ap.add_argument("run", nargs="?", help="the FM run directory or weight file (not for fit)")
+    ap.add_argument("--work", required=True, help="the card's work directory")
+    ap.add_argument("--out", default=None, help="assemble: the card JSON")
+    ap.add_argument("--rank", type=int, default=0)
+    ap.add_argument("--world", type=int, default=1)
+    ap.add_argument("--events", type=int, default=400, help="uprobe: probe events")
+    ap.add_argument("--seeds", default="0", help="fit: comma list of head seeds (the first is the headline)")
+    ap.add_argument("--baselines", action="store_true", help="add the untrained and raw-input arms")
+    ap.add_argument("--corpus", default=None, help="the card's corpus (default $HELIX_SCRATCH/data_1x4_f3)")
+    a = ap.parse_args(argv)
+    if a.stage != "fit" and not a.run:
+        raise SystemExit(f"card {a.stage} needs the run")
+    if a.stage == "extract":
+        C.extract(a.run, a.work, a.rank, a.world, baselines=a.baselines, corpus=a.corpus)
+    elif a.stage == "fit":
+        C.fit(a.work, baselines=a.baselines, seeds=tuple(int(s) for s in a.seeds.split(",")))
+    elif a.stage == "uprobe":
+        C.uprobe(a.run, a.work, a.events, baselines=a.baselines, corpus=a.corpus)
+    else:
+        if not a.out:
+            raise SystemExit("card assemble needs --out")
+        C.assemble(a.run, a.work, a.out, corpus=a.corpus)
+    return 0
+
+
+def pairs(argv):
+    """Paired event-bootstrap differences of two probe cards' heads (helix.eval.card.paired)."""
+    from helix.eval.card import paired
+
+    ap = argparse.ArgumentParser(prog="python -m helix.eval pairs", description=pairs.__doc__)
+    ap.add_argument("a", help="card A's work directory")
+    ap.add_argument("b", help="card B's work directory")
+    ap.add_argument("--boot", type=int, default=1000)
+    ap.add_argument("--level", type=float, default=0.95)
+    ap.add_argument("--out", default=None, help="write the differences here as JSON")
+    a = ap.parse_args(argv)
+    d = paired(a.a, a.b, n_boot=a.boot, level=a.level)
+    for k, (v, lo, hi) in d.items():
+        print(f"A - B {k}: {v:+.4f} [{lo:+.4f}, {hi:+.4f}]")
+    if a.out:
+        _write(dict(a=os.path.abspath(a.a), b=os.path.abspath(a.b), n_boot=a.boot, level=a.level, diff=d), a.out)
     return 0
 
 
 def main(argv=None):
     import sys
     argv = sys.argv[1:] if argv is None else list(argv)
-    if argv[:1] == ["compare"]:
-        return compare(argv[1:])
-    if argv[:1] == ["rescore"]:
-        return rescore(argv[1:])
-    if argv[:1] == ["subcell"]:
-        return subcell(argv[1:])
+    sub = {"compare": compare, "rescore": rescore, "heldout": heldout, "card": card, "pairs": pairs}
+    if argv[:1] and argv[0] in sub:
+        return sub[argv[0]](argv[1:])
     import helix.eval as E
 
     ap = argparse.ArgumentParser(prog="python -m helix.eval", description=__doc__,
@@ -242,9 +282,6 @@ def main(argv=None):
     ap.add_argument("--dump-cells", default=None, metavar="DIR",
                     help="write each event's per-cell outputs (charged, window and sampled cells, with "
                     "weights) to DIR/ev<index>.npz")
-    ap.add_argument("--model-grid", default=None, metavar="WxT",
-                    help="the grid the denoiser was trained on, when the evaluated truth (--corpus) is coarser: "
-                    "each truth cell is scored on its sub-cells' aggregated predictions")
     ap.add_argument("--probe-seeds", type=int, default=2, help="--probe: fits per arm (seeds seed+k, same rows)")
     a = ap.parse_args(argv)
 
@@ -254,16 +291,15 @@ def main(argv=None):
     if a.metrics and not a.probe:
         raise SystemExit("--metrics chooses the frozen probes: add --probe")
     if a.probe or a.uprobe:
-        if a.fm or a.model_grid or a.dump_cells:
-            raise SystemExit("--fm, --model-grid and --dump-cells are a denoiser's; --probe reads an FM run")
+        if a.fm or a.dump_cells:
+            raise SystemExit("--fm and --dump-cells are a denoiser's; --probe reads an FM run")
         metrics = ("uprobe",) if a.uprobe else (tuple(x.strip() for x in a.metrics.split(",") if x.strip())
                                                if a.metrics else None)
         res = E.evaluate_probe(a.run, metrics=metrics, probe_seeds=a.probe_seeds,
                                presence_q=a.presence_q, empty_frac=a.empty_frac, **common)
     else:
         res = E.evaluate(a.run, fm=a.fm, presence_q=a.presence_q,
-                         empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells,
-                         model_grid=a.model_grid, **common)
+                         empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells, **common)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     win = {}
     for r in (res.get("metrics") or {}).values():

@@ -104,6 +104,22 @@ class ProbeContext:
     probe_seeds: int = 2
     presence_q: float = 25.0
     empty_frac: float = 0.05
+    arms: tuple = ARMS               # a subset of ARMS: "trained" always; "untrained" needs ``untrained``
+
+    def __post_init__(self):
+        self.arms = tuple(self.arms)
+        if "trained" not in self.arms or set(self.arms) - set(ARMS):
+            raise ValueError(f"arms={self.arms}: a subset of {ARMS} holding 'trained'")
+
+    @property
+    def refs(self):
+        """The references in :attr:`arms` (the ``d_over_<ref>`` differences)."""
+        return tuple(a for a in REFS if a in self.arms)
+
+    @property
+    def feature_arms(self):
+        """The arms in :attr:`arms` that read features."""
+        return tuple(a for a in FEATURE_ARMS if a in self.arms)
 
 
 def untrained_model(run, seed):
@@ -211,13 +227,16 @@ class Probe:
         return self._out(X, extra, lambda o: o[:, 1] - o[:, 0]).astype(np.float32)
 
 
-def fit_probe(X, extra, y, event, *, group=None, n_classes=None, seed=0, device=None):
+def fit_probe(X, extra, y, event, *, group=None, n_classes=None, seed=0, device=None, linear=False,
+              rows=None):
     """Fit the probe head on training rows.
 
     ``X``: (n, d) features (torch, on any device; d = 0 for geometry alone); ``extra``: (n, k) float32
     appended to them; ``y``: (n,) target -- a class index with ``n_classes``; ``event``: (n,)
     event index; ``group``: (n,) int -- select on the within-group R^2 rather than validation
-    MSE. A classifier selects on, and reports as ``val_score``, the balanced accuracy.
+    MSE. A classifier selects on, and reports as ``val_score``, the balanced accuracy. ``linear``:
+    one linear layer instead of the MLP. ``rows``: the indices of the rows to fit on (default all),
+    so a subset needs no copy of ``X``.
     """
     import torch
     import torch.nn as nn
@@ -225,29 +244,32 @@ def fit_probe(X, extra, y, event, *, group=None, n_classes=None, seed=0, device=
 
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
-    event = np.asarray(event)
     y = np.asarray(y, np.int64 if n_classes else np.float32)
-    n = len(y)
+    rows = np.arange(len(y)) if rows is None else np.asarray(rows, np.int64)
+    event = np.asarray(event)[rows]
+    n = len(rows)
     A = torch.as_tensor(np.asarray(extra, np.float32))
+    Xg, Ag = X.to(dev), A.to(dev)
     s1 = torch.zeros(X.shape[1] + A.shape[1], dtype=torch.float64, device=dev)
     s2 = torch.zeros_like(s1)
     for s in range(0, n, CHUNK):                             # chunked: no float copy of the matrix
-        c = torch.cat([X[s:s + CHUNK].to(dev).double(), A[s:s + CHUNK].to(dev).double()], 1)
+        ix = torch.as_tensor(rows[s:s + CHUNK], device=dev)
+        c = torch.cat([Xg[ix].double(), Ag[ix].double()], 1)
         s1 += c.sum(0)
         s2 += (c * c).sum(0)
     mu = (s1 / n).float()
     sd = (s2 / n - (s1 / n) ** 2).clamp(min=0).sqrt().float()
     sd = torch.where(sd > 1e-6, sd.clamp(min=1e-3), torch.ones_like(sd))
-    net = nn.Sequential(nn.Linear(X.shape[1] + extra.shape[1], 1024), nn.GELU(), nn.Linear(1024, 512),
-                        nn.GELU(), nn.Linear(512, n_classes or 1)).to(dev)
+    din, k = X.shape[1] + A.shape[1], n_classes or 1
+    net = (nn.Linear(din, k) if linear else
+           nn.Sequential(nn.Linear(din, 1024), nn.GELU(), nn.Linear(1024, 512), nn.GELU(), nn.Linear(512, k))).to(dev)
     probe = Probe(net, mu, sd, dev, n_classes)
 
     evs = np.unique(event)
     if len(evs) < 2:
         raise ValueError("a probe fit needs rows from at least 2 events (one held out to stop on)")
     va = np.isin(event, evs[-max(1, int(round(0.1 * len(evs)))):])
-    tri, vai = np.nonzero(~va)[0], np.nonzero(va)[0]
-    Xg, Ag = X.to(dev), A.to(dev)
+    tri, vai = rows[~va], rows[va]
     yg = torch.from_numpy(y).to(dev)
     if n_classes:
         cnt = np.bincount(y[tri], minlength=n_classes).astype(np.float64)
@@ -433,7 +455,7 @@ class UProbe:
     def __init__(self, ctx):
         self.ctx = ctx
         self.n_planes = int(ctx.run.config["model"]["n_plane"])
-        self.fit = dict(y=[], geo=[], grp=[], e=[], **{a: [] for a in FEATURE_ARMS})   # the training events' fit rows
+        self.fit = dict(y=[], geo=[], grp=[], e=[], **{a: [] for a in self.ctx.feature_arms})   # the training events' fit rows
         self.probes, self.n_fit, self.n_patch = None, None, 0
         self.p = {}                                                       # the scored events', per seed name
         self.y, self.grp = [], []
@@ -455,10 +477,10 @@ class UProbe:
             f = self.fit
             f["y"].append(pr["y"][keep]); f["geo"].append(pr["geo"][keep]); f["grp"].append(grp[keep])
             f["e"].append(np.full(len(keep), ev.index))
-            for a in FEATURE_ARMS:
+            for a in self.ctx.feature_arms:
                 f[a].append(arm_rows(ev, c, a, pr["tok"][keep]).cpu())
             return
-        for a in ARMS:
+        for a in self.ctx.arms:
             preds = score_rows(ev, c, a, pr["tok"], pr["geo"], [probe.predict for probe in self.probes[a]])
             for k, pd in enumerate(preds):
                 self.p.setdefault(seed_name(a, k), []).append(pd)
@@ -472,7 +494,7 @@ class UProbe:
         t0 = time.time()
         y, geo, grp, e = (np.concatenate(f[k]) for k in ("y", "geo", "grp", "e"))
         self.probes, self.n_fit = {}, len(y)
-        for a in ARMS:
+        for a in self.ctx.arms:
             X = torch.zeros((len(y), 0)) if a == "geo" else to_device(f.pop(a), self.ctx)
             self.probes[a] = fit_seeds(self.ctx, X, geo, y, e, group=grp)
             del X
@@ -497,14 +519,14 @@ class UProbe:
         def stat_for(k):
             def stat(m):
                 r = {}
-                for a in ARMS:
+                for a in self.ctx.arms:
                     sse, sst, ge, gv = terms[seed_name(a, k)]
                     w, w_ev = m[ge], m[ge] / n_g
                     r[a], r[f"{a}_ev"] = r2(w, sse, sst), r2(w_ev, sse, sst)
                     for v in range(3):
                         r[f"{a}_{VIEWS[v]}"] = r2(w, sse, sst, gv == v)
                         r[f"{a}_ev_{VIEWS[v]}"] = r2(w_ev, sse, sst, gv == v)
-                for ref in REFS:
+                for ref in self.ctx.refs:
                     r[f"d_over_{ref}"] = r["trained"] - r[ref]
                     r[f"d_over_{ref}_ev"] = r["trained_ev"] - r[f"{ref}_ev"]
                 return r
@@ -518,7 +540,7 @@ class UProbe:
 
         def rename(a, key):                       # the stat's key of arm a -> the reported name
             return "r2" + key[len(a):]
-        for a in ARMS:
+        for a in self.ctx.arms:
             ks = [k for k in b if k == a or k.startswith(a + "_")]
             out[a] = dict({rename(a, k): b[k] for k in ks}, val_r2=round(self.probes[a][0].val_score, 4),
                           val_r2_seeds=[round(p.val_score, 4) for p in self.probes[a]],
@@ -543,7 +565,7 @@ class CellProbe:
 
     def __init__(self, ctx, tasks):
         self.ctx, self.tasks = ctx, dict(tasks)
-        self.fit = dict(X={a: [] for a in FEATURE_ARMS}, A=[], e=[], y={t: [] for t in self.tasks})
+        self.fit = dict(X={a: [] for a in self.ctx.feature_arms}, A=[], e=[], y={t: [] for t in self.tasks})
         self.probes, self.n_fit = None, None
 
     def cells(self, ev, keys):
@@ -561,7 +583,7 @@ class CellProbe:
         """A training event's rows: ``idx``/``aux`` and ``{task: class}``."""
         c, f = self.ctx, self.fit
         keep = fit_rows(len(idx), c.n_train, np.random.default_rng([c.seed, ev.index, self.stream]))
-        for a in FEATURE_ARMS:
+        for a in self.ctx.feature_arms:
             f["X"][a].append(arm_rows(ev, c, a, idx[keep]).cpu())
         f["A"].append(aux[keep])
         f["e"].append(np.full(len(keep), ev.index))
@@ -576,7 +598,7 @@ class CellProbe:
         t0 = time.time()
         A, e = np.concatenate(f["A"]), np.concatenate(f["e"])
         self.probes, self.n_fit = {}, len(e)
-        for a in ARMS:
+        for a in self.ctx.arms:
             X = None if a == "geo" else to_device(f["X"].pop(a), self.ctx)
             for t, K in self.tasks.items():
                 y = np.concatenate(f["y"][t])
@@ -636,7 +658,7 @@ class Labels(CellProbe):
             return
         if not scored:
             return self.add_fit(ev, idx, aux, cls)
-        for a in ARMS:
+        for a in self.ctx.arms:
             keys = [(t, k) for t in self.tasks for k in range(len(self.probes[(t, a)]))]
             preds = score_rows(ev, c, a, idx, aux, [self.probes[(t, a)][k].predict for t, k in keys])
             for (t, k), pd in zip(keys, preds):
@@ -666,10 +688,10 @@ class Labels(CellProbe):
                 def stat(m):
                     w = m[wk]
                     r = {}
-                    for a in ARMS:
+                    for a in self.ctx.arms:
                         pa = p[seed_name(a, k)]
                         r[a], r[f"{a}_ev"] = balanced_accuracy(pa, yk, K, w), balanced_accuracy(pa, yk, K, w * inv_n)
-                    for ref in REFS:
+                    for ref in self.ctx.refs:
                         r[f"d_over_{ref}"] = r["trained"] - r[ref]
                         r[f"d_over_{ref}_ev"] = r["trained_ev"] - r[f"{ref}_ev"]
                     return r
@@ -680,7 +702,7 @@ class Labels(CellProbe):
             res = dict(n_train_events=c.n_train, n_fit_rows=self.n_fit, n_scored=int(len(yk)), probe_seeds=n_seeds,
                        fit_seconds=getattr(self, "fit_seconds", None),
                        prior={nm: round(float((yk == i).mean()), 4) for i, nm in enumerate(names)})
-            for a in ARMS:
+            for a in self.ctx.arms:
                 pr = self.probes[(t, a)]
                 res[a] = dict(macro_recall=b[a], macro_recall_ev=b[f"{a}_ev"],
                               val_macro_recall=round(pr[0].val_score, 4),
@@ -749,7 +771,7 @@ class Presence(CellProbe):
         def wmax(x):                   # a window's score is its largest cell's: keep only that
             return np.asarray(x, np.float32).reshape(n_w, -1).max(1) if n_w else np.zeros(0, np.float32)
         scores = {"amplitude": wmax(amplitude(ev, tr["wkey"]))}
-        for a in ARMS:
+        for a in self.ctx.arms:
             lgs = score_rows(ev, c, a, idx[ok], aux[ok], [probe.logodds for probe in self.probes[("presence", a)]])
             for k, probe in enumerate(self.probes[("presence", a)]):
                 lg = np.full(len(keys), UNCOVERED_LOGIT, np.float32)
@@ -770,7 +792,7 @@ class Presence(CellProbe):
             raise ValueError("presence: no scored event")
         # (events, 3, 1 + strata, bins) per arm, float32 (resampled by a float32 product: four
         # arms in float64 would hold ~7 GB at 1,371 scored events)
-        H = {a: np.stack(self.hist[a]) for a in ARMS}
+        H = {a: np.stack(self.hist[a]) for a in self.ctx.arms}
         meta = self.windows.meta
         win = {k: window_stat(np.concatenate(v), meta, self.windows.events)[0] for k, v in self.windows.s.items()}
         keys = HEADLINE + SECONDARY
@@ -780,19 +802,19 @@ class Presence(CellProbe):
 
         def stat(m):
             m32 = np.asarray(m, np.float32)
-            r = {a: numbers(np.tensordot(m32, H[a], 1).astype(np.float64), win[a](m)) for a in ARMS}
-            out = {f"{a}/{k}": v for a in ARMS for k, v in r[a].items()}
+            r = {a: numbers(np.tensordot(m32, H[a], 1).astype(np.float64), win[a](m)) for a in self.ctx.arms}
+            out = {f"{a}/{k}": v for a in self.ctx.arms for k, v in r[a].items()}
             out.update({f"amplitude/{k}": v for k, v in win["amplitude"](m).items() if k in keys})
-            out.update({f"d_over_{ref}/{k}": r["trained"][k] - r[ref][k] for ref in REFS for k in r["trained"]})
+            out.update({f"d_over_{ref}/{k}": r["trained"][k] - r[ref][k] for ref in self.ctx.refs for k in r["trained"]})
             return out
 
         b = bootstrap(stat, len(self.windows.events), c.n_boot, c.seed)
         n_seeds, ones = self.n_seeds(), np.ones(len(self.windows.events))
-        points = [{f"{a}/{k}": v for a in ARMS
+        points = [{f"{a}/{k}": v for a in self.ctx.arms
                    for k, v in numbers(H[a].sum(0, dtype=np.float64) if j == 0 else self.hist[seed_name(a, j)],
                                        win[seed_name(a, j)](ones)).items()} for j in range(n_seeds)]
         points = [dict(p, **{f"d_over_{ref}/{k[len('trained/'):]}": p[k] - p[f"{ref}/{k[len('trained/'):]}"]
-                             for ref in REFS for k in list(p) if k.startswith("trained/")}) for p in points]
+                             for ref in self.ctx.refs for k in list(p) if k.startswith("trained/")}) for p in points]
         spread = seed_spread(points)
 
         def block(name):
@@ -801,13 +823,13 @@ class Presence(CellProbe):
         out = dict(n_train_events=c.n_train, n_fit_rows=self.n_fit, probe_seeds=n_seeds,
                    fit_seconds=getattr(self, "fit_seconds", None), n_scored_events=len(self.windows.events), presence_q=c.presence_q, empty_frac=c.empty_frac,
                    prevalence=prevalence(H["trained"].sum(0, dtype=np.float64)), amplitude=block("amplitude"))
-        for a in ARMS:
+        for a in self.ctx.arms:
             pr = self.probes[("presence", a)]
             out[a] = dict(block(a), val_bal_acc=round(pr[0].val_score, 4),
                           val_bal_acc_seeds=[round(q.val_score, 4) for q in pr],
                           **{s: {k[len(a) + 1:]: v for k, v in spread[s].items() if k.startswith(a + "/")}
                              for s in spread})
-        for ref in REFS:
+        for ref in self.ctx.refs:
             out[f"d_over_{ref}"] = dict(block(f"d_over_{ref}"),
                                         **{s: {k[len(ref) + 8:]: v for k, v in spread[s].items()
                                                if k.startswith(f"d_over_{ref}/")} for s in spread})

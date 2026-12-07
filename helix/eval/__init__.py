@@ -1,49 +1,48 @@
 """Evaluating a trained run: one library, one entry point.
 
-    python -m helix.eval DENOISER_RUN --out e.json          # the evaluation
-    python -m helix.eval --probe FM_RUN [--metrics uprobe,motif,pid,presence] --out p.json   # frozen probes
-    python -m helix.eval --uprobe FM_RUN --out u.json       # = --probe --metrics uprobe
+An FM checkpoint is scored three ways, each on fixed events so two checkpoints pair:
+
+    python -m helix.eval heldout FM_RUN [FM_RUN ...] --out h.json     # held-out nats (helix.eval.heldout)
+    scripts/card.sh FM_RUN card.json                                    # the probe card (helix.eval.card)
+    python -m helix.eval pairs CARD_A.work CARD_B.work                  # two cards, paired
+
+* held-out nats: the training objective on 60 probe events under fixed masks, reported as the
+  reducible loss above the measured noise floor (:data:`helix.eval.heldout.NOISE_FLOOR`);
+* the probe card: linear (headline) and MLP heads for particle type and PID on frozen final-layer
+  features, fit on 2,000 fixed training events and scored on 200 probe events, as balanced
+  accuracy and as headroom between the untrained encoder and a fine-tuned one; the along-wire
+  probe beside it is a diagnostic only (its pretraining-seed spread is larger than any width
+  effect).
+
+A denoiser run is scored on its corpus's probe events:
+
+    python -m helix.eval DENOISER_RUN --out e.json
     python -m helix.eval compare --a A.windows.npz [A2 ...] [--b B.windows.npz ...] --out d.json
-    python -m helix.eval FINE_RUN --corpus COARSE_ROOT --model-grid 1x4 --out e.json   # aggregated
-    python -m helix.eval subcell --fine FINE_RUN --coarse COARSE_RUN --out s.json      # sub-cell charge
 
-A denoiser trained on a finer truth than the one evaluated (``--model-grid``) is scored on each
-truth cell's aggregate of its sub-cells' predictions (:func:`helix.eval.denoise.coarsen`), so
-it compares with a coarse-grid run on the same windows. ``subcell``
-(:class:`helix.eval.denoise.SubCell`) scores how such a run shares a bright coarse cell's charge
-over its sub-cells, against spreading a coarse run's charge evenly.
+-- detection on the windows (the presence log-odds against the fit-free amplitude, on identical
+windows; the headline is the LAUC, the efficiency averaged over log-FPR in [1e-3, 1e-1]) and per
+cell, charge accuracy in bins of the predicted charge, and the presence calibration, on the
+natural covered cells (:mod:`helix.eval.denoise`).
 
-The evaluation of a pretrained encoder is a fixed-budget FINE-TUNE: the denoiser trained on
-1,024 labelled events (``configs/pimm/ft_eval.py``; a study is ``configs/sweeps/ft_eval.yaml``),
-scored by :mod:`helix.eval.denoise` -- detection on the windows (the presence log-odds against
-the fit-free amplitude, on identical windows; the headline is the LAUC, the efficiency averaged
-over log-FPR in [1e-3, 1e-1]) and per cell, charge accuracy in bins of the predicted charge, and
-the presence calibration, on the natural covered cells. The same protocol with
-``model.freeze_encoder=True`` is the frozen diagnostic: one scoring path.
-
-``DENOISER_RUN`` is a pimm run directory (its ``model/last``, the end of the budget, unless
-``weights`` says otherwise) or one checkpoint inside it. Everything else comes from the run: the
-events are its config's corpus restricted to the ``probe`` role of its holdout -- every probe
-event is scored, since nothing is fitted here, except one the dataset rejects (its truth off its
-planes; recorded under ``rejected``) -- tokenized as its FM run tokenizes
-(:mod:`helix.eval.events`).
-
-The frozen probes (:mod:`helix.eval.probe`) read a pretrained FM run's encoder without training
-it: ``uprobe`` (the along-wire coordinate, the 3D information a single plane cannot give),
+The frozen probe suite (:mod:`helix.eval.probe`; ``python -m helix.eval --probe FM_RUN``) reads a
+pretrained FM run's encoder without training it: ``uprobe`` (the along-wire coordinate),
 ``motif`` and ``pid`` (the particle class of a signal cell) and ``presence`` (charge in a covered
-cell, on the denoiser's cells and windows), each beside the same probe on an untrained encoder of
-the same architecture, the raw tokenizer inputs and the layout alone. They fit on the first two
-thirds of the probe events and score the rest. They are back beside the fine-tune because the
-fine-tune cannot see masking (STATUS 11c: every masking arm 0.555-0.561; the along-wire probe
-0.525-0.573).
+cell), each beside the same probe on an untrained encoder of the same architecture, the raw
+tokenizer inputs and the layout alone. It fits on the first two thirds of the probe events and
+scores the rest.
+
+A run is a pimm run directory (its ``model/last``) or one checkpoint inside it. Everything else
+comes from the run: the events are its config's corpus restricted to the ``probe`` role of its
+holdout -- every probe event is scored, except one the dataset rejects (its truth off its planes;
+recorded under ``rejected``) -- tokenized as its FM run tokenizes (:mod:`helix.eval.events`).
 
 A run records absolute paths -- its corpus, a denoiser's FM run -- and a run trained at another
 site names paths this one does not have. Both are found here (:func:`helix.data.verify.
 resolve_corpus`, :func:`resolve_exp`) or given (``corpus``, ``fm``), and the corpus is held to
 the run's recorded identity (a different ``basis_digest`` is refused). The JSON records what was
-evaluated: ``run`` (the run's provenance, the weights it read included), ``corpus`` (recorded and
-resolved path, the identity check, the evaluated shards' ``basis_digest``), ``fm`` (likewise),
-``truth`` (the per-sample charge cut the cells truth carries) and ``code``.
+evaluated: ``run`` (the run's provenance), ``corpus`` (recorded and resolved path, the identity
+check, the evaluated shards' ``basis_digest``), ``fm`` (likewise), ``truth`` (the per-sample charge
+cut the cells truth carries) and ``code``.
 """
 
 from __future__ import annotations
@@ -51,7 +50,7 @@ from __future__ import annotations
 import os
 from dataclasses import asdict, dataclass
 
-__all__ = ["Context", "evaluate", "evaluate_probe", "evaluate_subcell", "resolve_exp"]
+__all__ = ["Context", "evaluate", "evaluate_heldout", "evaluate_probe", "resolve_exp"]
 
 
 @dataclass
@@ -153,66 +152,32 @@ def _load(path, fm, device):
 
 
 def evaluate(path, *, corpus=None, fm=None, max_events=None, seed=0, n_boot=200,
-             presence_q=25.0, empty_frac=0.05, level=0.95, dump_cells=None, model_grid=None, device=None,
-             log=print):
+             presence_q=25.0, empty_frac=0.05, level=0.95, dump_cells=None, device=None, log=print):
     """Score the fine-tuned denoiser at ``path`` on its own probe events; returns the results as
     one JSON-able dict, the window scores under ``metrics.denoise._windows``; ``dump_cells`` a
-    directory for each event's per-cell outputs (:meth:`helix.eval.denoise.Denoise.dump`).
-
-    ``model_grid`` (``"1x4"``): the grid the denoiser was trained on, when the evaluated truth's
-    (``corpus``) is coarser -- each truth cell is then scored on the aggregate of its sub-cells'
-    predictions (:func:`helix.eval.denoise.coarsen`). Default: the truth's own grid. Nothing
-    checks it against the run's training truth: a run does not record its grid."""
-    from helix.data.cells import parse_grid
-    from helix.eval.denoise import Denoise, coarsen
+    directory for each event's per-cell outputs (:meth:`helix.eval.denoise.Denoise.dump`)."""
+    from helix.eval.denoise import Denoise
 
     predict, fmrec = _load(path, fm, device)
     run = predict.run
-    if model_grid:
-        predict = coarsen(predict, parse_grid(model_grid))
     ds, cinfo = _corpus(run, corpus)
     log(f"[helix.eval] {run.provenance['run']} weights={run.provenance['weights']} step={run.provenance['step']}"
-        f" corpus={cinfo['resolved']} ({cinfo['check']}) fm={fmrec['resolved']} ({fmrec['note']})"
-        + (f" model_grid={model_grid} (aggregated)" if model_grid else ""))
+        f" corpus={cinfo['resolved']} ({cinfo['check']}) fm={fmrec['resolved']} ({fmrec['note']})")
     m = Denoise(Context(run, predict, seed, n_boot, float(presence_q), float(empty_frac), float(level), dump_cells))
     n, rejected, ident = _score(run, ds, m, max_events, log)
     out = _record(run, n, rejected, ident, cinfo, seed, n_boot)
     out.update(fm=fmrec, presence_q=float(presence_q), level=float(level), dump_cells=dump_cells,
-               model_grid=str(parse_grid(model_grid)) if model_grid else None, metrics={"denoise": m.result()})
+               metrics={"denoise": m.result()})
     return out
 
 
-def evaluate_subcell(fine, coarse, *, coarse_grid="2x16", corpus=None, fm=None, max_events=None,
-                     seed=0, n_boot=200, presence_q=25.0, bright_q=None, level=0.95, device=None, log=print):
-    """The sub-cell charge score (:class:`helix.eval.denoise.SubCell`) of the denoiser run
-    ``fine`` against the even spread of the run ``coarse`` (trained on ``coarse_grid``), on the
-    probe events of ``fine``'s corpus (its fine truth). Both must tokenize alike: one event's
-    tokens serve both encoders."""
-    from helix.data.cells import parse_grid
-    from helix.eval.denoise import BRIGHT_Q, SubCell
-
-    pf, fmf = _load(fine, fm, device)
-    pc, fmc = _load(coarse, fm, device)
-    run = pf.run
-    if run.tokenizer != pc.run.tokenizer:
-        raise ValueError(f"{fine} and {coarse} tokenize differently; the sub-cell score encodes one event for both")
-    ds, cinfo = _corpus(run, corpus)
-    log(f"[helix.eval subcell] fine={run.provenance['run']} coarse={pc.run.provenance['run']} ({coarse_grid}) "
-        f"corpus={cinfo['resolved']} ({cinfo['check']})")
-    m = SubCell(pf, pc, parse_grid(coarse_grid), bright_q=BRIGHT_Q if bright_q is None else bright_q,
-                presence_q=presence_q, n_boot=n_boot, seed=seed, level=level)
-    n, rejected, ident = _score(run, ds, m, max_events, log)
-    out = _record(run, n, rejected, ident, cinfo, seed, n_boot)
-    out.update(fm=fmf, coarse=dict(run=pc.run.provenance, fm=fmc), metrics={"subcell": m.result()})
-    return out
-
-
-def evaluate_probe(path, *, metrics=None, corpus=None, max_events=None, seed=0, n_boot=200,
+def evaluate_probe(path, *, metrics=None, arms=None, corpus=None, max_events=None, seed=0, n_boot=200,
                    probe_seeds=2, presence_q=25.0, empty_frac=0.05, device=None, log=print):
     """The frozen probes ``metrics`` (default all, :data:`helix.eval.probe.METRICS`) of the FM run
-    at ``path`` on one pass over its probe events (:class:`helix.eval.probe.Suite`); the untrained
-    arm's encoder is drawn under ``seed``."""
-    from helix.eval.probe import METRICS, ProbeContext, Suite, split_events, untrained_model
+    at ``path`` on one pass over its probe events (:class:`helix.eval.probe.Suite`), for the arms
+    ``arms`` (default all, :data:`helix.eval.probe.ARMS`); the untrained arm's encoder is drawn
+    under ``seed``."""
+    from helix.eval.probe import ARMS, METRICS, ProbeContext, Suite, split_events, untrained_model
     from helix.model.checkpoint import load_run
 
     if int(probe_seeds) < 1:
@@ -222,8 +187,10 @@ def evaluate_probe(path, *, metrics=None, corpus=None, max_events=None, seed=0, 
         raise ValueError(f"{path}: a denoiser run; the frozen probes read a pretrained FM's encoder")
     ds, cinfo = _corpus(run, corpus)
     n = len(ds) if not max_events else min(int(max_events), len(ds))
-    ctx = ProbeContext(run, run.model, untrained_model(run, seed), split_events(n), seed, n_boot, int(probe_seeds),
-                       float(presence_q), float(empty_frac))
+    arms = tuple(arms or ARMS)
+    unt = untrained_model(run, seed) if "untrained" in arms else None
+    ctx = ProbeContext(run, run.model, unt, split_events(n), seed, n_boot, int(probe_seeds),
+                       float(presence_q), float(empty_frac), arms)
     m = Suite(ctx, metrics or METRICS)
     log(f"[helix.eval] probes {','.join(m.names)} {run.provenance['run']} weights={run.provenance['weights']} "
         f"step={run.provenance['step']} events={n} (fit on {ctx.n_train}) corpus={cinfo['resolved']} ({cinfo['check']})")
@@ -232,3 +199,9 @@ def evaluate_probe(path, *, metrics=None, corpus=None, max_events=None, seed=0, 
     out.update(probe_seeds=int(probe_seeds), untrained=dict(seed=int(seed), note="the run's architecture, "
                "random initial weights drawn under this seed"), metrics=m.result())
     return out
+
+
+def evaluate_heldout(paths, **kw):
+    """Held-out nats of FM checkpoints (:func:`helix.eval.heldout.evaluate_heldout`)."""
+    from helix.eval.heldout import evaluate_heldout as run
+    return run(paths, **kw)
