@@ -65,6 +65,10 @@ class _Numpy:
         return np.full(shape, value, dtype)
 
     @staticmethod
+    def zeros_like(x):
+        return np.zeros_like(x)
+
+    @staticmethod
     def arange(n, dtype=np.int64):
         return np.arange(n, dtype=dtype)
 
@@ -109,6 +113,9 @@ class _Torch:
     def full(self, shape, value, dtype):
         return self._t.full(shape if isinstance(shape, tuple) else (shape,), value, dtype=dtype,
                             device=self.device)
+
+    def zeros_like(self, x):
+        return self._t.zeros_like(x)
 
     def arange(self, n, dtype=None):
         return self._t.arange(n, dtype=dtype or self._t.int64, device=self.device)

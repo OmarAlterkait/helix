@@ -145,11 +145,10 @@ PARAM_KEYS = ("K", "n_bands", "events", "corpus")
 
 #: The numpy CPU features the grid is derived WITHOUT. Where the CPU has AVX-512 (S3DF's turing
 #: Xeons), numpy runs arcsinh, log, mean and percentile through AVX-512 kernels that round
-#: differently in the last bits, so the same corpus gives a grid up to ~20 float32 ulp away
-#: (6.5e-5 at most, in cent_ratio) and different digests: that was the S3DF/NERSC "v2/v3"
-#: disagreement, with both corpora byte-identical. The reference is the grid WITHOUT them -- AMD
-#: Milan (S3DF milano, NERSC), or turing with this set -- so set it before numpy is imported;
-#: :func:`main` does that itself (it re-executes itself with it).
+#: differently in the last bits, so the same corpus gives a grid up to ~20 float32 ulp away (6.5e-5
+#: at most, in cent_ratio) and different digests from byte-identical corpora. The reference is the
+#: grid WITHOUT them -- AMD Milan (S3DF milano, NERSC), or turing with this set -- so set it before
+#: numpy is imported; :func:`main` does that itself (it re-executes itself with it).
 CANONICAL_NUMPY_ENV = {"NPY_DISABLE_CPU_FEATURES":
                        "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR"}
 

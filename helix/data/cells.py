@@ -12,10 +12,9 @@ labels change more often than the corpus. Same events, same order as ``{name}_co
 Grid: a cell is ``fw`` wires x ``ft`` raw ticks (:class:`Grid`), a property of the FILE: written
 in its ``/config`` (``grid_fw``, ``grid_ft``) by the builder, read back with every record
 (``rec["grid"]``, :func:`read_event`) and taken from there by every consumer -- nothing holds a
-grid of its own. The d1m truth everything has been scored on is 2 x 16 (finer than any patch
-under test, so models with different tokenizers are scored on the same cells); a finer truth
-(1 x 4, 1 x 1) sums EXACTLY to it (:func:`aggregate`), so 2 x 16 numbers stay derivable from
-it. Every quantity the evaluation uses is decided per cell (every window and padding box is
+grid of its own. The truth of record is 1 x 1 (one cell per pixel); every coarser grid sums
+from it EXACTLY (:func:`aggregate`). The denoiser and the card read 1 x 4, finer than any patch
+under test, so models with different tokenizers are scored on the same cells. Every quantity the evaluation uses is decided per cell (every window and padding box is
 given in wires and ticks and aligned to the grid) except two sub-cell ones, stored at their own
 granularity: each particle's charge centroid per (plane, track), and each cell's dominant hits
 group's 3D centroid (the along-wire probe's label).
@@ -246,8 +245,7 @@ def cell_truth(g, w, t, q, trk, grp, grp_yz, grid):
     Q, TRK, GRP = np.asarray(q, np.float64), np.asarray(trk, np.int64), np.asarray(grp, np.int64)
     YZ = np.asarray(grp_yz, np.float64).reshape(-1, 2)
     # samples off the plane (charge diffused below wire 0, or before tick 0) are not cells: fkey
-    # would pack a negative key that reads as plane -1 (read_event's valid_cells drops the ones the
-    # first d1m build wrote). Dropped, not clipped: clipping would pile their charge onto the edge.
+    # would pack a negative key that reads as plane -1. Dropped, not clipped: clipping would pile their charge onto the edge.
     on = (W >= 0) & (T >= 0)
     if not on.all():
         G, W, T, Q, TRK, GRP, YZ = G[on], W[on], T[on], Q[on], TRK[on], GRP[on], YZ[on]
@@ -648,10 +646,7 @@ def valid_cells(rec, gids=None, n_wires=None, n_ticks=None):
     refuses (:func:`helix.model.tokenize.cell_key`). With the event's planes (``gids`` and their
     ``n_wires``, the raw tick span ``n_ticks``, all from the paired coeff shard): also cells on no
     plane of the event, beyond its last wire, or outside [0, n_ticks) -- in wires and ticks, on
-    the record's own grid (``rec["grid"]``). d1m's first truth build wrote
-    such cells in ONE event of 200,000 (sim_wire_cells_0664 event 112): 368 with negative keys, and
-    16,333 on plane 3 at fine wires up to 16,374 against 984, 12.8% of that event's charge; the
-    negative ones stopped every denoiser run that drew the event. ``ct_cell`` rows of dropped cells
+    the record's own grid (``rec["grid"]``). ``ct_cell`` rows of dropped cells
     go; the rest are renumbered. Columns ``rec`` does not carry are left out."""
     key = np.asarray(rec["key"])
     ok = key >= 0

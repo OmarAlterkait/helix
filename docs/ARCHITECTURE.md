@@ -6,9 +6,9 @@ current numbers and standing decisions in `docs/STATUS.md`.
 ## 1. Data flow
 
 ```
-JAXTPC wire campaign (HELIX_SIM_ROOT)      SBND extracted files       goop light files
-        |  python -m helix.build sim            | ... sbnd                 | ... goop (optical only)
-        v                                       v                          v
+JAXTPC wire campaign (HELIX_SIM_ROOT)      SBND extracted files
+        |  python -m helix.build sim            | ... sbnd
+        v                                       v
 helix.build: event loop -> TPCChain (gate, DWT, threshold) / OpticalChain -> ShardWriter
 scripts/corpus.sh: plan -> calibrate norm_sigma -> build, as Slurm arrays
         v
@@ -31,10 +31,10 @@ python -m pimm.train + helix.integrations.pimm     (FM pretraining; denoiser fin
 | `helix.core` | never pimm-data | wavelet transform, robust statistics and hysteresis (`robust`), the coeff shard codec (`coeff_io`), the event and its provenance (`coeff_event`) |
 | `helix.tpc` | never pimm-data | the TPC chain (`chain`), coherent gate, threshold, noise model, readouts and plane geometry, the JAXTPC and SBND readers |
 | `helix.build` | defers one (`SimSource` uses pimm-data's `densify`) | the build pipeline and its CLI |
-| `helix.optical` | no | the optical codec, calibration, optical shards and tokens, the goop source |
+| `helix.optical` | no | the optical codec, calibration, optical shards |
 | `helix.data` | pimm-data, in `dataset` only | reader and dataset, verifier and corpus identity, bin grid, `cells` truth, the denoiser's labels |
-| `helix.model` | defers one (`tokenize` registers into pimm-data) | tokenizer, FM, denoiser, schedule and muP, reading a run |
-| `helix.eval` | through `helix.data` when events are read | `python -m helix.eval`: the fine-tune scoring, `uprobe`, `compare` |
+| `helix.model` | no (`helix.integrations.pimm` registers its transforms) | tokenizer, FM, denoiser, schedule and muP, reading a run |
+| `helix.eval` | through `helix.data` when events are read | `python -m helix.eval`: held-out nats, the probe card, the denoiser's scoring, `compare` |
 | `helix.integrations.pimm` | pimm and pimm-data | registry adapters into pimm's trainer |
 
 **The one real boundary: `helix.core` and `helix.tpc` never import `pimm_data`.** pimm-data
@@ -42,7 +42,7 @@ requires torch>=2.5 and hdf5plugin unconditionally; the corpus-builder side must
 on it. torch itself is not excluded: `helix.core.robust` and the TPC chain import it at
 module scope. `tests/test_boundary.py` checks, importing in clean interpreters: (1) no
 submodule of `helix.core` / `helix.tpc` pulls in `pimm_data`; (2) its `LIGHT` list (`helix`,
-`helix.core`, `helix.tpc`, `helix.paths`, `helix.data` and its `bins` / `verify` / `cells` /
+`helix.core`, `helix.tpc`, `helix.integrations`, `helix.paths`, `helix.data` and its `bins` / `verify` / `cells` /
 `denoise`, `helix.model.tokenize`, `helix.model.checkpoint`, `helix.eval`, `helix.eval.events`)
 imports with neither torch nor pimm-data, as `pimm submit`'s preflight (a config loaded on a
 host without torch) and DataLoader workers need, which is why `helix/data/__init__.py` and
@@ -57,9 +57,9 @@ The pimm-data revision is named once, in `pyproject.toml` (`[tool.uv.sources]`);
 
 ## 3. Building a corpus (`helix/build.py`, `scripts/corpus.sh`)
 
-A source is a class that only reads: `SimSource` (`helix/build.py`; the JAXTPC campaign),
-`SBNDSource` (`helix/tpc/io_sbnd.py`), `GoopSource` (`helix/optical/goop.py`).
-`python -m helix.build SOURCE` (`sim`, `sbnd`, `goop` or `module:Class`) runs it; the source
+A source is a class that only reads: `SimSource` (the JAXTPC campaign) and `SBNDSource` (SBND
+extracted files, read through `helix/tpc/io_sbnd.py`), both in `helix/build.py`.
+`python -m helix.build SOURCE` (`sim`, `sbnd` or `module:Class`) runs it; the source
 protocol and every option are in `helix/build.py`'s docstring. Everything after the read is
 shared: per `--events-per-shard` events, shard k is written as `PREFIX_coeff_k.h5` (and
 `PREFIX_optical_k.h5` when the source has light), each as `.part`, audited
@@ -161,8 +161,8 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
   blake2b(run/source_file) + event, so the split survives rebuilds and reshards (fm.py: train /
   val / probe = 0.95 / 0.03 / 0.02). `n_events` + `subset_seed` give a fixed nested label subset.
 - **Event rejection:** `max_event_size` drops events above that many coefficients (fm.py:
-  1.2M, every d1m event). With `cells`, an event whose truth puts more than 1e-3 of a plane's
-  charge off its planes is skipped (d1m event 132912, a JAXTPC int16 wire overflow).
+  1.2M, a guard no format-3 event reaches). With `cells`, an event whose truth puts more than
+  1e-3 of a plane's charge off its planes is skipped (a JAXTPC int16 wire overflow).
 - `verify.py`: `verify(root)` checks a corpus against its plan (planned shards with their
   events, nothing extra, one signature, one clean commit, no identity twice), or a run dir;
   `compare` byte for byte; `corpus_runs`, `corpus_identity`, `check_corpus_matches`, and
@@ -172,57 +172,66 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
 
 ## 7. The foundation model (`helix/model`)
 
-- **Tokenizer** (`tokenize.CoeffTokenize`, numpy): coefficient rows -> tokens of `pw x pt =
-  16 x 8` slots (`n_slot` 128) per band over A4, D4, D3, D2; per slot the normalised value
-  `inp` and occupancy `occ`. The target is the input itself (noisy-only); `dead_frac` is the
-  one augmentation.
-- **Encoder** (`fm.FMModel`, `blocks.py`): d768, 12 blocks, 12 heads, QK-norm, muP
-  (`schedule.py`). Each block attends within fixed-size groups along one of **four token
-  orders**: plane x time, time, plane x wire x time, and time shifted by half a group
-  (`gp` 1024 / `gd` 2048 tokens). Groups run unpadded through flash varlen attention (sm80+);
-  a per-group SDPA reference runs on CPU. `fused_qk` is the Triton QK-norm + RoPE kernel.
-- **FiLM** (`ResponseFiLM`) conditions every token on (band, plane, wire feature).
-  **RoPE** is axial on (time, wire); `wire_rope` and `rope_split` are switches kept for a
-  re-test, because a disabled axis leaves its half of each head unrotated (`rope_tables`).
-- **Masking** (`make_mask`): 75% of tokens, at random (`mask_mode="random"`) or in whole
-  blocks (`"block"`): a view's wire x time region with every band's tokens together, a location
-  (16 wires x 128 ticks) times 2**s, s drawn per step from 0..`block_scales`, on a randomly
-  offset grid; blocks exist only where tokens are and are hidden until 75% of the tokens are.
-  With probability `plane_frac` (0.1) a step hides one whole view per volume instead. Grouped by
+- **Tokenizer** (`tokenize.CoeffTokenize`, numpy; `PatchConfig`): coefficient rows -> one token
+  per plane x 8 wires (`pw`) x 32 ticks (`tt`) holding every band (A4, D4, D3, D2): per wire
+  n_tau = tt / 2**lev coefficients of each band (2, 2, 4, 8), shifted so the bands' spans line up,
+  128 slots. Per slot the normalised value `inp` and occupancy `occ`; `slot_band` names each
+  slot's band, and its value is binned with that band's edges. A token's key names band 0 and its
+  time `t_phys` is the centre of band 0's span in drift ticks, `(tau + delta) * 2**lev - toff`:
+  `delta` is each band's atom position and `toff` each plane's response-time offset (U -17.4,
+  V 2.6, Y 5.5; the induction response reads later). The target is the input itself (noisy-only), with no
+  augmentation.
+- **Encoder** (`fm.FMModel`, `blocks.py`): d1024, 12 blocks, 16 heads, QK-norm with trained
+  gains, muP (`schedule.py`, d_base 128). Each block attends within fixed-size chunks of the
+  whole event along one of **four token orders**: plane x time, time, plane x wire x time, and
+  time shifted by half a chunk (`gp` 4,096 / `gd` 8,192 tokens); masking only removes tokens
+  from them. Chunks run unpadded through flash varlen attention (sm80+); a per-chunk SDPA
+  reference runs on CPU. `fused_qk` is the Triton QK-norm + RoPE kernel.
+- **FiLM** (`ResponseFiLM`) conditions every token on (plane, wire feature); its band input is
+  0 for every token (a token holds every band; `band_emb` goes at the next canonical retrain). **RoPE** is
+  axial on (time, wire) in every layer.
+- **Masking** (`make_mask`, `mask_mode="block"`): whole blocks of a view with every band's tokens
+  together, a location (16 wires x 128 ticks) times 2**s, s drawn per step from
+  0..`block_scales`, on a randomly offset grid; blocks exist only where tokens are and are hidden
+  until the step's share is (`mask_ratio`, a fixed value or a range drawn per step). With
+  probability `plane_frac` (0.1) a step hides one whole view per volume instead. Grouped by
   `plane_id`, the token set is order-free.
 - **Decoder:** 4 CrossMAE blocks; masked queries cross-attend the visible encoded tokens in
-  drift-time groups: the keys in equal counts, each query in the group covering its time.
+  drift-time chunks: the keys in equal counts, each query in the chunk covering its time.
 - **Head and loss** (`loss.py`): per slot an occupancy logit and a **categorical value head**
-  over K = 128 bins; loss = occupancy BCE + value cross-entropy, each over its own support
-  (masked, valid; the value term on occupied slots only). The grid (`helix.data.bins`) is uniform
-  in asinh on each side of zero with one bin over the sub-threshold gap and open outer bins
-  (stored as +-1e18); edges and centroids are persistent buffers in every checkpoint. The
-  production grid is named in `helix/data/data/reference_bins.json`.
-- `lin_amp_scale` S > 0 adds the linear amplitude `sinh(inp) / S` as input columns (zero at
-  the start). **One event per rank:** the FM has no event separation (`FMTrainer.check_world`).
+  over K = 128 bins; the loss is occupancy BCE + value cross-entropy summed in nats per occupied
+  hidden slot. The grid (`helix.data.bins`) is uniform in asinh on each side of zero with one bin
+  over the sub-threshold gap and open outer bins (stored as +-1e18); edges and centroids are
+  persistent buffers in every checkpoint. The production grid is named in
+  `helix/data/data/reference_bins.json`.
+- `lin_amp_scale` S > 0 adds the linear amplitude `sinh(inp) / S` as input columns (zero at the
+  start). **One event per rank:** the FM has no event separation (`FMTrainer.check_world`).
 - **Reading a run** (`checkpoint.load_run`): pimm's run directory (`resolved_config.json`,
-  `model/last`, `provenance.json`) -> the model with its bins, the train split's tokenizer,
-  the provenance. `weights="ema"` / `"best"` read an older run's `model_ema.pth` /
-  `model_best.pth`. Nothing is exported.
+  `model/last`, `provenance.json`) or one weight file in it -> the model with its bins, the train
+  split's tokenizer, the provenance. A run that recorded a removed option at another value is
+  refused. Nothing is exported.
 
 ## 8. The denoiser (`helix/model/denoise.py`, `helix/data/denoise.py`)
 
 `DenoiseModel` = an FM run's encoder (`FMModel.encode`: every token visible) + `CellDecoder`.
-`build_denoise(fm, pretrained, freeze_encoder, ...)` takes the FM run's architecture and
+`build_denoise(fm, pretrained, ...)` takes the FM run's architecture and
 tokenizer and, with `pretrained`, its `last` weights (`pretrained=False` is the from-scratch
 baseline). A pretrained FM loads into a `lin_amp_scale` encoder with the new columns at zero
 (`pad_input_columns`). Param groups: the encoder's muP groups plus the head at `lr_head`.
 
-- **`CellDecoder`:** each 2 x 16 fine cell's query (its offsets and the covering tokens' input
-  slots) cross-attends the encoder features of the 3 x 3 token neighbourhood in every band, with
-  a learned null key. Its readout is ONE categorical over the cell's charge `log1p(q / Q0)`: bin
-  0 = no charge (q <= 25 e-), 256 bins in y, HL-Gauss targets. Presence is 1 - p0 (a hurdle by
-  construction), the charge the mean given charge; it returns `(charge, presence_logit, logits)`.
+- **The join** (`helix.model.cells_join`): a 1 x 4 cell's covering token is band 0's, the token
+  whose span holds the cell's centre tick; its neighbourhood is the 3 x 3 tokens around it
+  (wire block x time block).
+- **`CellDecoder`:** each cell's query (its offsets and the covering token's input slots)
+  cross-attends the encoder features of that neighbourhood, with a learned null key. Its readout
+  is ONE categorical over the cell's charge `log1p(q / Q0)`: bin 0 = no charge (q <= 25 e-), 256
+  bins in y, HL-Gauss targets. Presence is 1 - p0 (a hurdle by construction), the charge the mean
+  given charge; it returns `(charge, presence_logit, logits)`.
 - **Labels** (`DenoiseBlocks`, a transform after `CoeffTokenize` on a `("coeff", "cells")`
-  sample): cells drawn from the INPUT alone -- every covered cell of random 16-wire x 128-tick
-  blocks -- so presence is calibrated on natural cells. The loss is the categorical's
-  cross-entropy averaged over those cells, the plain likelihood (logged as its chain-rule factors,
-  presence `bce` and charge given presence `ce`).
+  sample): cells drawn from the INPUT alone -- every covered cell of 2,000 random 16-wire x
+  128-tick blocks -- so presence is calibrated on natural cells. The loss is the categorical's
+  cross-entropy averaged over those cells, the plain likelihood (logged as its chain-rule
+  factors, presence `bce` and charge given presence `ce`).
 
 ## 9. Training through pimm (`helix/integrations/pimm`)
 
@@ -234,54 +243,62 @@ local commits on the site's pinned checkout (`docs/STATUS.md`). A config's
 |---|---|
 | TRANSFORMS | `CoeffTokenize`, `DenoiseBlocks`, `CoeffCollect` |
 | DATASETS | `CoeffTPCDataset` |
-| MODELS | `Coeff-FM` (with `init=<run>`: a warm start from that run's `model/last`), `Coeff-Denoise` |
-| TRAINERS | `FMTrainer`: the one-event-per-rank and `required_world_size` checks, muP param groups, peak LR x sqrt(world / `lr_ref_world`), `"auto"` warmup and save cadence from the step count, the denoiser's tokenizer from its FM run |
+| MODELS | `Coeff-FM` (with `init=<run>@epoch<k>` or `@last`: a warm start, the cooldown's), `Coeff-Denoise` |
+| TRAINERS | `FMTrainer`: the one-event-per-rank check, muP param groups, the sde rule at a rank count other than `lr_ref_world`, `"auto"` warmup and `"epoch"` / auto save cadence from the step count, a model and tokenizer that must agree, the denoiser's tokenizer from its FM run |
 | SCHEDULERS | `WSDStableLR`, `WSDCooldownLR`, `WarmupCosineLR` |
-| HOOKS | `HelixProvenance` (provenance.json; refuses a resume on another corpus), `FiniteGuard`, `StepWatchdog` |
+| HOOKS | `HelixProvenance` (provenance.json; refuses a resume on another corpus), `FiniteGuard`, `StepWatchdog`, `TimedCheckpointSaver` (added by `save_every_minutes`) |
 
 `StepWatchdog` (300 s, `faulthandler`, listed after the saver so saves are not timed) makes a
 stuck rank dump its stacks and exit before NCCL's 600 s timeout; `configs/launch/_common.yaml`
 turns on the NCCL flight recorder. helix and pimm reach every link on the `PYTHONPATH`
 `scripts/submit.sh` exports: the job inherits the submitting environment (sbatch for a batch
-chain; pimm's scron driver restores it from `env.sh` for an interactive one). Checkpoints are pimm's standard (DCP), written
-by `CheckpointSaverIteration` to `model/last` only. There is no in-training evaluation, no
+chain; pimm's scron driver restores it from `env.sh` for an interactive one). Checkpoints are
+pimm's standard (DCP), written by `CheckpointSaverIteration` to `model/last`, plus one
+`iter_<N>.pth` per epoch (`save_freq="epoch"`). There is no in-training evaluation, no
 `model_best`, no EMA.
 
 Configs (`configs/pimm/`) state intent and hold one rank's batch; `scripts/submit.sh` appends
-the batch for nodes x GPUs. `fm.py` is the stable phase; `fm_cooldown.py` the WSD cooldown
-(warm start `model.init=$HELIX_EXP/fm`, the first 57,600 training events, one pass); `fm_smoke.py`
-a wiring check; `denoise.py` the denoiser on `model.fm`; `ft_eval.py` the evaluation protocol.
+the batch for nodes x GPUs. There is one per component: `fm.py` the stable phase, `fm_cooldown.py`
+its 20 % cooldown branch (`model.init=<run>@epoch<k>`, required), `fm_smoke.py` a wiring check, `denoise.py`
+the denoiser on `model.fm`.
 
 ## 10. Evaluation (`helix/eval`)
 
-**The primary evaluation of a pretrained encoder is a fine-tune**, `configs/pimm/ft_eval.py`:
-the denoiser (`denoise.py`'s head and labels, no linear amplitude) on a fixed 1,024-event labelled
-subset for 16 epochs on exactly 4 ranks (4,096 steps; `required_world_size`), then
-`python -m helix.eval <run>`, which scores the run's `model/last` on every probe-split event of
-its corpus (`helix.eval.denoise`):
+An FM checkpoint is scored twice, on fixed events, so any two checkpoints pair:
 
-- **Windows** (`helix.eval.events`), 32 wires x 128 ticks on the fine grid: `iso` windows hold
-  one compact isolated particle, `clear` when no other charge is in the +-16 w / +-128 t padding,
-  `crowded` when some is but none within a cell. Backgrounds: `bg` (FAR: no charge in the
-  padding) and `near` (no charge within a cell, some in the padding), both placed uniformly in
-  area and kept only with >= 1 kept coefficient inside.
-- **The key:** clear iso windows detected above each view's 99th percentile of its far windows,
-  and crowded ones above its near windows' 99th percentile; by deposited energy, per view, with
-  an event bootstrap. A window's score is its largest presence log-odds; the fit-free
-  `amplitude` (largest kept |coefficient| / sigma) is scored on the same windows. The 1% is of
-  noisy windows, not of plane area. A cell no token covers scores as a miss.
+- **Held-out nats** (`helix.eval.heldout`, `python -m helix.eval heldout RUN...`): the training
+  objective on the first 60 probe-split events under two fixed masks per event (75 % in location
+  blocks, `block_scales` 0, seeded by the event; one whole view per volume). Beside the total,
+  `reducible` = total - `NOISE_FLOOR`, the loss of the exact noise posterior on these events
+  (block75 3.226, view 3.247); it is reported only on the corpus and event count the floor was
+  measured on.
+- **The probe card** (`helix.eval.card`, `scripts/card.sh RUN out.json`): the encoder's
+  final-layer features at the label rows of 2,000 fixed train events (fit) and 200 fixed probe
+  events (test); heads `fit_probe(linear=True)` (the headline) and the MLP, for motif and PID
+  balanced accuracy, plus the along-wire `uprobe` (a diagnostic). Stages `extract`, `uprobe`,
+  `fit`, `assemble`, each resumable. `headroom` places a score between the untrained floor and
+  the fine-tuned ceiling (`FLOOR`, `CEILING`); `python -m helix.eval pairs A.work B.work` gives
+  two cards' paired event-bootstrap differences from the saved predictions.
+
+A denoiser run is scored by `python -m helix.eval <run>` on every probe-split event of its
+corpus (`helix.eval.denoise`):
+
+- **Windows** (`helix.eval.events`), 32 wires x 128 ticks: `iso` windows hold one compact
+  isolated particle, `clear` when no other charge is in the +-16 w / +-128 t padding, `crowded`
+  when some is but none within a cell. Backgrounds: `bg` (FAR: no charge in the padding) and
+  `near` (no charge within a cell, some in the padding), both placed uniformly in area and kept
+  only with >= 1 kept coefficient inside.
+- **The key:** LAUC, the efficiency averaged over log FPR 1e-3..1e-1 against each view's far
+  (clear) or near (crowded) windows, by deposited energy, per view, with an event bootstrap. A
+  window's score is its largest presence log-odds; the fit-free `amplitude` is scored on the same
+  windows. A cell no token covers scores as a miss.
 - **Charge** on every charged cell: median and hw68 of log(pred / true) per truth bin,
   linearity, per-event closure, presence calibration (ECE, Brier, log-loss).
 - The JSON records the run's provenance, the corpus and its `basis_digest`, the FM run and
-  `truth.q_cut`; per-window scores go to `<out>.windows.npz`.
-- **`compare`** (`python -m helix.eval compare --a ... --b ...`): paired A - B of every window
-  number over shared event resamples; several files per side are training seeds, paired seed by
-  seed; `views` shows whether a pooled difference is carried by one view. It refuses dumps whose
-  windows differ.
-- **`uprobe`** (`--uprobe FM_RUN`, `helix.eval.probe`), the one frozen-feature key kept: an
-  MLP on the frozen encoder's features (`FMModel.encode`) predicts the along-wire coordinate,
-  the 3D information one plane lacks. It fits on the first two thirds of the probe events
-  (<= 1M rows) and reports within-(event, plane) R^2 against geometry and raw-input references.
+  `truth.q_cut`; per-window scores go to `<out>.windows.npz`. **`compare`** (`--a ... --b ...`)
+  gives paired A - B of every window number over shared event resamples (several files per side
+  are training seeds, paired seed by seed); `views` shows whether a pooled difference is carried
+  by one view.
 - A run trained at another site is found through `verify.resolve_corpus` and
   `helix.eval.resolve_exp` (or `--corpus` / `--fm`).
 
@@ -304,6 +321,8 @@ and the site's `env:`; podman-hpc on a TTY at NERSC, `HELIX_INTERACTIVE=0` force
 runtime. `container/install.sh` is the one image recipe (`helix-train.def`, `Dockerfile`,
 `Dockerfile.nersc`); it installs dependencies only, helix and pimm arrive by bind mount.
 
+`HELIX_CORPUS` is `coeff_tpc_f3/j000000` at NERSC; `s3df.yaml` still names the retired d1m corpus.
+
 | | S3DF (`s3df.yaml`) | NERSC (`nersc.yaml`) |
 |---|---|---|
 | container | apptainer `helix-train.sif` | shifter `helix-nersc@sha256:8a4fbb6f...` (by digest); podman-hpc interactive |
@@ -320,7 +339,5 @@ sparse non-negative deconvolution with the measured single-photon response
 difference where the light reaches one noise sigma or the data depart from the light model by
 5 sigma; decoding is the exact inverse transform. `python -m helix.build sbnd` writes optical
 shards (`helix-optical-2`, `helix/optical/shard.py`, joined on identity) beside the TPC ones
-(`--no-optical` skips them); `goop` is optical only and
-`corpus.sh`, which calibrates a TPC `norm_sigma`, does not serve it. `helix.optical.tokens`
-makes 128-slot tokens, but nothing feeds them to the model. The validation numbers are in
+(`--no-optical` skips them). Nothing feeds light to the model. The validation numbers are in
 `docs/ARCHITECTURE.md` §5 at git tag `eval-probes-final`.

@@ -1,14 +1,9 @@
-"""What produced a run: the checkouts this process imported, recorded beside its weights.
+"""What produced a run or a result: the checkouts this process imported (helix, pimm-data and
+pimm, each with its commit), the interpreter, the host, the container and the GPU.
 
-Pure helix and free of pimm's registries, unlike :mod:`helix.integrations.pimm`, so it is
-importable (and testable) wherever helix's suite runs; ``helix.eval`` stamps its results with
-the same record.
-
-The module once also generated a ``sys.path`` block that a hook wrote back into pimm's dumped
-config, on the belief that pimm's ``scripts/train.sh`` PINNED ``PYTHONPATH`` to its code
-snapshot on resume. It prepends the snapshot to the environment's ``PYTHONPATH`` instead, and
-``scripts/submit.sh`` exports helix there (``configs/launch/_common.yaml``), so every link of a
-chain can import helix without help.
+The training hook (:mod:`helix.integrations.pimm.hooks`) records it beside a run's weights and
+:mod:`helix.eval` stamps every result with it. It imports nothing at module scope: pimm-data and
+pimm are looked up when :func:`provenance` is called.
 """
 
 from __future__ import annotations

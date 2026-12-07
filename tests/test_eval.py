@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 
 import json
 import os
+import shutil
 
 import numpy as np
 
@@ -13,7 +14,7 @@ from helix.data import cells as C                                   # noqa: E402
 from helix.model.checkpoint import load_run, run_dir, tokenizer_config  # noqa: E402
 from helix.model.tokenize import PatchConfig, patch_config, tau_of_tick  # noqa: E402
 from helix.model import cells_join as J
-from helix.data.denoise import near_windows
+from helix.eval.events import near_windows
 from helix.eval import events as W
 
 
@@ -29,8 +30,9 @@ from helix.eval import events as W
 # feature carries (an informative "trained" arm beats geometry alone); a perfect denoiser scores
 # perfectly, every probe event is scored, and an uncovered charged cell is a miss.
 
-SMALL = dict(n_slot=8, n_band=4, n_plane=6, d=32, blocks=2, dec_blocks=1, heads=2, n_bins=16, gp=64, gd=128)
-TOK = dict(cell_t="grid_center", pw=4, pt=2)
+TOK = dict(pw=2, tt=32)                # n_tau (2, 2, 4, 8): 16 slots per wire, 32 per token
+SMALL = dict(n_slot=PatchConfig(**TOK).n_slot, slot_band=list(PatchConfig(**TOK).slot_band), n_band=4, n_plane=6,
+             d=64, blocks=2, dec_blocks=1, n_bins=16, gp=64, gd=128)
 BL = np.array([216, 216, 432, 864, 1728])
 GRID = C.Grid(2, 16)                 # the synthetic truth's cell grid (the d1m truth's)
 
@@ -54,20 +56,17 @@ def _model(seed):
     return m
 
 
-def _write_run(d, *, ema_step=5, last_step=7, prefix=""):
-    """A run directory: resolved_config.json, provenance.json, an old run's EMA sidecar (the retired
-    WeightEMA's layout), pimm's split checkpoint model/last (weights.pth + trainer.dcp) and an iter
-    snapshot."""
+def _write_run(d, *, last_step=7, prefix=""):
+    """A run directory: resolved_config.json, provenance.json, pimm's split checkpoint model/last
+    (weights.pth + trainer.dcp) and an iter snapshot."""
     import torch.distributed.checkpoint as dcp
     d = str(d)
     os.makedirs(os.path.join(d, "model"), exist_ok=True)
     json.dump(_config(), open(os.path.join(d, "resolved_config.json"), "w"), default=str)
     json.dump([{"step": 0, "corpus": {"basis_digest": "abc"}, "helix": {"commit": "c0ffee", "dirty": False}}],
               open(os.path.join(d, "provenance.json"), "w"))
-    raw, ema = _model(1), _model(2)
+    raw = _model(1)
     sd = {prefix + k: v for k, v in raw.state_dict().items()}
-    torch.save({"state_dict": {k: v.float() for k, v in ema.state_dict().items()}, "decay": 0.9999,
-                "step": ema_step}, os.path.join(d, "model", "model_ema.pth"))
     last = os.path.join(d, "model", "last")
     try:
         from pimm.utils.checkpoints import save_split_checkpoint
@@ -77,7 +76,7 @@ def _write_run(d, *, ema_step=5, last_step=7, prefix=""):
         torch.save({"state_dict": sd}, os.path.join(last, "weights.pth"))
         dcp.save({"trainer": {"global_step": last_step, "epoch": 0}}, checkpoint_id=os.path.join(last, "trainer.dcp"))
     torch.save({"state_dict": sd}, os.path.join(d, "model", "iter_3.pth"))
-    return raw, ema
+    return raw
 
 
 def _same(a, b):
@@ -86,8 +85,8 @@ def _same(a, b):
 
 
 # ---------------------------------------------------------------------------------------- loader
-def test_load_run_reads_the_last_checkpoint_and_an_old_runs_ema(tmp_path):
-    raw, ema = _write_run(tmp_path)
+def test_load_run_reads_the_last_checkpoint(tmp_path):
+    raw = _write_run(tmp_path)
     r = load_run(tmp_path, device="cpu")
     assert _same(r.model, raw) and not r.model.training
     assert not any(p.requires_grad for p in r.model.parameters())
@@ -96,22 +95,28 @@ def test_load_run_reads_the_last_checkpoint_and_an_old_runs_ema(tmp_path):
     p = r.provenance
     assert (p["weights"], p["step"], p["run"], p["bins"]) == ("last", 7, str(tmp_path), "/archive/bins.pt")
     assert p["corpus"]["identity"] == {"basis_digest": "abc"} and p["code"]["helix"]["commit"] == "c0ffee"
-    r = load_run(tmp_path, "ema", device="cpu")                     # a run from before WeightEMA went
-    assert _same(r.model, ema) and (r.provenance["weights"], r.provenance["step"]) == ("ema", 5)
 
 
-def test_a_run_recording_retired_options_still_reads():
-    """``cell_t`` (in TOK) and the training-only ``dec_frac`` / ``n_masks`` are in the resolved
-    configs of runs made before they were removed: reading such a run ignores them."""
-    from helix.model.checkpoint import model_config
+def test_reading_a_run_takes_its_architecture_and_ignores_the_rest():
+    """Only the architecture is read: training policy (masking, compilation, the warm start, the
+    bins path) and any option since removed are ignored whatever their value; a removed
+    architecture option reads only at the value the model kept (the f3 runs record
+    ``rope_split=False``)."""
+    from helix.model.checkpoint import arch_keys, model_config
     cfg = _config()
-    cfg["model"].update(dec_frac=0.5, n_masks=2)
-    assert not {"dec_frac", "n_masks", "type", "bins"} & set(model_config(cfg))
-    assert "cell_t" in TOK and tokenizer_config(cfg) == PatchConfig(pw=4, pt=2)
+    cfg["model"].update(rope_split=False, wire_rope=True, qk_gain="mup", shared_mask_draw=True,
+                        groups="event", mask_mode="plane", compile_blocks=True, init="/elsewhere")
+    got = model_config(cfg)
+    assert set(got) <= arch_keys() and "d" in got and not {"type", "bins", "init", "mask_mode"} & set(got)
+    for k, v in (("rope_split", True), ("wire_rope", False)):
+        bad = _config()
+        bad["model"][k] = v
+        with pytest.raises(ValueError, match=k):
+            model_config(bad)
 
 
 def test_load_run_takes_one_checkpoint_and_finds_its_run(tmp_path):
-    raw, _ = _write_run(tmp_path, prefix="module.")                  # a DDP-saved state_dict
+    raw = _write_run(tmp_path, prefix="module.")                     # a DDP-saved state_dict
     f = tmp_path / "model" / "iter_3.pth"
     assert run_dir(f) == str(tmp_path)
     r = load_run(f, device="cpu")
@@ -121,11 +126,9 @@ def test_load_run_takes_one_checkpoint_and_finds_its_run(tmp_path):
 
 def test_load_run_refuses_what_it_cannot_read(tmp_path):
     _write_run(tmp_path)
-    os.remove(tmp_path / "model" / "model_ema.pth")
-    with pytest.raises(FileNotFoundError, match="model_ema.pth"):
-        load_run(tmp_path, "ema", device="cpu")                      # no silent fallback to raw weights
-    with pytest.raises(ValueError, match="weights="):
-        load_run(tmp_path, "raw", device="cpu")
+    shutil.rmtree(tmp_path / "model" / "last")
+    with pytest.raises(FileNotFoundError, match="model/last"):
+        load_run(tmp_path, device="cpu")                             # no silent fallback to an iter_N
     deep = tmp_path / "a" / "b" / "c" / "d"                          # four levels below the run: not inside it
     deep.mkdir(parents=True)
     with pytest.raises(FileNotFoundError, match="resolved_config.json"):
@@ -172,7 +175,7 @@ def _sample(rng, i, n_trk=60, grid=GRID):
 
 
 class _DS(list):
-    def get_data(self, i):
+    def _get_data(self, i):
         return self[i]
 
 
@@ -189,14 +192,14 @@ def _events(run, ds):
     return list(events(ds, run.tokenizer, torch.device("cpu")))
 
 
-def _pctx(run, n, n_boot=20, probe_seeds=2):
-    from helix.eval.probe import ProbeContext, split_events
-    return ProbeContext(run, run.model, split_events(n), 0, n_boot, probe_seeds)
+def _pctx(run, n, n_boot=20):
+    from helix.eval.probe import ProbeContext, split_events, untrained_model
+    return ProbeContext(run, run.model, untrained_model(run, 0), split_events(n), 0, n_boot)
 
 
 def _dctx(run, denoiser, n_boot=20):
     from helix.eval import Context
-    return Context(run, denoiser, 0, n_boot)
+    return Context(run, denoiser, 25.0, 0, n_boot)
 
 
 def _token_feature(ev, values, d=SMALL["d"], seed=0):
@@ -222,12 +225,12 @@ def test_events_are_the_training_tokens_with_their_cells(synth):
     assert (np.diff(e.cell_key) > 0).all() and e.cells is ds[0]["cells"]
     f1 = e.features(run.model)
     assert f1 is e.features(run.model) and f1.shape == (len(e.cell_key), SMALL["d"])
-    other = _model(5)                                   # another encoder: its own features, not the cache
+    other = _model(5)                                   # another encoder: its own features, not the first's
     f2 = e.features(other)
     assert not torch.equal(f1, f2) and torch.equal(f2, other.encode(e.batch).float())
-    assert e.features(run.model) is not f1 and torch.equal(e.features(run.model), f1)
+    assert e.features(run.model) is f1 and e.features(other) is f2     # each encodes the event once
     keys, amp = e.coeff_amp                          # norm_sigma 1: |value| itself, the largest per cell
-    assert np.array_equal(keys, e.coeff_cells) and (amp > 0).all()
+    assert (amp > 0).all()
     k0 = J.coeff_cells(*(ds[0]["coeff"][x][:1] for x in ("band", "plane_gid", "wire", "tau")), run.tokenizer, GRID)
     assert amp[np.searchsorted(keys, k0[0])] >= abs(ds[0]["coeff"]["value"][0, 0]) - 1e-6
 
@@ -238,14 +241,13 @@ def test_the_raw_arm_on_raw_features_is_the_trained_arm(synth):
     from helix.eval.probe import UProbe
     d, ds = synth
     run = load_run(d, device="cpu")
-    m = UProbe(_pctx(run, len(ds), probe_seeds=1))
+    m = UProbe(_pctx(run, len(ds)))
     for e in _events(run, ds):
-        e._feats = (run.model, e.raw_inputs())                 # the encoder's cached 'features'
+        e._feats[run.model] = e.raw_inputs()                   # the encoder's cached 'features'
         assert e.features(run.model).shape == (len(e.cell_key), 2 * SMALL["n_slot"])
         m.add(e)
     up = m.result()
     assert up["trained"]["r2"] == up["raw"]["r2"] and up["d_over_raw"] == [0.0, 0.0, 0.0]
-    assert up["trained"]["seed_half_range"]["r2"] == 0.0                         # one seed: no spread
 
 
 def test_uprobe_learns_u_and_geometry_alone_does_not(synth):
@@ -255,13 +257,66 @@ def test_uprobe_learns_u_and_geometry_alone_does_not(synth):
     m = UProbe(_pctx(run, len(ds)))
     for e in _events(run, ds):
         g = C.unkey(e.cells["key"])[0]
-        e._feats = (run.model, _token_feature(e, u_of(g, e.cells["dom_y"], e.cells["dom_z"])))   # cached for the probed encoder
+        e._feats[run.model] = _token_feature(e, u_of(g, e.cells["dom_y"], e.cells["dom_z"]))   # cached for the probed encoder
         m.add(e)
     out = m.result()
     assert out["trained"]["r2"][0] > 0.5 > out["geo"]["r2"][0]
     assert all(out["trained"][f"r2_{v}"][0] > 0.3 for v in "UVY")
     d, lo, hi = out["d_over_geo"]
     assert d == pytest.approx(out["trained"]["r2"][0] - out["geo"]["r2"][0], abs=1e-3) and lo <= d <= hi
+
+
+def test_balanced_accuracy_weighs_every_class_the_same():
+    from helix.eval.probe import balanced_accuracy
+    y = np.array([0] * 98 + [1, 1])
+    assert balanced_accuracy(np.zeros(100, np.int64), y, 2) == 0.5          # 98% right, half the classes
+    p = y.copy()
+    p[0] = 1
+    assert balanced_accuracy(p, y, 2) == pytest.approx((97 / 98 + 1) / 2)
+    assert balanced_accuracy(y, y, 5) == 1.0                                 # an absent class does not count
+    p = y.copy()
+    p[-1] = 0
+    w = np.r_[np.ones(98), [3.0, 1.0]]                                       # rows weighted (the bootstrap's)
+    assert balanced_accuracy(p, y, 2, w) == pytest.approx((1 + 3 / 4) / 2)
+
+
+def test_a_classifier_probe_does_not_trade_a_rare_class_away():
+    """Class-balanced cross-entropy: a 2% class 3 sigma off is recalled at the balanced threshold
+    (~93%; unweighted, the threshold moves to ~2.8 sigma and recall to ~58%), and the probe
+    selects on the balanced accuracy."""
+    from helix.eval.probe import balanced_accuracy, fit_probe
+    rng = np.random.default_rng(0)
+    n = 12000
+    e = np.repeat(np.arange(12), n // 12)
+    y = (rng.random(n) < 0.02).astype(np.int64)
+    X = rng.standard_normal((n, 8)).astype(np.float32)
+    X[:, 0] += 3.0 * y
+    Xt, none = torch.from_numpy(X).half(), np.zeros((n, 0), np.float32)
+    pr = fit_probe(Xt, none, y, e, n_classes=2, seed=0, device="cpu")
+    p = pr.predict(Xt, none)
+    assert p.dtype == np.int64 and (p[y == 1] == 1).mean() > 0.8
+    assert balanced_accuracy(p, y, 2) > 0.85 and 0.5 < pr.val_score <= 1
+
+
+def test_the_untrained_arm_is_the_architecture_at_random_init_drawn_under_its_seed(synth):
+    from helix.eval.probe import untrained_model
+    d, _ = synth
+    run = load_run(d, device="cpu")
+    torch.manual_seed(123)
+    before = torch.rand(3)
+    torch.manual_seed(123)
+    a = untrained_model(run, 0)
+    assert torch.equal(torch.rand(3), before)                                  # the global RNG untouched
+    def same(x, y):                     # the parameters (the unset bin buffers are NaN, never equal)
+        px, py = dict(x.named_parameters()), dict(y.named_parameters())
+        return px.keys() == py.keys() and all(torch.equal(px[k], py[k]) for k in px)
+    assert same(a, untrained_model(run, 0)) and not same(a, untrained_model(run, 1))
+    sa, st = a.state_dict(), run.model.state_dict()
+    assert sa.keys() == st.keys() and all(sa[k].shape == st[k].shape for k in sa)   # the same architecture
+    w = [k for k, v in sa.items() if v.dim() == 2 and v.abs().sum() > 0]          # every drawn weight matrix
+    assert len(w) > 10 and all(not torch.equal(sa[k], st[k].to(sa[k].dtype)) for k in w)
+    assert not torch.isfinite(a.bin_edges).any()                               # nothing loaded, not even bins
+    assert not a.training and not any(q.requires_grad for q in a.parameters())
 
 
 def test_patch_rows_label_is_the_dominant_cells_charge_weighted_u():
@@ -337,11 +392,11 @@ class _Fit:                                       # a fitted probe, as far as re
     val_score = 0.5
 
 
-def _scored(cls, n_seeds=1, **state):
+def _scored(cls, **state):
     """A probe metric in its scored state, set by hand (the rows a probe would have predicted)."""
     from helix.eval.probe import ProbeContext
     m = cls.__new__(cls)
-    m.ctx = ProbeContext(None, None, 3, 0, 20, n_seeds)
+    m.ctx = ProbeContext(None, None, None, 3, 0, 20)
     m.n_fit, m.n_patch = 10, 0
     for k, v in state.items():
         setattr(m, k, v)
@@ -352,14 +407,13 @@ def test_uprobe_ev_r2_weighs_every_group_equally():
     """One (event, plane) group of 200 rows predicted perfectly, three of 4 rows predicted
     backwards: the pooled R^2 follows the big group, the group-equal one the many small ones."""
     from helix.eval.probe import group_r2, plane_group
-    from helix.eval.probe import UPROBE_ARMS, UProbe, seed_name
+    from helix.eval.probe import ARMS, UProbe
     rng = np.random.default_rng(0)
     sizes = [200, 4, 4, 4]
     grp = np.concatenate([np.full(s, plane_group(i, 0)) for i, s in enumerate(sizes)])
     y = rng.standard_normal(len(grp)).astype(np.float32)
     p = np.where(grp == plane_group(0, 0), y, -y)
-    m = _scored(UProbe, probes={a: [_Fit()] for a in UPROBE_ARMS},
-                p={seed_name(a, 0): [p] for a in UPROBE_ARMS}, y=[y], grp=[grp])
+    m = _scored(UProbe, probes={a: _Fit() for a in ARMS}, p={a: [p] for a in ARMS}, y=[y], grp=[grp])
     out = m.result()["trained"]
     _, sse, sst = group_r2(p, y, grp)
     n = np.array(sizes)
@@ -557,7 +611,7 @@ def test_binary_calibration():
 def test_identity_reads_the_digest_and_the_truth_cut(tmp_path):
     import h5py
     from types import SimpleNamespace
-    from helix.eval.events import D1M_TRUTH_Q_CUT, identity
+    from helix.eval.events import identity
     paths = []
     for i, label in enumerate(({"hits_threshold": 25.0, "source": "hits"}, {"source": "hits"})):
         p = tmp_path / f"c{i}.h5"
@@ -569,9 +623,9 @@ def test_identity_reads_the_digest_and_the_truth_cut(tmp_path):
                          cells_reader=SimpleNamespace(h5_files=paths[:1]))
     assert identity(ds) == dict(basis_digest="d1g", truth_q_cut=25.0,
                                 truth_q_cut_source="cells /config label_json hits_threshold")
-    ds.cells_reader.h5_files = paths[1:]                # a shard that records no cut: the default, said so
-    got = identity(ds)
-    assert got["truth_q_cut"] == D1M_TRUTH_Q_CUT and "default" in got["truth_q_cut_source"]
+    ds.cells_reader.h5_files = paths                    # a shard that records no cut: refused
+    with pytest.raises(ValueError, match="hits_threshold"):
+        identity(ds)
     assert identity([]) == dict(basis_digest=None, truth_q_cut=None, truth_q_cut_source=None)
 
 
@@ -631,7 +685,7 @@ def test_the_probe_fits_on_a_budget_and_keeps_no_features_of_a_scored_event(synt
     for e in _events(run, ds):
         m.add(e)
         assert (m.fit is None) == (e.index >= ctx.n_train)      # fitted at the first scored event
-    assert P.gather(torch.zeros((5, 3)), np.zeros((0, 4), np.int64)).shape == (0, 12)   # an event without rows
+    assert P.gather(torch.zeros((5, 3)), np.zeros((0, 4), np.int64)).shape == (0, 3)    # an event without rows
     held = list(m.p["trained"])
     assert held and all(isinstance(x, np.ndarray) and x.ndim == 1 for x in held)    # predictions, no features
     assert 0 < m.result()["n_fit_rows"] <= 3000
@@ -642,8 +696,8 @@ def _fake_corpus(ds, seen=None):
     def corpus(run, override):
         if seen is not None:
             seen["override"] = override
-        return ds, dict(recorded="/nowhere", resolved=override or "/nowhere", check="corpus identity NOT "
-                        "RECORDED by this run (predates the stamp); reading basis_digest=... unchecked")
+        return ds, dict(recorded="/nowhere", resolved=override or "/nowhere",
+                        check="corpus identity OK (basis_digest=abc…)")
     return corpus
 
 
@@ -667,7 +721,7 @@ def test_the_cli_scores_a_fine_tuned_denoiser_run(synth, tmp_path, monkeypatch):
     assert res["n_events"] == 3 and set(res["metrics"]) == {"denoise"} and seen["override"] == "/here"
     assert res["run"]["weights"] == "last" and res["run"]["checkpoint"].endswith(os.path.join("last", "weights.pth"))
     assert res["fm"] == dict(recorded=str(d), resolved=str(d), note="as recorded")
-    assert res["corpus"]["resolved"] == "/here" and "unchecked" in res["corpus"]["check"]
+    assert res["corpus"]["resolved"] == "/here" and "OK" in res["corpus"]["check"]
     assert set(res["truth"]) == {"q_cut", "q_cut_source"} and "_windows" not in res["metrics"]["denoise"]
     assert set(res["metrics"]["denoise"]) == {"presence", "amplitude", "cells", "headline"} and res["rejected"] == []
     z = np.load(tmp_path / "e.windows.npz")
@@ -678,22 +732,6 @@ def test_the_cli_scores_a_fine_tuned_denoiser_run(synth, tmp_path, monkeypatch):
                  "--boot", "5", "--out", str(pa)]) == 0
     r = json.load(open(pa))
     assert r["arm_b"] == "amplitude" and "floor_eff1pct_clear_0.1-0.2_mean" in r["a_minus_b"]
-
-
-def test_the_cli_runs_the_along_wire_probe_on_an_fm_run(synth, tmp_path, monkeypatch):
-    pytest.importorskip("pimm_data", reason="the result records provenance, which names pimm-data")
-    import helix.eval as E
-    from helix.eval.__main__ import main
-    d, ds = synth
-    monkeypatch.setattr(E, "_corpus", _fake_corpus(ds))
-    out = tmp_path / "u.json"
-    assert main(["--uprobe", str(d), "--out", str(out), "--probe-seeds", "1", "--boot", "5"]) == 0
-    res = json.load(open(out))
-    assert set(res["metrics"]) == {"uprobe"} and res["run"]["weights"] == "last" and res["probe_seeds"] == 1
-    assert res["n_events"] == len(ds) and res["metrics"]["uprobe"]["n_train_events"] == 6
-    assert "r2" in res["metrics"]["uprobe"]["trained"] and not (tmp_path / "u.windows.npz").exists()
-    with pytest.raises(SystemExit, match="--fm"):
-        main(["--uprobe", str(d), "--fm", str(d), "--out", str(out)])
 
 
 def test_resolve_exp_relocates_another_sites_run(tmp_path, monkeypatch):
@@ -715,28 +753,13 @@ def test_resolve_exp_relocates_another_sites_run(tmp_path, monkeypatch):
         resolve_exp(rec, override=str(tmp_path / "nope"))
 
 
-def test_the_ft_eval_config_is_the_protocol_and_needs_four_ranks(monkeypatch):
-    """configs/pimm/ft_eval.py: 1,024 labelled events for 16 epochs at one event per rank is 4,096
-    steps only on 4 ranks, so any other world size is refused rather than run at another length."""
+def test_one_event_per_rank_is_enforced():
+    """The global batch is the rank count: any other per-GPU batch is refused."""
     import importlib.util
     if importlib.util.find_spec("pimm") is None:
         pytest.skip("pimm not importable in this env")
-    from pimm.utils.config import Config
-    from helix.paths import SiteError
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs", "pimm", "ft_eval.py")
-    try:
-        cfg = Config.fromfile(path)
-    except (SiteError, FileNotFoundError, SystemExit) as exc:
-        pytest.skip(f"config needs a root this site does not configure: {exc}")
-    t, m = cfg.data["train"], cfg.model
-    assert (t["n_events"], t["subset_seed"], cfg.epoch) == (1024, 0, 16) and cfg.required_world_size == 4
-    assert m["type"] == "Coeff-Denoise" and m["lin_amp_scale"] == 0.0 and "dist" not in m
-    assert m["pretrained"] and not m["freeze_encoder"]                  # the frozen diagnostic is an override
     from helix.integrations.pimm.trainer import check_world
-    check_world(dict_cfg(batch_size=4, required_world_size=4), 4)
-    for ws in (2, 16):
-        with pytest.raises(ValueError, match="required_world_size"):
-            check_world(dict_cfg(batch_size=ws, required_world_size=4), ws)
+    check_world(dict_cfg(batch_size=4), 4)
     with pytest.raises(ValueError, match="events per GPU"):
         check_world(dict_cfg(batch_size=8), 4)
 
@@ -832,7 +855,7 @@ def test_truth_has_both_window_kinds_and_valid_keys():
     # near, then the extra clear windows, are drawn last: iso and bg are what they were without them
     from helix.eval import events as EV
     import unittest.mock as um
-    with um.patch("helix.data.denoise.near_windows", lambda *a, **k: []):
+    with um.patch("helix.eval.events.near_windows", lambda *a, **k: []):
         old = EV.event_truth(rec, ck, np.random.default_rng(1))
     keep = lambda meta: [m for m in meta if m["kind"] in ("iso", "bg")]          # noqa: E731
     assert keep(old["meta"]) == keep(tr["meta"])
@@ -1155,7 +1178,7 @@ def test_cell_inputs_matches_the_gather_arithmetic():
     offs = []
     for b in range(cfg.n_bands):
         tau = (t + toff) / dec[b] - cfg.delta[b]
-        offs += [(w % cfg.pw + 0.5) / cfg.pw, (tau / cfg.pt) % 1.0]
+        offs += [(w % cfg.pw + 0.5) / cfg.pw, ((tau + cfg.shift[b]) / cfg.n_tau[b]) % 1.0]
     x = np.stack(offs, 1).astype(np.float32)
     ang = 2 * np.pi * x[..., None] * np.array([1, 2, 3], np.float32)
     ref_aux = np.concatenate([(ref_idx >= 0).astype(np.float32),
@@ -1205,10 +1228,9 @@ def test_cell_neighbors_centre_is_the_covering_token_and_shifts_by_one_patch():
     bl = np.array([271, 271, 542, 1084, 2168])
     rng = np.random.default_rng(0)
     toks = []
-    for b in range(cfg.n_bands):
-        for wb in range(2, 8):
-            for tb in range(2, 12):
-                toks.append(cell_key(1, b, wb * cfg.pw, tb * cfg.pt, cfg))
+    for wb in range(2, 8):                       # a token holds every band: its key names band 0
+        for tb in range(2, 12):
+            toks.append(cell_key(1, 0, wb * cfg.pw, tb * cfg.n_tau[0] - cfg.shift[0], cfg))
     ck = np.array(rng.permutation(toks), np.int64)
     keys = C.fkey(np.full(40, 1), rng.integers(40, 100, 40), rng.integers(20, 60, 40))
     nbr = J.cell_neighbors(keys, ck, bl, cfg, GRID)
@@ -1218,8 +1240,8 @@ def test_cell_neighbors_centre_is_the_covering_token_and_shifts_by_one_patch():
     pc = pixel_cells(g, fw * GRID.fw, ft * GRID.ft + GRID.ft // 2, bl, cfg)
     for j, (dw, dt) in enumerate([(a, c) for a in (-1, 0, 1) for c in (-1, 0, 1)]):
         hit = nbr[:, :, j] >= 0
-        _, _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
-        _, _, wb0, tb0 = unpack_cell_key(pc[hit])
+        _, wb, tb = unpack_cell_key(ck[nbr[:, :, j][hit]])
+        _, wb0, tb0 = unpack_cell_key(pc[hit])
         assert np.array_equal(wb, wb0 + dw) and np.array_equal(tb, tb0 + dt)
 
 
@@ -1326,31 +1348,6 @@ def test_compare_shows_a_difference_carried_by_some_views(tmp_path):
     assert v["mean"] == pytest.approx((v["U"] + v["V"] + v["Y"]) / 3, abs=1e-3)
 
 
-def test_rescore_reads_a_dump_in_todays_definitions(tmp_path):
-    """One dump: rescore's numbers are score_windows' on the same windows; two seed dumps: the
-    mean of the seeds, its interval carrying their spread."""
-    from helix.eval.__main__ import main as cli
-    rng = np.random.default_rng(3)
-    meta = _clear_meta()
-    is_iso = np.array([m["kind"] == "iso" for m in meta])
-    s_bg = rng.random(len(meta))
-    a = np.where(is_iso, rng.random(len(meta)) + 0.5, s_bg)
-    b = np.where(is_iso, rng.random(len(meta)) + 0.2, s_bg)
-    _dump(tmp_path / "a.npz", meta, presence=a, amplitude=s_bg)
-    _dump(tmp_path / "b.npz", meta, presence=b, amplitude=s_bg)
-    assert cli(["rescore", str(tmp_path / "a.npz"), "--boot", "20", "--out", str(tmp_path / "r.json")]) == 0
-    r = json.load(open(tmp_path / "r.json"))
-    ref = W.score_windows(np.repeat(a, N_CELL), meta, n_boot=20)
-    k = "lauc_clear_0.1-0.2"
-    assert r["scores"]["presence"][k] == ref[k] and set(r["headline"]) == {"presence", "amplitude"}
-    assert cli(["rescore", str(tmp_path / "a.npz"), str(tmp_path / "b.npz"), "--boot", "50",
-                "--out", str(tmp_path / "r2.json")]) == 0
-    r2 = json.load(open(tmp_path / "r2.json"))
-    rb = W.score_windows(np.repeat(b, N_CELL), meta, n_boot=5)
-    assert r2["scores"]["presence"][k][0] == pytest.approx((ref[k][0] + rb[k][0]) / 2, abs=1e-4)
-    assert r2["n_seeds"] == 2
-
-
 def test_the_cli_writes_the_window_scores_beside_the_json(tmp_path, monkeypatch):
     """A metric's ``_windows`` arrays leave the JSON for ``<out>.windows.npz``."""
     import helix.eval as E
@@ -1368,111 +1365,3 @@ def test_cell_charge_reads_the_truth_and_zeros_the_rest():
     cells = dict(key=np.array([5, 2, 9], np.int64), q=np.array([50.0, 20.0, 90.0]))
     assert W.cell_charge(cells, [2, 3, 9, 5]).tolist() == [20.0, 0.0, 90.0, 50.0]
     assert W.cell_charge(dict(key=np.zeros(0, np.int64), q=np.zeros(0)), [1]).tolist() == [0.0]
-
-
-# ---- a fine-grid denoiser on a coarse truth ----------------------------------------------------
-
-def _fake_fine(y, lg, qm):
-    """A predictor on the 1 x 4 grid answering fixed per-sub-cell outputs, ``(n, 8)`` in
-    :func:`sub_cells` order of the keys it was built for."""
-    from helix.eval.denoise import sub_cells
-
-    def predict(ev, keys, grid=None):
-        assert C.Grid(*grid) == C.Grid(1, 4)
-        want = sub_cells(predict.parents, GRID, (1, 4)).ravel()
-        pos = {k: i for i, k in enumerate(want.tolist())}
-        j = np.array([pos[k] for k in np.asarray(keys).tolist()], np.int64)
-        return (y.ravel()[j].astype(np.float32), lg.ravel()[j].astype(np.float32), qm.ravel()[j],
-                np.full(len(j), np.nan))
-    return predict
-
-
-def test_sub_cells_tile_their_parent():
-    from helix.eval.denoise import sub_cells
-    keys = C.fkey(np.array([0, 4, 5]), np.array([0, 7, 300]), np.array([-3, 0, 250]))
-    sk = sub_cells(keys, GRID, (1, 4))
-    assert sk.shape == (3, 8) and len(np.unique(sk)) == 24
-    g, w, t = C.unkey(sk.ravel())
-    pg, pw, pt = C.unkey(keys)
-    assert (g == np.repeat(pg, 8)).all() and (w // 2 == np.repeat(pw, 8)).all() and (t // 4 == np.repeat(pt, 8)).all()
-    assert (sub_cells(keys, GRID, GRID).ravel() == keys).all()
-    with pytest.raises(ValueError, match="whole number"):
-        sub_cells(keys, GRID, (3, 4))
-
-
-def test_coarsen_is_the_noisy_or_and_keeps_the_expected_charge():
-    """Presence is 1 - prod(1 - p_i) as log-odds, finite at saturated and uncovered sub-cells; the
-    cell's expected charge P q_mean is the sub-cells' summed p_i q_mean_i; y is the same mean with
-    the point charges; a cell with no covered sub-cell is uncovered; the fine grid is the identity."""
-    from types import SimpleNamespace
-
-    from helix.eval.denoise import UNCOVERED_LOGIT, coarsen, sigmoid
-    rng = np.random.default_rng(0)
-    n = 6
-    parents = C.fkey(np.zeros(n, np.int64), np.arange(n) * 3, np.arange(n) * 5)
-    y = rng.uniform(0, 3, (n, 8)); lg = rng.uniform(-4, 4, (n, 8)); qm = rng.uniform(100, 9000, (n, 8))
-    lg[1, :] = UNCOVERED_LOGIT; y[1] = 0; qm[1] = 0                 # no covered sub-cell
-    lg[2, 3:] = UNCOVERED_LOGIT; y[2, 3:] = 0; qm[2, 3:] = 0         # some
-    lg[3, 0] = 60.0                                                  # one certain sub-cell
-    lg[4, :] = -50.0                                                 # all near-certainly empty
-    fine = _fake_fine(y, lg, qm)
-    fine.parents = parents
-    ev = SimpleNamespace(grid=GRID)
-    co = coarsen(fine, (1, 4))
-    Y, L, QM, SD = co(ev, parents)
-    p = np.where(lg > UNCOVERED_LOGIT, sigmoid(lg), 0.0)
-    P = 1 - np.prod(1 - p, 1)
-    for i in (0, 2, 5):
-        assert L[i] == pytest.approx(np.log(P[i] / (1 - P[i])), rel=1e-5)
-        assert sigmoid(L[i]) * QM[i] == pytest.approx((p[i] * qm[i]).sum(), rel=1e-5)
-        assert Y[i] == pytest.approx(np.log1p((p[i] * C.Q0 * np.expm1(y[i])).sum() / P[i] / C.Q0), rel=1e-5)
-    assert L[1] == UNCOVERED_LOGIT and Y[1] == 0 and QM[1] == 0
-    assert np.isfinite(L).all() and L[3] > 55
-    assert L[4] == pytest.approx(-50 + np.log(8), abs=1e-4)          # P ~ sum p_i, not 0
-    assert QM[4] == pytest.approx(qm[4].mean(), rel=1e-6)            # the equal-p_i weights
-    assert np.isnan(SD).all()
-    fine.parents = C.fkey(np.zeros(1, np.int64), np.zeros(1, np.int64), np.zeros(1, np.int64))
-    k = C.fkey(np.zeros(2, np.int64), np.zeros(2, np.int64), np.array([0, 1]))   # two of its sub-cells
-    out = co(ev, k, grid=(1, 4))
-    np.testing.assert_array_equal(out[1], lg[0, :2].astype(np.float32))
-
-
-def test_subcell_scores_the_fine_charge_against_the_even_spread():
-    """On a 1 x 4 truth: a fine predictor at 1.1 x each sub-cell's charge errs by log 1.1 on every
-    scored sub-cell; a coarse predictor at the TRUE parent charge, spread evenly, is the
-    even-truth floor exactly; the scored sub-cells are the occupied ones of the covered bright
-    parents."""
-    from helix.eval.denoise import UNCOVERED_LOGIT, SubCell
-    from helix.eval.events import events
-    cfg = patch_config(TOK)
-    s = _sample(np.random.default_rng(3), 0, grid=C.Grid(1, 4))
-    ev = next(events(_DS([s]), cfg, torch.device("cpu")))
-    fk, fq = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
-    coarse_rec = C.aggregate(ev.cells, GRID)
-
-    def fine(e, keys, grid=None):
-        assert C.Grid(*grid) == C.Grid(1, 4)
-        q = W.cell_charge(e.cells, keys)
-        return np.log1p(1.1 * q / C.Q0).astype(np.float32), np.full(len(keys), 20.0, np.float32)
-
-    def coarse(e, keys, grid=None):
-        assert C.Grid(*grid) == GRID
-        ok = (J.cell_inputs(keys, e.cell_key, e.band_lengths, cfg, GRID)[0] >= 0).any(1)
-        q = W.cell_charge(coarse_rec, keys)
-        return np.where(ok, np.log1p(q / C.Q0), 0).astype(np.float32), np.where(ok, 20.0, UNCOVERED_LOGIT)
-
-    m = SubCell(fine, coarse, GRID, bright_q=2000.0, n_boot=10)
-    m.add(ev)
-    out = m.result()
-    ck, cq = np.asarray(coarse_rec["key"], np.int64), np.asarray(coarse_rec["q"], np.float64)
-    cov = (J.cell_inputs(ck, ev.cell_key, ev.band_lengths, cfg, GRID)[0] >= 0).any(1)
-    g, w, t = C.unkey(fk)
-    par = C.fkey(g, w // 2, t // 4)
-    want = (fq > 25) & np.isin(par, ck[(cq >= 2000) & cov])
-    assert out["all"]["n"] == int(want.sum()) > 0 and out["n_events"] == 1
-    assert sum(out[v]["n"] for v in ("U", "V", "Y")) == out["all"]["n"]
-    e = out["all"]["median_abs_log_err"]
-    assert e["fine"][0] == pytest.approx(np.log(1.1), abs=1e-4)
-    assert e["even"][0] == pytest.approx(e["even_truth"][0], abs=1e-4) and e["even"][0] > 0.2
-    assert out["all"]["even_over_fine"][0] == pytest.approx(e["even"][0] / e["fine"][0], rel=1e-3)
-    assert out["all"]["frac_called"] == 1.0

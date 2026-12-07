@@ -19,6 +19,20 @@ from _fixtures import sim_file                                     # noqa: E402
 from helix.build import SOURCES, source
 
 
+def _noise_free(img, chain):
+    """What a noise-free plane becomes through the chain's transform alone (no gate, no
+    threshold): its DWT with the dropped finest bands zeroed, reconstructed."""
+    import torch
+    import torch.nn.functional as F
+    from helix.core import wavelet
+    d, nd = chain.cfg["dwt"], int(chain.cfg["threshold"]["drop_finest"])
+    x = torch.as_tensor(np.asarray(img, np.float32))
+    nt = x.shape[1]
+    b, _ = wavelet.wavedec(F.pad(x, (0, (-nt) % (2 ** d["level"]))), d["wavelet"], d["level"], "periodization")
+    b = [v * 0 if i >= len(b) - nd else v for i, v in enumerate(b)]
+    return wavelet.reconstruct(b, d["wavelet"], nt)
+
+
 # ---- building a corpus (helix.build) -----------------------------------------------------
 
 # Corpus builder on the TPC chain — keeps the old star_tpc semantics:
@@ -262,7 +276,7 @@ def test_f0_on_a_real_built_shard(tmp_path):
     f0s, off_rms = [], []
     for gid, r in recon.items():
         c = np.asarray(made[0][gid])
-        truth = chain._rec(chain.dwt_rows(c), d["wavelet"], d["level"], nt).cpu().numpy()[:, :nt]
+        truth = _noise_free(c, chain).cpu().numpy()[:, :nt]
         rr = np.asarray(r)[:, :nt]
         sig = np.abs(c) >= 2
         if sig.any():
@@ -309,7 +323,7 @@ def test_norm_sigma_is_row_indexed_not_gid_indexed():
 
 
 def test_normalization_roundtrips_and_is_sane():
-    from helix.model.tokenize import normalize_values, denormalize_values
+    from helix.model.tokenize import normalize_values
     rng = np.random.default_rng(0)
     gids = np.array([0, 1, 2])
     ns = np.array([[3.0, 2.0], [3.5, 2.5], [4.0, 3.0]], np.float32)
@@ -318,8 +332,7 @@ def test_normalization_roundtrips_and_is_sane():
     sig = ns[np.searchsorted(gids, pg), band]
     val = (rng.standard_normal(n) * sig).astype(np.float32)   # ~1 sigma coefficients
     tok = normalize_values(val, pg, band, gids, ns)
-    np.testing.assert_allclose(denormalize_values(tok, pg, band, gids, ns), val,
-                               rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.sinh(tok) * sig, val, rtol=1e-4, atol=1e-4)   # it inverts
     # arcsinh(v/sigma) on ~1-sigma data must be O(1) and roughly symmetric —
     # a wrong sigma shows up here as a grossly mis-scaled distribution.
     assert 0.3 < np.std(tok) < 3.0, f"token std {np.std(tok):.3f} out of range"
@@ -368,21 +381,3 @@ def test_every_source_has_what_build_needs(name):
 def test_an_unknown_source_is_refused():
     with pytest.raises(SystemExit, match="unknown source"):
         source("nope")
-
-
-def test_no_script_names_a_retired_entry_point():
-    """The builders are ``python -m helix.build SOURCE`` (they replaced build_coeff_corpus.py,
-    helix.tpc.sbnd_run, helix.optical.goop_run and then scripts/build_{sim,sbnd,goop}.py, with the
-    --backend / --mode flags), the verifier is ``helix.data.verify``, the bin grid ``python -m
-    helix.data.bins`` and training ``scripts/submit.sh``: a shipped script or study still naming
-    a retired one fails at its first task."""
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    retired = ("build_coeff_corpus.py", "helix.tpc.sbnd_run", "helix.optical.goop_run", "--backend",
-               "--mode serial", "scripts/build_sim.py", "scripts/build_sbnd.py", "scripts/build_goop.py",
-               "scripts/train.sh", "helix.data.coeff_verify", "derive_coeff_bins.py")
-    files = [*(root / "scripts").glob("*.sh"), *(root / "scripts").glob("*.py"), *(root / "configs").rglob("*.yaml")]
-    for p in sorted(files):
-        code = [ln for ln in p.read_text().splitlines() if not ln.strip().startswith("#")]
-        used = [ln for ln in code if any(r in ln for r in retired)]
-        assert not used, f"{p.relative_to(root)}: {used}"

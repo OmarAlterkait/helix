@@ -12,8 +12,8 @@ slice per event; ``plane_gid`` is a column. This is pimm-data's own offset idiom
 
 One shard family per modality (``{name}_coeff_*.h5``, ``{name}_cells_*.h5``), joined by
 identity. The on-disk layout is the shared contract of ``docs/ARCHITECTURE.md`` §5 (Shard formats); this reader
-implements it with **standalone h5py** (no helix import at read time — no cycle),
-and is round-trip golden-tested against helix's reference codec.
+implements it with h5py over the whole shard (helix's reference codec, :mod:`helix.core.coeff_io`,
+reads one event at a time and is the round-trip oracle the tests hold this reader to).
 
 Layout::
 
@@ -22,7 +22,7 @@ Layout::
                     sigma_norm, basis_digest, removal_json, threshold_json
              datasets: band_lengths (n_bands,), gids (G,), n_wires (G,),
                        [norm_sigma (G, n_bands)]
-    /coord   band uint8, plane_gid uint8, wire int32, tau int32   (all (M,))
+    /coord   band uint8, plane_gid int32, wire int32, tau int32   (all (M,))
              event_offset int64 (n_events+1,); sigma_threshold f32 (n_events,G,n_bands)
     /value   float32 (M,)
     /ident   run (n_events,), source_file (n_events,), event int64 (n_events,)
@@ -48,17 +48,15 @@ shards and emits a **nested** dict with a ``coeff`` part of per-coefficient rows
 fine grid, one record per event (:mod:`helix.data.cells`), for downstream and
 evaluation configs only -- pretraining never opens it.
 This dataset only yields ROWS — tokenization belongs to the model side and lives
-in ``helix.model.tokenize`` (:class:`helix.model.tokenize.CoeffTokenize`), which a recipe
-registers into :data:`pimm_data.TRANSFORMS`. The shard tables the tokenizer needs
+in ``helix.model.tokenize`` (:class:`helix.model.tokenize.CoeffTokenize`), whose name
+``helix.integrations.pimm`` registers into pimm's transforms. The shard tables the tokenizer needs
 (``gids``/``n_wires``/``band_lengths``/``norm_sigma``) ride along in
 ``sample['coeff']['_meta']`` so a DataLoader worker is self-sufficient.
 
-Canonical Collect (coeff rows = one part, offset counts coeffs/event)::
+The training pipeline (``configs/pimm/fm.py``)::
 
-    CoeffTPCDataset(data_root=..., dataset_name='...', transform=[
-        dict(type='Collect', parts={'coeff': dict(
-            keys=('band', 'plane_gid', 'wire', 'tau', 'value'), feat_keys=('value',),
-            offset_keys_dict=dict(offset='band'))})])
+    transform=[dict(type="CoeffTokenize", part="coeff", cfg=dict(pw=8, tt=32)),
+               dict(type="CoeffCollect", part="coeff")]
 
 Registered in :data:`pimm_data.DATASETS`.
 """
@@ -403,8 +401,6 @@ class CoeffTPCDataset(ShardEventDataset):
         modalities=('coeff',),
         dataset_name='coeff_tpc',
         transform=None,
-        loop=1,
-        max_len=-1,
         ignore_index=-1,
         holdout=None,
         split_role=None,
@@ -424,7 +420,6 @@ class CoeffTPCDataset(ShardEventDataset):
             raise ValueError("modalities must include 'coeff': 'cells' is checked against the coeff event's "
                              "identity, so load it with 'coeff'")
         self._dataset_name = dataset_name
-        self._max_len = max_len
         # Strict, unlike the other datasets: the corpus is built by hundreds of independent jobs, and
         # a cells shard short of its coeff shard would otherwise ALIGN quietly on what it found --
         # a silently shorter corpus.
@@ -449,7 +444,7 @@ class CoeffTPCDataset(ShardEventDataset):
 
         super().__init__(
             split=split, data_root=data_root,
-            transform=transform, ignore_index=ignore_index, loop=loop,
+            transform=transform, ignore_index=ignore_index, loop=1,
         )
         # AFTER super().__init__, because `data_list` is what the base class
         # builds there. Calling it before gets an AttributeError, and calling it
@@ -461,8 +456,9 @@ class CoeffTPCDataset(ShardEventDataset):
     def _subset(self, n, seed):
         """Keep a fixed random ``n`` of this split's events, in corpus order.
 
-        The label-efficiency control: a downstream task trained on 64, 256, ... labelled
-        events. The draw is a prefix of one permutation of the split (``seed``), so the subsets
+        A run's length in events (FMTrainer's ``events`` / ``cooldown_frac`` budget) and the
+        label-efficiency control (a downstream task trained on 64, 256, ... labelled events) are
+        both this. The draw is a prefix of one permutation of the split (``seed``), so the subsets
         of one seed are NESTED -- a larger arm holds every event of a smaller one -- and
         independent of the GPU count and the loader.
         """

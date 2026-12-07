@@ -62,7 +62,9 @@ _helix_env_py=$(_helix_env_pick_py) || {
   echo "              or run inside the container where /opt/pimm/.venv has one." >&2
   return 1 2>/dev/null || exit 1
 }
-_helix_env_out=$(PYTHONPATH="$HELIX_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+# From HELIX_ROOT: a script read from stdin puts the working directory first on sys.path, so run
+# from another checkout it would import THAT checkout's helix.paths (and its site profile).
+_helix_env_out=$(cd "$HELIX_ROOT" && PYTHONPATH="$HELIX_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
   "$_helix_env_py" - <<'PY'
 import shlex
 from helix import paths

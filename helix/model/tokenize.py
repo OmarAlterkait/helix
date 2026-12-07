@@ -1,20 +1,18 @@
-"""Coefficient normalisation — the stateless front half of the FM tokenizer.
+"""The FM tokenizer: coefficient rows -> patch tokens. Pure numpy, no learnable parameters.
 
-Pure numpy, zero learnable parameters: this is DATA shaping, and it lives in helix
-because the *logic* belongs with the model's representation, while the transform
-that runs it in a DataLoader worker is pimm's (see COEFF_CORPUS_DESIGN at tag archive-2026-11 §1).
+* normalisation (:func:`normalize_values`): the corpus stores RAW coefficients plus a
+  per-``(plane, band)`` table ``norm_sigma``; the model consumes ``arcsinh(value / sigma)``, so
+  the corpus stays basis-faithful while the normalisation stays a tokenizer concern;
+* the patch geometry (:class:`PatchConfig`): a token holds every band of ``pw`` wires x ``tt``
+  ticks, keyed by (plane, wire block, tick block) (:func:`cell_key`), with its RoPE time;
+* :func:`assemble` (rows -> tokens) and :class:`CoeffTokenize`, the same as a duck-typed
+  DataLoader transform (``helix.integrations.pimm`` registers its name into pimm).
 
-The corpus stores RAW coefficients plus a per-``(plane, band)`` table
-``norm_sigma``; the model consumes ``arcsinh(value / sigma)``. That split is what
-lets the corpus be basis-faithful while the normalisation stays a tokenizer
-concern.
-
-**The indexing trap this module exists to close.** ``norm_sigma`` rows are ordered
-by POSITION in ``gids`` — the sorted plane set actually present — not by gid
-value. They coincide only when gids are contiguous ``0..G-1``. A detector with a
-dead or absent plane (gids ``[0,1,2,4,5]``) makes ``norm_sigma[gid]`` silently
-select the wrong plane's sigma, or run off the end. Always resolve through
-:func:`gid_rows`.
+**The indexing trap.** ``norm_sigma`` rows are ordered by POSITION in ``gids`` -- the sorted
+plane set actually present -- not by gid value. They coincide only when gids are contiguous
+``0..G-1``. A detector with a dead or absent plane (gids ``[0,1,2,4,5]``) makes
+``norm_sigma[gid]`` silently select the wrong plane's sigma, or run off the end. Always resolve
+through :func:`gid_rows`.
 """
 from __future__ import annotations
 
@@ -22,7 +20,7 @@ import numpy as np
 
 from helix.core.xp import namespace
 
-__all__ = ["gid_rows", "sigma_for_rows", "normalize_values", "denormalize_values"]
+__all__ = ["gid_rows", "sigma_for_rows", "normalize_values"]
 
 
 def gid_rows(plane_gid, gids):
@@ -64,12 +62,6 @@ def normalize_values(value, plane_gid, band, gids, norm_sigma, *, eps=1e-6):
     return np.arcsinh(np.asarray(value, np.float32) / sig).astype(np.float32)
 
 
-def denormalize_values(tok, plane_gid, band, gids, norm_sigma, *, eps=1e-6):
-    """Inverse of :func:`normalize_values` (for reconstruction / debugging)."""
-    sig = np.maximum(sigma_for_rows(plane_gid, band, gids, norm_sigma), eps)
-    return (np.sinh(np.asarray(tok, np.float32)) * sig).astype(np.float32)
-
-
 # ---- the patch tokenizer ----------------------------------------------------
 
 from dataclasses import dataclass
@@ -79,35 +71,70 @@ from dataclasses import dataclass
 class PatchConfig:
     """Patch geometry + time-coordinate constants of the FM tokenizer.
 
-    PW=16 wires x PT=8 band-ticks -> 128 slots, over the first 4 bands (A4, D4,
-    D3, D2; D1 is dropped).
+    A token holds every band's coefficients (A4, D4, D3, D2; D1 is dropped) over ``pw`` wires x
+    ``tt`` ticks: ``n_tau[b] = tt >> lev[b]`` per band and wire (tt=32: 2 A4 + 2 D4 + 4 D3 + 8 D2 =
+    16), slots wire-major and band-major within a wire (pw=8: 128 slots). A band's coefficient
+    ``tau`` sits at tick ``(tau + delta[b]) * 2**lev[b]``, so A4 and D4 at the same ``tau`` are 48
+    ticks apart; each band is shifted by a whole number of coefficients (``shift``) so that a
+    token's bands cover the same ticks (to the 4 ticks the shift's rounding leaves between them).
+    A token's tick span, key and ``t_phys`` are band 0's.
     """
-    pw: int = 16
-    pt: int = 8
+    pw: int = 8
+    tt: int = 32                                      # ticks per token
     n_bands: int = 4                                  # A4,D4,D3,D2 (D1 dropped)
     lev: tuple = (4, 4, 3, 2)                         # DWT level per band
     delta: tuple = (-2.38, 0.62, 0.75, 0.50)          # per-band tick offset
-    toff: tuple = (-17.4, 2.6, 5.5)                   # U,V,Y sensor->drift (pb_labels.TOFF)
+    toff: tuple = (-17.4, 2.6, 5.5)                   # U,V,Y: each plane's response-time offset (ticks)
+
+    def __post_init__(self):
+        if any(self.tt % (1 << int(v)) for v in self.lev[:self.n_bands]):
+            raise ValueError(f"tt={self.tt} is not a whole number of coefficients in every band "
+                             f"(levels {self.lev[:self.n_bands]})")
+        if min(self.shift) < 0:
+            raise ValueError(f"tt={self.tt} is shorter than the bands' offsets (shift {self.shift}): "
+                             f"a band's first coefficients would fall before tick block 0")
+
+    @property
+    def n_tau(self) -> tuple:
+        """Coefficients of each band per wire of a token."""
+        return tuple(self.tt >> int(v) for v in self.lev[:self.n_bands])
+
+    @property
+    def shift(self) -> tuple:
+        """Per band, added to ``tau`` before tiling: the whole coefficients that align the bands'
+        tick offsets (``delta``), plus one token so it is never negative."""
+        return tuple(n + int(np.floor(d + 0.5)) for n, d in zip(self.n_tau, self.delta))
+
+    @property
+    def slot_off(self) -> tuple:
+        """Per band, its first slot within a wire's run of slots."""
+        return tuple(int(v) for v in np.cumsum((0,) + self.n_tau[:-1]))
+
+    @property
+    def wire_slots(self) -> int:
+        """Slots per wire of a token."""
+        return sum(self.n_tau)
 
     @property
     def n_slot(self) -> int:
-        return self.pw * self.pt
+        return self.pw * self.wire_slots
 
-
-#: Keys a recorded tokenizer cfg may hold that configure nothing any more. ``cell_t`` chose the
-#: RoPE time coordinate; the only accepted value was the patch's grid centre (a coordinate from
-#: the cell's own coefficients would leak the masked target into its position), and every
-#: resolved config written before its removal records it.
-RETIRED_KEYS = ("cell_t",)
+    @property
+    def slot_band(self) -> tuple:
+        """Per slot, its band: the bin edges its value is binned with."""
+        return tuple(b for b, n in enumerate(self.n_tau) for _ in range(n)) * self.pw
 
 
 def patch_config(cfg) -> PatchConfig:
-    """A :class:`PatchConfig` from a config dict (a run's recorded one included): lists become
-    tuples (JSON has none) and :data:`RETIRED_KEYS` are dropped."""
+    """A :class:`PatchConfig` from a config dict (a run's recorded one included; lists become
+    tuples, JSON has none). The patch shape (``pw``, ``tt``) must be written: a missing cfg or
+    one without them is refused, never read as the default geometry."""
     if isinstance(cfg, PatchConfig):
         return cfg
-    return PatchConfig(**{k: tuple(v) if isinstance(v, list) else v
-                          for k, v in dict(cfg or {}).items() if k not in RETIRED_KEYS})
+    missing = [k for k in ("pw", "tt") if k not in dict(_require_cfg(cfg))]
+    if missing:
+        raise ValueError(f"tokenizer cfg {dict(cfg)} lacks {missing}: write the patch shape the model trains with")
+    return PatchConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in dict(cfg).items()})
 
 
 def _require_cfg(cfg):
@@ -117,23 +144,23 @@ def _require_cfg(cfg):
     if cfg is None:
         raise ValueError(
             "cfg is REQUIRED: pass the PatchConfig the model was trained with "
-            "(a default geometry would silently mis-tokenize a pw/pt variant).")
+            "(a default geometry would silently mis-tokenize a pw/tt variant).")
     return cfg
 
 
 # --------------------------------------------------------------------------
 # cell identity
 # --------------------------------------------------------------------------
-# Bit layout of a cell key. A cell is one (plane, band, wire-block, tick-block)
-# patch, and the key packs those four into one int64 so np.unique can find the
-# distinct cells in a single pass.
+# Bit layout of a cell key. A cell is one (plane, wire-block, tick-block) patch, and
+# the key packs those three into one int64 so np.unique can find the distinct cells
+# in a single pass.
 #
 #   bits 40+    plane_gid
-#   bits 36-39  band        (4 bits -> up to 16 bands)
+#   bits 36-39  zero
 #   bits 18-35  wire block  (18 bits)
 #   bits 0-17   tick block  (18 bits)
-_CELL_BAND_SHIFT, _CELL_WB_SHIFT, _CELL_GID_SHIFT = 36, 18, 40
-_CELL_BLOCK_MASK, _CELL_BAND_MASK = 0x3FFFF, 0xF
+_CELL_WB_SHIFT, _CELL_GID_SHIFT = 18, 40
+_CELL_BLOCK_MASK = 0x3FFFF
 #: plane_gid occupies bits 40..62 — bit 63 is the sign, so it must stay clear.
 _CELL_GID_MASK = (1 << 23) - 1
 
@@ -146,44 +173,50 @@ def cell_key(plane_gid, band, wire, tau, cfg=None):
     agree with :func:`assemble` on which coefficients share a cell, and the only
     way to agree is to run the same packing.
 
-    ``wire``/``tau`` are RAW coordinates; the patch division happens here, so a
-    caller never has to know ``pw``/``pt``. Returns int64, directly comparable
-    against the keys :func:`assemble` builds.
+    ``wire``/``tau`` are RAW coordinates of a coefficient in ``band``; the patch
+    division happens here (``tau`` is tiled by its band's ``shift`` and ``n_tau``),
+    so a caller never has to know the geometry. Returns int64, directly comparable
+    against the keys :func:`assemble` builds. A token holds every band, so the key
+    does not name one.
     """
     cfg = _require_cfg(cfg)
     xp = namespace(plane_gid, band, wire, tau)
     plane_gid = xp.asarray(plane_gid, xp.int64)
     band = xp.asarray(band, xp.int64)
-    wb = xp.asarray(wire, xp.int64) // cfg.pw
-    tb = xp.asarray(tau, xp.int64) // cfg.pt
     # Check BOTH ends of every field. Guarding only .max() left the two cheapest
     # routes to the aliasing this raises about wide open: a single negative tau
     # is all-ones in two's complement, so `| tb` sets every bit and the key
     # becomes exactly -1 — collapsing rows from different planes, bands and
     # wires into ONE cell, while max(tb)=0 sails past an upper-bound-only check.
-    # plane_gid was unbounded entirely: gid 2**24 wraps to gid 0.
+    # plane_gid was unbounded entirely: gid 2**24 wraps to gid 0. The band is
+    # checked first: it indexes the per-band geometry below.
+    _check_field("band", band, cfg.n_bands - 1, xp)
+    wb = xp.asarray(wire, xp.int64) // cfg.pw
+    tb = (xp.asarray(tau, xp.int64) + xp.asarray(cfg.shift, xp.int64)[band]) \
+        // xp.asarray(cfg.n_tau, xp.int64)[band]
     for name, a, hi in (("wire block", wb, _CELL_BLOCK_MASK),
                         ("tick block", tb, _CELL_BLOCK_MASK),
-                        ("band", band, _CELL_BAND_MASK),
                         ("plane_gid", plane_gid, _CELL_GID_MASK)):
-        if not xp.size(a):
-            continue
-        lo_v, hi_v = int(a.min()), int(a.max())
-        if lo_v < 0 or hi_v > hi:
-            raise ValueError(
-                f"{name} out of range [0, {hi}]: got [{lo_v}, {hi_v}]. The key "
-                f"would silently alias distinct cells (a negative value sets "
-                f"every bit; an over-range one wraps).")
-    return ((plane_gid << _CELL_GID_SHIFT) | (band << _CELL_BAND_SHIFT)
-            | (wb << _CELL_WB_SHIFT) | tb)
+        _check_field(name, a, hi, xp)
+    return (plane_gid << _CELL_GID_SHIFT) | (wb << _CELL_WB_SHIFT) | tb
+
+
+def _check_field(name, a, hi, xp):
+    if not xp.size(a):
+        return
+    lo_v, hi_v = int(a.min()), int(a.max())
+    if lo_v < 0 or hi_v > hi:
+        raise ValueError(
+            f"{name} out of range [0, {hi}]: got [{lo_v}, {hi_v}]. The key "
+            f"would silently alias distinct cells (a negative value sets "
+            f"every bit; an over-range one wraps).")
 
 
 def unpack_cell_key(key):
-    """Inverse of :func:`cell_key`: ``(plane_gid, band, wire_block, tick_block)``."""
+    """Inverse of :func:`cell_key`: ``(plane_gid, wire_block, tick_block)``."""
     xp = namespace(key)
     key = xp.asarray(key, xp.int64)
     return (key >> _CELL_GID_SHIFT,
-            (key >> _CELL_BAND_SHIFT) & _CELL_BAND_MASK,
             (key >> _CELL_WB_SHIFT) & _CELL_BLOCK_MASK,
             key & _CELL_BLOCK_MASK)
 
@@ -253,8 +286,8 @@ def pixel_cells(plane_gid, wire, tick, band_lengths, cfg=None):
 
 
 def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
-             norm_sigma, cfg=None, dead_frac=0.0, rng=None, wire_valid=None):
-    """Coefficient rows -> per-band 2-D patch tokens (stateless, pure numpy).
+             norm_sigma, cfg=None, wire_valid=None):
+    """Coefficient rows -> 2-D patch tokens holding every band (stateless, pure numpy).
 
     Values are normalised to ``arcsinh(raw / norm_sigma)`` per (plane, band).
 
@@ -271,7 +304,8 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     wire = np.asarray(wire, np.int64); tau = np.asarray(tau, np.int64)
     value = np.asarray(value, np.float32)
     bl = np.asarray(band_lengths, np.int64)
-    pw, pt, nslot = cfg.pw, cfg.pt, cfg.n_slot
+    pw, S, nslot = cfg.pw, cfg.wire_slots, cfg.n_slot
+    n_tau, shift, off = (np.asarray(v, np.int64) for v in (cfg.n_tau, cfg.shift, cfg.slot_off))
 
     keep = band < cfg.n_bands                        # D1 (and beyond) dropped
     band, plane_gid, wire, tau = band[keep], plane_gid[keep], wire[keep], tau[keep]
@@ -281,13 +315,11 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     ratio = (np.asarray(value, np.float32) / sig_row).astype(np.float32)
     val = np.arcsinh(ratio).astype(np.float32)          # == normalize_values(...)
 
-    wb, tb = wire // pw, tau // pt
     key = cell_key(plane_gid, band, wire, tau, cfg)
     uniq, cell = np.unique(key, return_inverse=True)
     n_cells = len(uniq)
-    slot = (wire % pw) * pt + (tau % pt)
-    cell_gid, cell_band, cell_wb, cell_tb = (
-        a.astype(np.int64) for a in unpack_cell_key(uniq))
+    slot = (wire % pw) * S + off[band] + (tau + shift[band]) % n_tau[band]
+    cell_gid, cell_wb, cell_tb = (a.astype(np.int64) for a in unpack_cell_key(uniq))
 
     occ = np.zeros((n_cells, nslot), bool)
     inp = np.zeros((n_cells, nslot), np.float32)
@@ -308,98 +340,45 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     inp[cell, slot] = val
     # The target IS the (normalised) input: real detector data has no noise-free
     # counterpart, so masked prediction infers the hidden coefficients from context
-    # (Noise2Self). `tgt` differs from `inp` only where augmentation (dead_frac)
-    # blanked the input.
+    # (Noise2Self).
     tgt[cell, slot] = val
 
-    # valid slots: wire-in-block < plane n_wires, tick-in-block < band length.
+    # valid slots: wire-in-block < plane n_wires, the slot's coefficient inside its band.
     # n_wires is resolved through gid_rows, NOT n_wires[gid] — they coincide only
     # for contiguous gids.
     nw = np.asarray(n_wires, np.int64)[gid_rows(cell_gid, gids)]
-    Lb = bl[cell_band]
     wi = np.arange(pw)[None, :]
-    ti = np.arange(pt)[None, :]
+    sb = np.asarray(cfg.slot_band[:S], np.int64)                  # (S,): each slot's band
+    tau_s = cell_tb[:, None] * n_tau[sb] + (np.arange(S) - off[sb]) - shift[sb]
     wok = (cell_wb[:, None] * pw + wi) < nw[:, None]
     if wire_valid is not None:
         wv = np.asarray(wire_valid, bool)
         w_abs = np.minimum(cell_wb[:, None] * pw + wi, wv.shape[1] - 1)
         wok &= wv[gid_rows(cell_gid, gids)[:, None], w_abs]
-    tok = (cell_tb[:, None] * pt + ti) < Lb[:, None]
+    tok = (tau_s >= 0) & (tau_s < bl[sb][None, :])
     valid = (wok[:, :, None] & tok[:, None, :]).reshape(n_cells, nslot)
-
-    dead = np.zeros((n_cells, pw), bool)
-    if dead_frac > 0:                                 # wire-kill augmentation
-        rng = np.random.default_rng() if rng is None else rng
-        kill = rng.random((n_cells, pw)) < dead_frac
-        dead = kill & ((cell_wb[:, None] * pw + wi) < nw[:, None])
-        ks = np.repeat(dead, pt, axis=1)
-        inp[ks] = 0.0
-        occ[ks] = False                               # killed -> not active input
-        # targets/valid unchanged: the model must still predict a dead wire
 
     # RoPE time coord: the centre of the patch's tick range, which depends only on WHICH cell it
     # is (never on its contents: `t_phys` is the masked tokens' position), TOFF-corrected so
-    # planes share a zero.
-    dec = (1 << np.asarray(cfg.lev, np.int64)).astype(np.float32)
+    # planes share a zero. A token's range is its band 0's.
+    dec = np.float32(1 << int(cfg.lev[0]))
     toff = np.asarray(cfg.toff, np.float32)
-    center_tau = cell_tb.astype(np.float32) * pt + pt / 2.0
-    cell_t = ((center_tau + np.asarray(cfg.delta, np.float32)[cell_band]) * dec[cell_band]
-              - toff[cell_gid % 3]).astype(np.float32)
+    nt = np.float32(n_tau[0])
+    center_tau = cell_tb.astype(np.float32) * nt + nt / 2.0 - np.float32(shift[0])
+    cell_t = ((center_tau + np.float32(cfg.delta[0])) * dec - toff[cell_gid % 3]).astype(np.float32)
 
     return dict(
         band=band, val=val, cell=cell.astype(np.int64),
         slot=slot.astype(np.int64), n_cells=n_cells,
         occ=occ.astype(np.float32), inp=inp, tgt=tgt, valid=valid,
-        dead=dead.astype(np.float32), cell_band=cell_band, cell_gid=cell_gid,
+        cell_gid=cell_gid,
         # The sorted unique cell keys, in CELL-INDEX order — so `cell_key(...)`
         # for a pixel can be searchsorted into this to find its feature row.
         # Returned rather than recomputed by callers: `np.unique` already
         # produced it here, and a second derivation is a second chance to drift.
         cell_key=uniq.astype(np.int64),
         cell_t=cell_t, cell_wire=(cell_wb * pw).astype(np.float32),
-        # Integer block indices. cell_wire carries wb*pw already, but as float32
-        # for RoPE; cell_tb has no exact twin (`cell_t` is a float physical
-        # time). Without these two the token grid cannot be mapped back to
-        # (wire, tau) — see `detokenize`.
-        cell_wb=cell_wb, cell_tb=cell_tb,
     )
-
-
-# ---- the inverse: tokens -> coefficient rows -------------------------------
-
-def _rows_from_grid(occ_mask, values, cell_band, cell_gid, cell_wb, cell_tb, *, gids, norm_sigma, cfg):
-    """An occupancy mask over the (cell, slot) grid -> coeff rows, the token ``arcsinh(raw/sigma)``
-    read back as ``sinh(v) * sigma``. ``(cell, slot)`` is a bijection with ``(plane_gid, band,
-    wire, tau)`` given the per-cell block indices, so this inverts the scatter exactly."""
-    cfg = _require_cfg(cfg)
-    pw, pt = cfg.pw, cfg.pt
-    cell, slot = np.nonzero(np.asarray(occ_mask))
-    band = np.asarray(cell_band, np.int64)[cell]
-    plane_gid = np.asarray(cell_gid, np.int64)[cell]
-    wire = np.asarray(cell_wb, np.int64)[cell] * pw + slot // pt
-    tau = np.asarray(cell_tb, np.int64)[cell] * pt + slot % pt
-    sig = np.maximum(sigma_for_rows(plane_gid, band, gids, norm_sigma), 1e-6)   # undo the normalisation
-    value = (np.sinh(np.asarray(values, np.float32)[cell, slot]) * sig).astype(np.float32)
-    return dict(band=band.astype(np.uint8), plane_gid=plane_gid.astype(np.int32),
-                wire=wire.astype(np.int32), tau=tau.astype(np.int32), value=value)
-
-
-def detokenize(tok, *, gids, norm_sigma, cfg=None, values_key="inp"):
-    """Exact inverse of :func:`assemble` — tokens back to coefficient rows.
-
-    Returns ``{band, plane_gid, wire, tau, value}``, the same columns a
-    ``CoeffEvent`` carries, so a round trip is directly comparable against the
-    rows that went in (up to ordering, and minus the bands ``assemble`` drops:
-    it keeps only ``band < cfg.n_bands``).
-
-    Exact only for ``dead_frac == 0``: the wire-kill augmentation zeroes ``inp``
-    and clears ``occ``, which is deliberately destructive.
-    """
-    cfg = _require_cfg(cfg)
-    return _rows_from_grid(np.asarray(tok["occ"]).astype(bool), tok[values_key],
-                           tok["cell_band"], tok["cell_gid"],
-                           tok["cell_wb"], tok["cell_tb"],
-                           gids=gids, norm_sigma=norm_sigma, cfg=cfg)
 
 
 def bin_centroids_ratio(edges, cent_ratio=None):
@@ -477,15 +456,14 @@ def _close_open_edges(edges):
 NW_MAX = 1969.0
 
 #: ``assemble`` output name -> the name the FM gathers from its batch.
-FM_RENAME = {"cell_band": "band_id", "cell_gid": "plane_id",
-             "cell_t": "t_phys", "cell_wire": "wire_pos"}
+FM_RENAME = {"cell_gid": "plane_id", "cell_t": "t_phys", "cell_wire": "wire_pos"}
 
 
 def to_fm(tok: dict, *, nw_max: float = NW_MAX) -> dict:
     """Tokenizer output -> the key names the FM consumes.
 
     ``assemble`` speaks in cells (``cell_*``); the model gathers
-    ``band_id``/``plane_id``/``t_phys``/``wire_pos`` plus a ``wirefeat`` derived
+    ``plane_id``/``t_phys``/``wire_pos`` plus a ``wirefeat`` derived
     here.
 
     Pass ``nw_max=meta['n_wires'].max()`` to derive the normaliser from the
@@ -540,42 +518,30 @@ class CoeffTokenize:
 
     scope = "sample"
 
-    def __init__(self, part="coeff", cfg=None, dead_frac=0.0, seed=None, gids=None,
-                 n_wires=None, band_lengths=None, norm_sigma=None):
-        cfg = _require_cfg(cfg)
+    def __init__(self, part="coeff", cfg=None):
         self.part = part
         self.cfg = patch_config(cfg)
-        self.dead_frac = float(dead_frac)
-        self.seed = seed
-        self._override = dict(gids=gids, n_wires=n_wires,
-                              band_lengths=band_lengths, norm_sigma=norm_sigma)
 
     def _meta(self, sub):
-        """Shard metadata: explicit constructor args win, else the sample's
-        ``_meta`` (surfaced by the dataset from the shard ``/config``)."""
+        """Shard metadata: the sample's ``_meta`` (surfaced by the dataset from the shard
+        ``/config``)."""
         meta = dict(sub.get("_meta") or {})
-        for k, v in self._override.items():
-            if v is not None:
-                meta[k] = v
         missing = [k for k in ("gids", "n_wires", "band_lengths", "norm_sigma")
                    if meta.get(k) is None]
         if missing:
             raise KeyError(
-                f"CoeffTokenize needs {missing} — pass them to the constructor or "
-                "have the dataset put them in sample['{}']['_meta']".format(self.part))
+                f"CoeffTokenize needs {missing} in sample['{self.part}']['_meta'] (the dataset "
+                "surfaces them from the shard's /config)")
         return meta
 
     def __call__(self, data):
         sub = data[self.part]
         m = self._meta(sub)
-        rng = None if self.seed is None else np.random.default_rng(
-            self.seed ^ _name_hash(data.get("name", "")))
         tok = assemble(
             sub["band"], sub["plane_gid"], sub["wire"], sub["tau"],
             np.asarray(sub["value"]).reshape(-1),
             gids=m["gids"], n_wires=m["n_wires"], band_lengths=m["band_lengths"],
-            norm_sigma=m["norm_sigma"], cfg=self.cfg,
-            dead_frac=self.dead_frac, rng=rng, wire_valid=m.get("wire_valid"))
+            norm_sigma=m["norm_sigma"], cfg=self.cfg, wire_valid=m.get("wire_valid"))
         n_cells = tok.pop("n_cells")
         # Emit the names the model gathers, not assemble()'s cell_* vocabulary.
         # It must run HERE, before the terminal Collect — Collect selects by

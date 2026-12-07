@@ -18,7 +18,7 @@ torch = pytest.importorskip("torch")
 import torch.nn.functional as F                                    # noqa: E402
 
 from helix.model import build_fm                                   # noqa: E402
-from helix.model.loss import cat_head_sparse, losses_cat            # noqa: E402
+from helix.model.loss import cat_head_sparse                        # noqa: E402
 from helix.model.tokenize import CoeffTokenize, patch_config        # noqa: E402
 
 NS, K, D = 3, 2, 8
@@ -33,6 +33,7 @@ class Head:
         self.occ_head = torch.nn.Linear(D, NS).double()
         self.val_head = torch.nn.Linear(D, NS * K).double()
         self.bin_edges = torch.tensor([[-1e18, 0.0, 1e18]]).double()
+        self.slot_band = torch.zeros(NS, dtype=torch.long)       # FMModel.slot_band
 
 
 def _outcomes():
@@ -44,7 +45,7 @@ def _batch(outcomes):
     o = torch.tensor(outcomes)
     n = len(outcomes)
     return dict(occ=(o >= 0).double(), tgt=torch.where(o == 1, 1.0, -1.0).double(),
-                valid=torch.ones(n, NS, dtype=torch.bool), band_id=torch.zeros(n, dtype=torch.long))
+                valid=torch.ones(n, NS, dtype=torch.bool))
 
 
 def _nats(h, feat, outcome):
@@ -71,29 +72,24 @@ def test_separately_averaged_terms_are_not_a_likelihood():
     assert abs(sum(math.exp(-old(o)) for o in _outcomes()) - 1) > 0.5
 
 
-def test_sparse_is_dense_and_the_sums_add_over_events():
-    """The value head's sparse path forms the dense sums, and the nats of two sets of rows add: no
-    per-event denominator is hidden in them."""
+def test_the_sums_add_over_events():
+    """The nats of two sets of rows add: no per-event denominator is hidden in them."""
     h = Head()
     out = _outcomes()
     B = _batch(out)
     feat = torch.randn(len(out), D, generator=torch.Generator().manual_seed(3)).double()
     rows = torch.arange(len(out))
     got = cat_head_sparse(h, feat, B, rows)
-    occ = h.occ_head(feat) * h.readout_mult
-    val = (h.val_head(feat) * h.readout_mult).view(-1, NS, K)
-    ref = losses_cat(occ, val, B, torch.ones(len(out), dtype=torch.bool), h.bin_edges)
-    for a, b in zip(got, ref):
-        assert float(a) == pytest.approx(float(b), rel=1e-6)
     parts = [cat_head_sparse(h, feat[s], B, rows[s]) for s in (slice(0, 7), slice(7, None))]
     for j in range(3):
         assert float(sum(p[j] for p in parts)) == pytest.approx(float(got[j]), rel=1e-6)
 
 
 # ------------------------------------------------------------------------------------ the step
-CFG = patch_config(dict(pw=16, pt=8))
+CFG = patch_config(dict(pw=8, tt=32))
 GEO = dict(gids=np.arange(3), n_wires=np.array([40, 33, 16]), band_lengths=np.array([17, 17, 34, 68, 136]))
-SMALL = dict(n_slot=128, n_band=4, n_plane=3, d=64, blocks=2, dec_blocks=1, heads=4, n_bins=8)
+SMALL = dict(n_slot=CFG.n_slot, slot_band=CFG.slot_band, n_band=4, n_plane=3, d=64, blocks=2, dec_blocks=1,
+             n_bins=8)
 
 
 def _fm(**kw):
@@ -111,7 +107,7 @@ def _event(seed=0):
     u = np.unique(np.stack([b, g, w, t], 1), axis=0)
     s = dict(name="ev", coeff=dict(band=u[:, 0], plane_gid=u[:, 1], wire=u[:, 2], tau=u[:, 3],
                                    value=rng.normal(size=len(u)) * 4, _meta=dict(norm_sigma=np.ones((3, 5)), **GEO)))
-    out = CoeffTokenize(part="coeff", cfg=CFG, seed=0)(s)["coeff"]
+    out = CoeffTokenize(part="coeff", cfg=CFG)(s)["coeff"]
     B = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in out.items() if isinstance(v, np.ndarray)}
     B["n_cells"] = B["plane_id"].shape[0]
     return B
@@ -125,10 +121,11 @@ def test_the_step_is_the_hidden_tokens_nats_per_occupied_slot():
         mask = m.make_mask(B, gen=torch.Generator().manual_seed(3))
         got = m(B, tok_mask=mask)
         f, rows = m.forward_feat(B, mask, masked_only=True)
-        valid, occ_t, tgt, band = B["valid"][rows], B["occ"][rows].bool(), B["tgt"][rows], B["band_id"][rows]
+        valid, occ_t, tgt = B["valid"][rows], B["occ"][rows].bool(), B["tgt"][rows]
+        band = m.slot_band[None, :]                                         # each slot's own band
         lg = m.occ_head(f) * m.readout_mult
         lq = (m.val_head(f) * m.readout_mult).view(-1, 128, 8).log_softmax(-1)
-        k = (tgt[..., None] >= m.bin_edges[band][:, None, 1:-1]).sum(-1)
+        k = (tgt[..., None] >= m.bin_edges[band][..., 1:-1]).sum(-1)
         lp = torch.where(occ_t, F.logsigmoid(lg) + lq.gather(-1, k[..., None])[..., 0], F.logsigmoid(-lg))
         want = -(lp * valid).sum() / (occ_t & valid).sum()
     assert float(got["loss"]) == pytest.approx(float(want), rel=1e-5)

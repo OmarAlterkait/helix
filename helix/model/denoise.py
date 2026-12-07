@@ -2,7 +2,7 @@
 
 A denoiser is a pretrained FM run plus a task head. The target is the simulation's ``hits``
 (charge arriving at each wire before the field response) on the cell grid of
-the truth (:mod:`helix.data.cells`; the record's ``grid``, 2 wires x 16 ticks for d1m), as
+the truth (:mod:`helix.data.cells`; the record's ``grid``, 1 wire x 4 ticks for f3), as
 ``y = log1p(q / Q0)``. The input is exactly what the FM sees -- every noisy token of an event,
 none masked. The query cells and their labels come from :class:`helix.data.denoise.DenoiseBlocks`:
 whole blocks of covered cells, drawn from the input alone.
@@ -10,7 +10,7 @@ whole blocks of covered cells, drawn from the input alone.
 ``DenoiseModel`` = the FM encoder (``FMModel.encode``) + ``CellDecoder``. The encoder's
 architecture and tokenizer are those of the FM run ``fm`` (:func:`helix.model.checkpoint.
 load_run`); ``pretrained`` loads its weights (False: the same architecture from scratch, the
-baseline), ``freeze_encoder`` keeps them fixed. The FM's decoder, heads and mask token never
+baseline). The FM's decoder, heads and mask token never
 train (``encode`` does not reach them, and a parameter DDP never sees a gradient for would stall
 the all-reduce). ``lin_amp_scale`` > 0 gives the encoder the linear-amplitude input channel
 (``FMModel``); a pretrained FM without it loads with those columns at zero
@@ -48,13 +48,12 @@ class CellDecoder(nn.Module):
     the covering tokens' raw coefficients; returns ``(charge, presence_logit, logits)`` per cell
     (module docstring).
 
-    Each cell's query (its offsets and the covering tokens' ``n_slot`` input slots per band, i.e.
-    the coefficients themselves) attends to the encoder features of the (2r+1)^2 patches around
-    it in every band (:func:`helix.model.cells_join.cell_neighbors`), with a learned embedding per
-    (band, neighbour slot) and a learned null key so a cell with no token anywhere near still
-    has one. (A per-band covering-token MLP predicts a 2-wire x 16-tick cell from one vector per
-    16-wire x 128-tick patch, cannot compare the cell with the patch beside it, and spreads
-    probability over the whole patch near activity: DENOISE at tag archive-2026-11, "Output model".)
+    Each cell's query (its offsets and its covering token's ``n_slot`` input slots, i.e. the
+    coefficients themselves) attends to the encoder features of the (2r+1)^2 patches around it
+    (:func:`helix.model.cells_join.cell_neighbors`), with a learned embedding per neighbour slot
+    and a learned null key so a cell with no token anywhere near still has one. A token holds
+    every band, so the decoder reads one join column -- band 0's covering token and its
+    neighbourhood (the join's ``one``, :mod:`helix.model.cells_join`).
 
     ``n_bins`` = K charged bins over y in [y(``support_min_q``), ``y_hi``], targets smoothed by a
     Gaussian of ``hl_sigma`` bin widths.
@@ -72,17 +71,17 @@ class CellDecoder(nn.Module):
     of a 1 x 4 event (5.6M cells, ~90 per neighbourhood) spent 90% of the head's 3.9 s there.
     """
 
-    def __init__(self, d, n_bands=4, n_nbr=9, n_slot=128, proj=128, heads=4, layers=2, hidden=512,
+    def __init__(self, d, n_nbr=9, n_slot=128, proj=128, heads=4, layers=2, hidden=512,
                  n_bins=256, support_min_q=25.0, y_hi=7.5, hl_sigma=0.75, checkpoint=False):
         super().__init__()
-        self.n_bands, self.n_nbr, self.heads = n_bands, n_nbr, heads
+        self.n_nbr, self.heads = n_nbr, heads
         self.checkpoint = bool(checkpoint)
-        n_aux = 13 * n_bands                                                    # helix.model.cells_join.cell_inputs
+        n_aux = 13                                                              # helix.model.cells_join.cell_inputs, one column
         self.norm = nn.LayerNorm(d)
         self.kv = nn.Linear(d, proj)
-        self.pos = nn.Parameter(torch.zeros(n_bands * n_nbr + 1, proj))       # + null key
+        self.pos = nn.Parameter(torch.zeros(n_nbr + 1, proj))                  # + null key
         self.null = nn.Parameter(torch.zeros(proj))
-        self.q0 = nn.Sequential(nn.Linear(n_aux + n_bands * 2 * n_slot, hidden), nn.GELU(), nn.Linear(hidden, proj))
+        self.q0 = nn.Sequential(nn.Linear(n_aux + 2 * n_slot, hidden), nn.GELU(), nn.Linear(hidden, proj))
         self.blocks = nn.ModuleList()
         for _ in range(layers):
             self.blocks.append(nn.ModuleDict(dict(
@@ -93,17 +92,18 @@ class CellDecoder(nn.Module):
         # charge logit by the weights (M5d/M5dc capped near 0.8M e- per cell, M4n reaches 2.6M)
         self.out = nn.Linear(proj, int(n_bins) + 1)
         nn.init.normal_(self.pos, std=0.02); nn.init.normal_(self.null, std=0.02)
+        self.support_min_q = float(support_min_q)                               # the presence label, e-
         edges = cat_edges(support_min_q, y_hi, n_bins)
         self.register_buffer("edges", edges, persistent=False)                  # derived from the arguments
         self.register_buffer("centers", 0.5 * (edges[1:] + edges[:-1]), persistent=False)
         self.hl_sigma = float(hl_sigma) * float(edges[1] - edges[0])            # in y
 
     def forward(self, feats, idx, aux, nbr, B, group=None):
-        """feats (N_tok, d); idx (n, n_bands) covering token or -1; aux (n, 13 n_bands); nbr
-        (n, n_bands, n_nbr) neighbourhood tokens or -1; ``B`` the FM batch (its ``inp``/``occ``).
-        -> ``(charge, presence_logit, logits)``: (n,), (n,) and (n, K + 1), float32.
+        """feats (N_tok, d); idx (n, 1) covering token or -1; aux (n, 13); nbr (n, 1, n_nbr)
+        neighbourhood tokens or -1 (the join's ``one`` column); ``B`` the FM batch (its
+        ``inp``/``occ``). -> ``(charge, presence_logit, logits)``: (n,), (n,) and (n, K + 1), float32.
 
-        ``group`` (n,) int64: ``nbr`` is instead one row per neighbourhood (G, n_bands, n_nbr) and
+        ``group`` (n,) int64: ``nbr`` is instead one row per neighbourhood (G, 1, n_nbr) and
         cell i's is ``nbr[group[i]]`` (:func:`helix.model.cells_join.cell_groups`) -- the same
         outputs, its keys and values built once per neighbourhood (class docstring)."""
         n = idx.shape[0]
@@ -118,13 +118,13 @@ class CellDecoder(nn.Module):
         # events. Absent slots get spread dummy rows (masked, so their gradients are
         # zero); the null key is appended, not gathered.
         z = self.kv(self.norm(feats))                                           # (N_tok, P)
-        flat = nbr.reshape(m, -1)                                               # (m, nb*K)
+        flat = nbr.reshape(m, -1)                                               # (m, n_nbr)
         nt = z.shape[0]
         spread = torch.arange(flat.numel(), device=flat.device).view_as(flat) % nt
         gidx = torch.where(flat >= 0, flat, spread)
         keep = torch.cat([flat >= 0, torch.ones(m, 1, dtype=torch.bool, device=flat.device)], 1)
         raw = torch.cat([B["inp"], B["occ"].to(B["inp"].dtype)], -1)            # (N_tok, 2*n_slot)
-        r = raw[idx.clamp(min=0)] * (idx >= 0).unsqueeze(-1).to(raw.dtype)      # (n, nb, 2*n_slot)
+        r = raw[idx.clamp(min=0)] * (idx >= 0).unsqueeze(-1).to(raw.dtype)      # (n, 1, 2*n_slot)
         q = self.q0(torch.cat([aux.to(r.dtype), r.flatten(1)], 1)).float()
         tile = None
         if group is not None:                                                   # cells into tiles of their group
@@ -189,50 +189,49 @@ def group_tiles(group, n_groups, tile):
 class DenoiseModel(nn.Module):
     """The FM encoder + :class:`CellDecoder`; ``forward(batch) -> {loss, bce, ce, mse}`` (pimm's
     Trainer contract) on the cells :class:`helix.data.denoise.DenoiseBlocks` put in the batch
-    (``q_key``, ``q_y``, ``q_present``, ...).
+    (``q_key``, ``q_y``, ...); a cell is charged above the head's ``support_min_q``.
 
     ``loss`` is the head's cross-entropy averaged over those cells, ``bce + ce`` (:func:`cat_nll`):
     ``bce`` presence, ``ce`` charge given presence. ``mse`` (the charge point estimate's squared
     error on the charged cells) is logged, not trained."""
 
-    def __init__(self, fm, head, *, tokenizer=None, freeze_encoder=False, lr_head=1e-2):
+    def __init__(self, fm, head, *, tokenizer=None, lr_head=1e-2):
         super().__init__()
         self.fm, self.head = fm, head
         self.tokenizer = tokenizer                 # the FM run's PatchConfig (FMTrainer gives it to the data)
-        self.freeze_encoder, self.lr_head = bool(freeze_encoder), float(lr_head)
+        self.lr_head = float(lr_head)
         for n, p in self.fm.named_parameters():
-            if self.freeze_encoder or not n.startswith(ENCODER_PREFIXES):
+            if not n.startswith(ENCODER_PREFIXES):
                 p.requires_grad_(False)
 
     def outputs(self, B, idx, aux, nbr, group=None):
         """The head's whole output per queried cell (:meth:`CellDecoder.forward`)."""
-        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_encoder):
-            feats = self.fm.encode(B)
-        return self.head(feats, idx, aux, nbr, B, group=group)
+        return self.head(self.fm.encode(B), idx, aux, nbr, B, group=group)
 
     def join(self, B):
         """``(idx, aux, nbr, group)`` of the cells ``q_key`` (:class:`helix.data.denoise.
         DenoiseBlocks`), joined to the tokens on the model's device, one ``nbr`` row per
-        neighbourhood -- what :func:`helix.eval.denoise.load_denoiser`'s predict does."""
+        neighbourhood -- what :func:`helix.eval.denoise.load_denoiser`'s predict does: one column,
+        band 0's."""
         from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors
         keys, ck, cfg = B["q_key"], B["cell_key"], self.tokenizer
         bl, grid = B["q_bl"].tolist(), tuple(B["q_grid"].tolist())
-        idx, aux = cell_inputs(keys, ck, bl, cfg, grid)
-        rep, group = cell_groups(keys, bl, cfg, grid)
-        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid), group
+        idx, aux = cell_inputs(keys, ck, bl, cfg, grid, one=True)
+        rep, group = cell_groups(keys, bl, cfg, grid, one=True)
+        return idx, aux, cell_neighbors(keys[rep], ck, bl, cfg, grid, one=True), group
 
     def forward(self, batch):
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
         y_hat, _, logits = self.outputs(B, *self.join(B))
-        y, present = B["q_y"].float(), B["q_present"].float()
+        y = B["q_y"].float()
+        present = (B["q_y"].double() > math.log1p(self.head.support_min_q / Q0)).float()
         occ, val = cat_nll(logits, y, present, self.head.edges, self.head.hl_sigma)
         mse = ((y_hat - y) ** 2 * present).sum() / present.sum().clamp(min=1)
         return {"loss": occ + val, "bce": occ.detach(), "ce": val.detach(), "mse": mse.detach()}
 
     def param_groups(self, base_lr, weight_decay=None):
-        """The encoder's muP groups at ``base_lr`` (trainable parameters only: none when frozen)
-        plus the head's at ``lr_head`` -- ``FMTrainer.build_optimizer``'s contract."""
+        """The encoder's muP groups at ``base_lr`` (its trainable parameters) plus the head's at ``lr_head`` -- ``FMTrainer.build_optimizer``'s contract."""
         groups = self.fm.param_groups(base_lr, weight_decay=weight_decay)
         g = dict(params=list(self.head.parameters()), lr=self.lr_head)
         if weight_decay is not None:
@@ -307,28 +306,29 @@ def pad_input_columns(module, state_dict):
     return out
 
 
-def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, compile_blocks=True,
-                  lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False):
+#: The keys of a denoiser's model config that are architecture (what reading its run needs).
+ARCH_KEYS = ("lin_amp_scale", "support_min_q")
+
+
+def build_denoise(fm, *, pretrained=True, lr_head=1e-2, compile_blocks=True,
+                  lin_amp_scale=0.0, support_min_q=25.0, checkpoint_decoder=False, n_bins=None):
     """A :class:`DenoiseModel` on the FM run ``fm`` (a run directory, or one checkpoint of it).
 
     The encoder takes the run's architecture and tokenizer and, with ``pretrained``, its weights
     (``load_run``: the run's last checkpoint, or the one named); otherwise it is freshly initialised.
     ``lin_amp_scale`` > 0 adds the linear-amplitude input channel to that architecture (0 keeps
     the run's own); the run's weights load into it with the new columns at zero
-    (:func:`pad_input_columns`). ``support_min_q`` (e-) is the presence threshold of the labels
+    (:func:`pad_input_columns`). The head joins a cell to its one covering token (band 0's column).
+    ``support_min_q`` (e-) is the presence threshold of the labels
     (``DenoiseBlocks``'), the top of bin 0. ``compile_blocks`` is how the encoder executes
     (``torch.compile`` per block) and ``checkpoint_decoder`` how the head trains
-    (:class:`CellDecoder`'s ``checkpoint``), not what either is.
+    (:class:`CellDecoder`'s ``checkpoint``), not what either is. ``n_bins``: the FM's bin count
+    where its config does not record it and its weights are not read (``pretrained=False``).
     """
     import json
     import os
 
-    if freeze_encoder and lin_amp_scale:
-        # the channel's input columns start at zero (pad_input_columns): frozen, they stay zero and
-        # the option would silently do nothing
-        raise ValueError("freeze_encoder with lin_amp_scale > 0: the new input columns start at zero "
-                         "and would stay there; train the encoder, or set lin_amp_scale=0")
-    from helix.model.checkpoint import load_run, model_config, run_dir, tokenizer_config
+    from helix.model.checkpoint import load_run, model_config, n_bins_of, run_dir, tokenizer_config
     from helix.model.fm import build_fm
 
     config = json.load(open(os.path.join(run_dir(fm), "resolved_config.json")))
@@ -337,11 +337,14 @@ def build_denoise(fm, *, pretrained=True, freeze_encoder=False, lr_head=1e-2, co
     arch = dict(model_config(config), compile_blocks=bool(compile_blocks))
     if lin_amp_scale:
         arch["lin_amp_scale"] = float(lin_amp_scale)
+    sd = load_run(fm, device="cpu").model.state_dict() if pretrained else None
+    arch.setdefault("n_bins", n_bins if sd is None else n_bins_of(sd))
+    if arch["n_bins"] is None:
+        raise ValueError(f"{fm}: its config records no n_bins; pass n_bins (or pretrained=True)")
     enc = build_fm(arch)
-    if pretrained:
-        sd = load_run(fm, device="cpu").model.state_dict()
+    if sd is not None:
         enc.load_state_dict(pad_input_columns(enc, sd), strict=True)
-    head = CellDecoder(enc.d, n_bands=enc.band_emb.weight.shape[0], n_slot=enc.n_slot,
+    tok = tokenizer_config(config)
+    head = CellDecoder(enc.d, n_slot=enc.n_slot,
                        support_min_q=support_min_q, checkpoint=checkpoint_decoder)
-    return DenoiseModel(enc, head, tokenizer=tokenizer_config(config), freeze_encoder=freeze_encoder,
-                        lr_head=lr_head)
+    return DenoiseModel(enc, head, tokenizer=tok, lr_head=lr_head)

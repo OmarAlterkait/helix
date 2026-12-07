@@ -14,6 +14,16 @@ between the two, ``aux`` to float32 rounding (tests/test_cells_join_xp.py).
 
 Every function takes the cell ``grid`` (:class:`helix.data.cells.Grid`) the keys are on: it is
 the truth's (``grid_of(cells_record)``), never a constant of this module.
+
+Columns: a cell is joined to its covering token in each band (``n_bands`` columns). A token
+holds every band, so its columns name the same token -- except near a token's edge, where the
+bands' spans differ (a band's span is the ticks its taus round from, and the shift aligns the
+bands to whole coefficients only) and D3's and D2's columns name the next token: at tt=32 for 8
+of a token's 32 ticks on U and V, 12 on Y (the TOFF differs), i.e. 25% / 37.5% of 1 x 4 cells.
+``one=True`` joins band 0's column alone: the token whose span -- band 0's, which its key,
+``t_phys`` and :func:`footprint_cells` use -- holds the cell; the denoiser
+reads that one column. The neighbourhood (:func:`cell_neighbors`) still reaches the token on
+either side.
 """
 from __future__ import annotations
 
@@ -60,15 +70,17 @@ def _fourier(x, xp):
     return xp.concat([xp.sin(ang), xp.cos(ang)], -1).reshape(x.shape[0], -1)
 
 
-def _place(keys, band_lengths, cfg, grid):
+def _place(keys, band_lengths, cfg, grid, one=False):
     """``(xp, keys, g, w, t, pc)``: a cell's plane, first wire and centre tick, and its covering
-    patches' cell keys (n, n_bands) through the tokenizer's own :func:`pixel_cells`."""
+    patches' cell keys (n, n_bands) through the tokenizer's own :func:`pixel_cells` -- (n, 1),
+    band 0's, with ``one`` (module docstring)."""
     xp = namespace(keys)
     grid = Grid(*grid)
     keys = xp.asarray(keys, xp.int64)
     g, fw, ft = unkey(keys)
     w, t = fw * grid.fw, ft * grid.ft + grid.ft // 2
-    return xp, keys, g, w, t, pixel_cells(g, w, t, band_lengths, cfg)
+    pc = pixel_cells(g, w, t, band_lengths, cfg)
+    return xp, keys, g, w, t, (pc[:, :1] if one else pc)
 
 
 def _rows(xp, cell_key):
@@ -86,15 +98,16 @@ def _rows(xp, cell_key):
     return row
 
 
-def covering_tokens(keys, cell_key, band_lengths, cfg, grid):
+def covering_tokens(keys, cell_key, band_lengths, cfg, grid, one=False):
     """Per cell (``keys``, on ``grid``), the row of the token covering it in each band, -1 where
-    none: ``(n, n_bands)`` int64 -- :func:`cell_inputs`' ``idx`` alone. A cell is placed by its
-    first wire and its centre tick, through the tokenizer's own :func:`pixel_cells`."""
-    xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid)
+    none: ``(n, n_bands)`` int64 (``one``: (n, 1), module docstring) -- :func:`cell_inputs`'
+    ``idx`` alone. A cell is placed by its first wire and its centre tick, through the
+    tokenizer's own :func:`pixel_cells`."""
+    xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid, one)
     return _rows(xp, cell_key)(pc)
 
 
-def cell_inputs(keys, cell_key, band_lengths, cfg, grid):
+def cell_inputs(keys, cell_key, band_lengths, cfg, grid, one=False):
     """Per cell: which token covers it in each band, and where inside it.
 
     ``keys``: cell keys (:func:`fkey`) on ``grid``; a cell is placed at its first wire and its
@@ -103,10 +116,12 @@ def cell_inputs(keys, cell_key, band_lengths, cfg, grid):
     -1 if none -- and ``aux`` (n, 13 * n_bands) float32: a presence bit per band, then the cell's
     continuous offset inside each band's token (wire, tau), Fourier-encoded. The frozen probes
     (:mod:`helix.eval`) and the trainable denoising head (:mod:`helix.model.denoise`) both read
-    exactly this, so a frozen and a fine-tuned number differ only in what was trained.
+    exactly this, so a frozen and a fine-tuned number differ only in what was trained. ``one``:
+    band 0's column alone, ``idx`` (n, 1) and ``aux`` (n, 13) (module docstring).
     """
-    nb, pw, pt = cfg.n_bands, cfg.pw, cfg.pt
-    xp, keys, g, w, t, pc = _place(keys, band_lengths, cfg, grid)
+    pw = cfg.pw
+    xp, keys, g, w, t, pc = _place(keys, band_lengths, cfg, grid, one)
+    nb = pc.shape[1]
     idx = _rows(xp, cell_key)(pc)
     dec = [float(1 << int(v)) for v in cfg.lev]
     toff = xp.asarray(cfg.toff, xp.float64)[g % 3]
@@ -115,21 +130,22 @@ def cell_inputs(keys, cell_key, band_lengths, cfg, grid):
     offs = []
     for b in range(nb):
         tau = tf / dec[b] - cfg.delta[b]
-        offs += [wo, (tau / pt) % 1.0]
+        offs += [wo, ((tau + cfg.shift[b]) / cfg.n_tau[b]) % 1.0]
     aux = xp.concat([xp.astype(idx >= 0, xp.float32), _fourier(xp.astype(xp.stack(offs, 1), xp.float32), xp)], 1)
     return idx, aux
 
 
-def cell_groups(keys, band_lengths, cfg, grid):
+def cell_groups(keys, band_lengths, cfg, grid, one=False):
     """The cells (keys on ``grid``) grouped by the patch covering them in every band: ``(rep,
     group)`` int64 -- ``rep`` (G,) the index in ``keys`` of the first cell of each group, ``group``
     (n,) each cell's group. :func:`cell_neighbors` and :func:`covering_tokens` depend on a cell only
     through those patches, so ``cell_neighbors(keys[rep], ...)[group]`` is ``cell_neighbors(keys,
     ...)``, exactly; :class:`helix.model.denoise.CellDecoder` (``group``) computes a
     neighbourhood's keys and values once for all its cells instead of once per cell. Groups are
-    numbered in the sorted order of their patches, the same on numpy and torch.
+    numbered in the sorted order of their patches, the same on numpy and torch. ``one``: by band
+    0's patch alone, the neighbourhood ``cell_neighbors(..., one=True)`` reads.
     """
-    xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid)
+    xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid, one)
     n = pc.shape[0]
     group = xp.full(n, 0, xp.int64)
     for b in range(pc.shape[1]):                     # each band refines the grouping; ids stay < n
@@ -142,17 +158,20 @@ def cell_groups(keys, band_lengths, cfg, grid):
     return order[first], group
 
 
-def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1):
+def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1, one=False):
     """Per cell (keys on ``grid``) and band: the tokens of the (2r+1) x (2r+1) patches around the one covering
-    it, -> (n, n_bands, (2r+1)**2) int64, -1 where no token.
+    it, -> (n, n_bands, (2r+1)**2) int64, -1 where no token (``one``: (n, 1, (2r+1)**2), band 0's).
 
     Found by shifting the covering PATCH's block coordinates, so a cell with no token of its own
     in a band still sees the tokens beside it. Slot ``(2r+1)**2 // 2`` is the covering token, the
     same index :func:`cell_inputs` returns. Order: wire offset major, tick offset minor, each from
-    -r to r.
+    -r to r. A token's first band-0 coefficient is ``tb * n_tau[0] - shift[0]``, the tokenizer's
+    tiling (:func:`helix.model.tokenize.cell_key`).
     """
-    xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid)
-    pg, pb, wb, tb = unpack_cell_key(pc.reshape(-1))
+    xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid, one)
+    pg, wb, tb = unpack_cell_key(pc.reshape(-1))
+    pb = xp.zeros_like(pg)
+    n_tau, shift = int(cfg.n_tau[0]), int(cfg.shift[0])
     row = _rows(xp, cell_key)
     cols = []
     for dw in range(-radius, radius + 1):
@@ -160,6 +179,35 @@ def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1):
             w2, t2 = wb + dw, tb + dt
             ok = (w2 >= 0) & (t2 >= 0)
             # a block before the plane's first (w2 or t2 = -1) has no token: packed at 0, then dropped
-            k2 = pack(pg, pb, xp.clip(w2, 0, None) * cfg.pw, xp.clip(t2, 0, None) * cfg.pt, cfg)
+            k2 = pack(pg, pb, xp.clip(w2, 0, None) * cfg.pw, xp.clip(t2, 0, None) * n_tau - shift, cfg)
             cols.append(xp.where(ok, row(k2), -1))
     return xp.stack(cols, 1).reshape(pc.shape[0], pc.shape[1], len(cols))
+
+
+def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
+    """Every fine cell (on ``grid``) of a token's footprint -- the token's wires, and the ticks its
+    band-0 taus round from (the other bands' match them to the few ticks of the shift's rounding,
+    well inside the +-1 cell margin), within one cell -- for which
+    :func:`covering_tokens` (``cell_inputs``' own lookup) finds a token;
+    sorted, unique. ``cell_key``: the tokens' keys, numpy or a tensor (answered in kind,
+    :mod:`helix.core.xp`). A cell beyond every footprint (before or past the readout, which
+    ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell. ``tokens``: the
+    footprints of these tokens (keys) only; a cell is still covered by any token of ``cell_key``."""
+    xp = namespace(cell_key)
+    g, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
+    if not xp.size(g):
+        return xp.full(0, 0, xp.int64)
+    grid = Grid(*grid)
+    FW, FT = grid.fw, grid.ft
+    nwc = -(-cfg.pw // FW)
+    n = cfg.n_tau[0]
+    lo = tick_of_tau(xp.astype(tb * n - cfg.shift[0], xp.float64) - 0.5, g, xp.zeros_like(g), cfg)
+    nt = int(np.ceil(n * (1 << int(cfg.lev[0])) / FT)) + 3              # the span, +-1 cell
+    ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
+    fw0 = wb * cfg.pw // FW
+    cand = xp.unique(fkey(g[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],
+                          ft0[:, None, None] + xp.arange(nt)[None, None, :]).reshape(-1))
+    step = 4_000_000                                  # bounds covering_tokens' temporaries
+    keep = xp.concat([(covering_tokens(cand[i:i + step], cell_key, band_lengths, cfg, grid) >= 0).any(1)
+                      for i in range(0, xp.size(cand), step)])
+    return cand[keep]

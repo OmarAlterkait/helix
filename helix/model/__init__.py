@@ -1,25 +1,17 @@
-"""helix.model — the FM MAE and its tokenizer: the interface pimm trains against.
+"""helix.model -- the FM, its tokenizer and the denoiser built on it.
 
-helix PROVIDES the model; pimm owns the
-loop and the probes.
+The tokenizer lives here because the patch geometry is a property of the model: the token size
+(``pw`` wires x ``tt`` ticks), the RoPE time coordinate and the arcsinh normalisation are what
+the FM consumes. ``tokenize.assemble`` turns coefficient rows into tokens.
 
-The tokenizer lives here because the patch geometry IS a property of the model —
-pw/pt/n_bands, the RoPE time coordinate, and the arcsinh normalisation are all
-dictated by what the FM consumes. It carries both directions: ``assemble`` (rows
--> tokens) and ``detokenize`` (tokens -> rows).
-
-**Model attributes are imported lazily, on purpose.** ``helix.model.tokenize`` is
-pure numpy and must stay importable WITHOUT torch — pimm-data runs it inside
-DataLoader workers, and the DSP half of helix installs without the ``[torch]``
-extra. A plain ``from helix.model.fm import FMModel`` here would drag torch into
-every tokenizer import. PEP 562 keeps ``import helix.model.tokenize`` free of it
-while ``from helix.model import FMModel`` still works.
+Model attributes are imported lazily (PEP 562): ``helix.model.tokenize`` is pure numpy and must
+import without torch (DataLoader workers, the DSP install without ``[torch]``), while ``from
+helix.model import build_fm`` still works.
 """
 
 _LAZY = {
     "FMModel": "helix.model.fm",
     "build_fm": "helix.model.fm",
-    "losses_cat": "helix.model.loss",
     "make_mask": "helix.model.fm",
 }
 

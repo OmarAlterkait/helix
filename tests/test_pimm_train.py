@@ -19,6 +19,7 @@ import numpy as np
 from _fixtures import PIMM_ROOT as PIMM, CORPUS                   # noqa: E402
 from helix.model import build_fm  # noqa: E402
 from helix.model import schedule as cadence
+from helix.model.tokenize import PatchConfig
 
 
 # ---- the batch through pimm's step -------------------------------------------------------
@@ -83,19 +84,16 @@ def pimm_to_device():
 
 @pytest.fixture(scope="module")
 def sample():
-    """One real corpus event through tokenize + the collect adapter."""
+    """One real corpus event through tokenize + the registered collect transform."""
     pytest.importorskip("pimm_data")
+    pytest.importorskip("pimm")
     from helix.data import CoeffTPCDataset
+    from helix.integrations.pimm.data import CoeffCollect
     from helix.model.tokenize import CoeffTokenize
 
     ds = CoeffTPCDataset(data_root=CORPUS, dataset_name="sim_wire", transform=None)
-    tok = CoeffTokenize(part="coeff", cfg=dict())(ds.get_data(0))
-    # CoeffCollect without importing helix.integrations.pimm (which needs pimm):
-    # exercise the same logic the registered transform applies.
-    out = {k: torch.from_numpy(np.ascontiguousarray(v))
-           for k, v in tok["coeff"].items()
-           if isinstance(v, np.ndarray) and not k.startswith("_") and k != "n_cells"}
-    return out
+    tok = CoeffTokenize(part="coeff", cfg=dict(pw=8, tt=32))(ds.get_data(0))
+    return {k: v for k, v in CoeffCollect(part="coeff")(tok).items() if torch.is_tensor(v)}
 
 
 @pimm_src
@@ -150,8 +148,8 @@ def test_full_pimm_step_path(pimm_collate, pimm_to_device, sample):
 
     torch.manual_seed(0)
     n_slot = sample["inp"].shape[1]
-    model = build_fm(dict(n_slot=n_slot, n_band=4, n_plane=6, d=64, blocks=2,
-                          dec_blocks=1, heads=4, n_bins=16))
+    model = build_fm(dict(n_slot=n_slot, slot_band=list(PatchConfig().slot_band), n_band=4, n_plane=6, d=64,
+                          blocks=2, dec_blocks=1, n_bins=16))
     model.set_bins(torch.linspace(-4, 4, 17).repeat(4, 1))
 
     batch = pimm_to_device(pimm_collate([sample]), torch.device("cpu"))
@@ -174,8 +172,8 @@ def test_n_cells_is_derived_not_collated(pimm_collate, sample):
     out = pimm_collate([sample])
     assert "n_cells" not in out
     from helix.model import build_fm
-    m = build_fm(dict(n_slot=sample["inp"].shape[1], n_band=4, n_plane=6, d=32,
-                      blocks=1, dec_blocks=1, heads=4, n_bins=16))
+    m = build_fm(dict(n_slot=sample["inp"].shape[1], slot_band=list(PatchConfig().slot_band), n_band=4,
+                      n_plane=6, d=64, blocks=1, dec_blocks=1, n_bins=16))
     B = dict(out)
     B.setdefault("n_cells", B["plane_id"].shape[0])
     assert isinstance(B["n_cells"], int)
@@ -200,8 +198,7 @@ def test_n_cells_is_derived_not_collated(pimm_collate, sample):
 # test is torch's (autocast, AdamW state). The schedules' muP property is in
 # `test_model.py` (muP under a schedule).
 
-ARCH = dict(n_slot=16, n_band=4, n_plane=6, d=64, blocks=2, dec_blocks=1,
-            heads=4, mup=True, d_base=32, n_bins=16)
+ARCH = dict(n_slot=16, slot_band=[0] * 16, n_band=4, n_plane=6, d=256, blocks=2, dec_blocks=1, n_bins=16)
 LR, WD = 3e-4, 0.05
 
 
@@ -210,8 +207,7 @@ def _batch(n_cells=48, n_slot=16, seed=7):
     r = lambda *s: torch.rand(*s, generator=g)
     occ = (r(n_cells, n_slot) < 0.4).float()
     tgt = torch.randn(n_cells, n_slot, generator=g)
-    return dict(band_id=torch.randint(0, 4, (n_cells,), generator=g),
-                plane_id=torch.randint(0, 6, (n_cells,), generator=g),
+    return dict(plane_id=torch.randint(0, 6, (n_cells,), generator=g),
                 t_phys=torch.randn(n_cells, generator=g) * 500,
                 wire_pos=r(n_cells) * 1900, wirefeat=r(n_cells, 1),
                 inp=torch.randn(n_cells, n_slot, generator=g), occ=occ,
@@ -287,7 +283,7 @@ def test_optimizer_resume_preserves_muP_groups(tmp_path):
     opt = torch.optim.AdamW(m.param_groups(LR, weight_decay=WD), lr=LR,
                             betas=(0.9, 0.95))
     before = [(g["lr"], g["weight_decay"]) for g in opt.param_groups]
-    m_width = ARCH["d"] // ARCH["d_base"]
+    m_width = ARCH["d"] // 128
     assert any(abs(lr / LR - 1.0 / m_width) < 1e-12 for lr, _ in before), \
         "muP is not active in this fixture"
 
@@ -349,8 +345,6 @@ def test_step_after_resume_matches_uninterrupted_training(tmp_path):
 
 # ---- the WSD schedules -------------------------------------------------------------------
 
-# WSDCooldownLR: pure cooldown at stable_frac=0, full warmup-stable-decay above.
-
 def _lrs(steps, **kw):
     from helix.integrations.pimm.trainer import WSDCooldownLR
     opt = torch.optim.SGD([torch.zeros(1, requires_grad=True)], lr=1.0)
@@ -363,19 +357,10 @@ def _lrs(steps, **kw):
 
 
 @needs_pimm
-def test_stable_frac_zero_is_the_plain_cooldown():
+def test_the_cooldown_is_one_minus_sqrt_to_its_floor():
     lr = _lrs(100, total_steps=100, warmup=0)
     assert lr[0] == 1.0 and lr[25] == pytest.approx(0.5)
     assert lr[100] == pytest.approx(1e-3)
-
-
-@needs_pimm
-def test_warmup_then_flat_then_one_minus_sqrt():
-    lr = _lrs(110, total_steps=110, warmup=10, stable_frac=0.5)
-    assert lr[5] == pytest.approx(0.5)                       # warmup
-    assert all(v == 1.0 for v in lr[10:61])                  # flat to 10 + 50
-    assert lr[85] == pytest.approx(1 - math.sqrt(0.5))       # halfway down
-    assert lr[110] == pytest.approx(1e-3)                    # floor
 
 
 # ---- the derived cadences (helix.model.schedule) -----------------------------------------

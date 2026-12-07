@@ -24,8 +24,13 @@ Layout (one modality per file, flat columnar — see docs/ARCHITECTURE.md §5):
                              sigma_threshold / q: threshold_json's value_step)
     /ident    run (n_events,), source_file (n_events,), event int64 (n_events,)
 
-``has_coords`` and ``coord_digest`` are format fields from when a values-only clean shard
-existed (removed 2026-11); still written so a rebuild compares byte for byte with the corpus.
+``has_coords`` (always True) and ``coord_digest`` are fields of the format: a rebuild compares
+byte for byte with the corpus.
+
+The readers here (:func:`n_events`, :func:`read_coeff_event`, :func:`read_coeff_shard`) are the
+pure round-trip ORACLE the tests hold the writer and pimm-data's reader to: event by event, no
+caching, no holdout, no transform. Training and evaluation read through
+``helix.data.CoeffTPCDataset``.
 
 Compression defaults to gzip with the byte shuffle (always readable); the layout — not the filter — is
 the contract, so pimm-data may write blosc-zstd over the same schema.
@@ -243,12 +248,14 @@ def write_coeff_shard(
 
 
 def n_events(path: str | Path) -> int:
+    """The shard's event count (the round-trip oracle's; module docstring)."""
     with h5py.File(path, "r") as f:
         return int(f["config"].attrs["n_events"])
 
 
 def read_coeff_event(path: str | Path, i: int) -> CoeffEvent:
-    """Read event ``i`` from a shard → CoeffEvent (slices by event_offset)."""
+    """Event ``i`` of a shard as a CoeffEvent, sliced by ``event_offset``: the round-trip oracle
+    (module docstring), not a training reader."""
     with h5py.File(path, "r") as f:
         cfg = f["config"]
         basis = _basis_from_config(cfg)
@@ -272,7 +279,7 @@ def read_coeff_event(path: str | Path, i: int) -> CoeffEvent:
 
 
 def read_coeff_shard(path: str | Path) -> list[CoeffEvent]:
-    """Read all events from a shard."""
+    """Every event of a shard (:func:`read_coeff_event`; the round-trip oracle)."""
     return [read_coeff_event(path, i) for i in range(n_events(path))]
 
 

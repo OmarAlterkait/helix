@@ -39,6 +39,9 @@ BINDS=${HELIX_CONTAINER_BINDS:-}
 # dies with "No module named 'pimm'" INSIDE the container while working outside it.
 HPP="$HELIX_ROOT"
 [ -n "${HELIX_PIMM_ROOT:-}" ] && [ -d "${HELIX_PIMM_ROOT}" ] && HPP="$HELIX_PIMM_ROOT:$HELIX_ROOT"
+# ...then the caller's own PYTHONPATH, under every runtime: a pimm-data working tree
+# (PYTHONPATH=<pimm-data>/src) still precedes the copy installed in the image.
+HPP="$HPP${PYTHONPATH:+:$PYTHONPATH}"
 
 # Prefer the interactive runtime when we are plainly interactive.
 if [ "${HELIX_INTERACTIVE:-auto}" = "1" ] || \
@@ -118,8 +121,8 @@ case "$RUNTIME" in
     ARGS=(shifter "--image=$IMAGE")
     [ -n "${HELIX_CONTAINER_MODULE:-}" ] && ARGS+=("--module=${HELIX_CONTAINER_MODULE}")
     # shifter inherits the caller's environment, so the HELIX_* set is already
-    # present; PYTHONPATH gains the checkouts (pimm's train.sh prepends to it, never resets it).
-    export PYTHONNOUSERSITE=1 PYTHONPATH="$HPP${PYTHONPATH:+:$PYTHONPATH}"
+    # present; PYTHONPATH is the checkouts, then the caller's (pimm's train.sh prepends to it).
+    export PYTHONNOUSERSITE=1 PYTHONPATH="$HPP"
     exec "${ARGS[@]}" -- "${CMD[@]}"
     ;;
   podman-hpc)
@@ -138,7 +141,7 @@ case "$RUNTIME" in
     ;;
   none)
     # Bare metal: the site runs helix directly in its own environment.
-    export PYTHONPATH="$HPP${PYTHONPATH:+:$PYTHONPATH}"
+    export PYTHONPATH="$HPP"
     exec "${CMD[@]}"
     ;;
   *)
