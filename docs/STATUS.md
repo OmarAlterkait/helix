@@ -67,6 +67,10 @@ The runs that used these stay readable at the tag `f3-grid-2026-12`.
 - EMA / best weights (`load_run(weights=)`, `--weights`), `helix.eval subcell` and `coarsen`, the
   `ft_eval` config, `configs/sweeps/`, `helix.optical.tokens` and the SBND channel map.
 - The frozen probe suite (`python -m helix.eval --probe`): the card ranks, its uprobe diagnoses.
+- `python -m helix.eval rescore` (re-scoring saved window files); `GoopSource` (goop's light is
+  not a build source); `helix.eval --presence-q` (the presence threshold is the run's head's
+  `support_min_q`); `RETIRED_TRAIN_OPTS` (a run's training options are never read back: only
+  its architecture).
 - `freeze_encoder` (denoiser); `CoeffTokenize`'s `dead_frac` augmentation, `seed` and metadata
   overrides; `data.train.max_len` / `loop` (a length is `epoch` over `n_events`, or `events`);
   `eval_epoch` and `batch_size_val` / `test` (pimm's defaults, inherited); `heads`, `mup`,
@@ -100,8 +104,8 @@ one. Scoring: `/pscratch/sd/o/oalter/helix_work/wirecell/scripts/score_v2.py` (n
 | | how | noise | read as |
 |---|---|---|---|
 | held-out nats | `python -m helix.eval heldout RUN...` (`helix.eval.heldout`): 60 probe events under fixed masks (75 % location blocks; one view per volume); nats per occupied hidden slot and `reducible` = total - floor | ±0.03 block, ±0.09 view | the objective; widths and lengths compare on the reducible part |
-| probe card | `scripts/card.sh RUN out.json` (`helix.eval.card`): heads on the final-layer features of 2,000 fixed train events, tested on 200 fixed probe events; motif and PID balanced accuracy, linear (the headline) and MLP; `headroom` = (score - floor) / (ceiling - floor). `python -m helix.eval pairs A.work B.work`: paired event-bootstrap CIs | ±0.002 (head seed) | the representation. Floor: the untrained encoder of the run's width (`card.FLOOR`; linear motif / PID d512 0.391 / 0.410, d768 0.401 / 0.428, d1024 0.406 / 0.441); ceiling: d768 fine-tuned (0.947 / 0.913; PID still rising, provisional) |
-| uprobe | in the card | ±0.03 (pretraining seed) | diagnostic only; never ranks. Floor 0.051 (d768 untrained), ceiling 0.786 (d768 fine-tuned) |
+| probe card | `scripts/card.sh RUN out.json` (`helix.eval.card`): heads on the final-layer features of 2,000 fixed train events, tested on 200 fixed probe events; motif and PID balanced accuracy, linear (the headline) and MLP; `headroom` = (score - floor) / (ceiling - floor). `python -m helix.eval pairs A.work B.work`: paired event-bootstrap CIs | ±0.002 (head seed) | the representation. Floor: the untrained encoder of the run's width (`card.FLOOR`; linear motif / PID d512 0.391 / 0.410, d768 0.401 / 0.428, d1024 0.406 / 0.441, d1536 0.413 / 0.457); ceiling: d768 fine-tuned (0.947 / 0.913; PID still rising, provisional) |
+| uprobe | in the card | ±0.03 (pretraining seed) | diagnostic only; never ranks. Floor: the untrained encoder of the run's width (d512 0.044, d768 0.051, d1024 0.059, d1536 0.073); ceiling 0.786 (d768 fine-tuned) |
 | denoiser | `python -m helix.eval RUN`: LAUC clear and crowded@near at 0.1-0.2 MeV per view, ECE, charge spread; `compare`: paired | | the downstream task |
 
 Out-of-repo analysis scripts the numbers above come from: the noise floor
@@ -139,7 +143,7 @@ cross-plane study (`/pscratch/sd/o/oalter/helix_work/xplane/`) and the card's fl
 | 18 | The objective stays the pixel likelihood; a latent / hybrid objective is NO-GO | d512 hybrid vs control: motif 0.823 vs 0.820, PID 0.708 vs 0.712, uprobe 0.580 vs 0.615, held-out 5.422 / 4.781 vs 5.382 / 4.714, at 1.64x the compute (tag `archive/jepa-latent`) |
 | 19 | `toff` (U -17.4, V 2.6, Y 5.5 ticks) is each plane's response-time offset: response physics, kept | each plane's field response peaks at a different time; `toff` puts the three planes on one drift-time axis |
 | 20 | Absolute wire position is not a cause of the probes' gaps | an MLP reads it from block-12 features at R^2 0.97-0.99, and cross-plane attention runs at 16-21x chance (`/pscratch/sd/o/oalter/helix_work/xplane`) |
-| 21 | The uprobe reads between its floor 0.051 (d768 untrained) and ceiling 0.786 (d768 fine-tuned) | `probe3d/floor.json`, `ceil.json` |
+| 21 | The uprobe reads between its floor 0.051 (d768 untrained; 0.044-0.073 over d512-d1536) and ceiling 0.786 (d768 fine-tuned) | `/pscratch/sd/o/oalter/helix_work/probe3d/floor.json`, `ceil.json`; per width `helix.eval.card.FLOOR` |
 
 ## Open
 
@@ -160,7 +164,8 @@ cross-plane study (`/pscratch/sd/o/oalter/helix_work/xplane/`) and the card's fl
 | Wire-Cell Y | tuned WCT >= denoiser on Y; earlier charge numbers carry +11 % (kernel fixed in exact2) | rerun with the canonical denoiser and exact2 |
 | container | the NERSC image still carries jax | rebuild, repoint by digest, run the gate with `HELIX_REQUIRE_PIMM=1 HELIX_REQUIRE_DATA=1` |
 | pimm | pimm-private has local, unpushed commits (GLOO-DCP, external config by path, preflight `import_custom_modules=False`) | push or upstream them |
-| at the next canonical retrain | the architecture keeps three things only so trained weights load: `band_emb` and the FiLM band embedding (every token's band is 0), the centroid buffers `bin_cent_asinh` / `bin_cent_ratio`, and `cells_join`'s `one=` (the denoiser always joins one column) | drop them together with the retrain, which breaks every checkpoint once |
+| cooldown optimizer state | a branch starts AdamW from zero moments (`iter_N.pth` holds weights only); restored moments were better by +0.0015 held-out nats after 150 steps (d512, 6 blocks; `/pscratch/sd/o/oalter/helix_work/consolidate-code/adam_branch.json`), far inside seed noise | nothing; not changed |
+| at the next canonical retrain | the architecture keeps three things only so trained weights load: `band_emb` and the FiLM band embedding (every token's band is 0), the centroid buffers `bin_cent_asinh` / `bin_cent_ratio`, and `cells_join`'s `one=` (the denoiser always joins one column); also the 0.87% of card label rows whose band-0 column finds no token (`idx[:, 0] == -1`) | drop them together with the retrain, which breaks every checkpoint once |
 
 ## Live (2026-12-07)
 

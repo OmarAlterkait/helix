@@ -49,8 +49,8 @@ shards and their `cells` truth).
 
 A collection error means the environment is wrong. `HELIX_FORWARD_ENV="VAR ..."` forwards more
 variables into the container (every `HELIX_*` is forwarded already). To test a pimm-data working
-tree instead of the image's copy:
-`HELIX_FORWARD_ENV=PYTHONPATH PYTHONPATH=<pimm-data>/src scripts/helix_run.sh python -m pytest -q`.
+tree instead of the image's copy (the caller's PYTHONPATH follows the checkouts under every runtime):
+`HELIX_INTERACTIVE=0 PYTHONPATH=<pimm-data>/src scripts/helix_run.sh python -m pytest -q`.
 
 ## 2. Build a corpus
 
@@ -78,7 +78,10 @@ for calibrate and build), `BUILD_ARGS` (e.g. `--no-optical`), `CONC` (16), `ARRA
   a different corpus (new digest). `coeff_tpc_f3` was built at NERSC with `corpus.sh`, from the
   format-3 campaign at `$HELIX_SIM_ROOT` (`$CFS/m5238/users/oalter/doraemon_2026_f3_10k/data`:
   wire stage, labels, edep-sim steps).
-- `goop` is optical only: build it with `python -m helix.build goop` directly.
+- **Growing a corpus:** `plan` and `calibrate` OVERWRITE `OUT/_calib/{CHUNKS,RUNS}.txt` and
+  `norm_sigma_global.npy`. A new group must reuse j000000's table (another table is another
+  corpus) and append to the plan, which `corpus.sh` does not do yet; do not rerun them on an
+  existing `OUT`. At NERSC `coeff_tpc_f3` holds group j000000 only.
 
 One shard by hand on a GPU node:
 

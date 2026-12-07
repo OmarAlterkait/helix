@@ -6,9 +6,9 @@ current numbers and standing decisions in `docs/STATUS.md`.
 ## 1. Data flow
 
 ```
-JAXTPC wire campaign (HELIX_SIM_ROOT)      SBND extracted files       goop light files
-        |  python -m helix.build sim            | ... sbnd                 | ... goop (optical only)
-        v                                       v                          v
+JAXTPC wire campaign (HELIX_SIM_ROOT)      SBND extracted files
+        |  python -m helix.build sim            | ... sbnd
+        v                                       v
 helix.build: event loop -> TPCChain (gate, DWT, threshold) / OpticalChain -> ShardWriter
 scripts/corpus.sh: plan -> calibrate norm_sigma -> build, as Slurm arrays
         v
@@ -31,7 +31,7 @@ python -m pimm.train + helix.integrations.pimm     (FM pretraining; denoiser fin
 | `helix.core` | never pimm-data | wavelet transform, robust statistics and hysteresis (`robust`), the coeff shard codec (`coeff_io`), the event and its provenance (`coeff_event`) |
 | `helix.tpc` | never pimm-data | the TPC chain (`chain`), coherent gate, threshold, noise model, readouts and plane geometry, the JAXTPC and SBND readers |
 | `helix.build` | defers one (`SimSource` uses pimm-data's `densify`) | the build pipeline and its CLI |
-| `helix.optical` | no | the optical codec, calibration, optical shards, the goop source |
+| `helix.optical` | no | the optical codec, calibration, optical shards |
 | `helix.data` | pimm-data, in `dataset` only | reader and dataset, verifier and corpus identity, bin grid, `cells` truth, the denoiser's labels |
 | `helix.model` | no (`helix.integrations.pimm` registers its transforms) | tokenizer, FM, denoiser, schedule and muP, reading a run |
 | `helix.eval` | through `helix.data` when events are read | `python -m helix.eval`: held-out nats, the probe card, the denoiser's scoring, `compare` |
@@ -57,9 +57,9 @@ The pimm-data revision is named once, in `pyproject.toml` (`[tool.uv.sources]`);
 
 ## 3. Building a corpus (`helix/build.py`, `scripts/corpus.sh`)
 
-A source is a class that only reads: `SimSource` (`helix/build.py`; the JAXTPC campaign),
-`SBNDSource` (`helix/tpc/io_sbnd.py`), `GoopSource` (`helix/optical/goop.py`).
-`python -m helix.build SOURCE` (`sim`, `sbnd`, `goop` or `module:Class`) runs it; the source
+A source is a class that only reads: `SimSource` (the JAXTPC campaign) and `SBNDSource` (SBND
+extracted files, read through `helix/tpc/io_sbnd.py`), both in `helix/build.py`.
+`python -m helix.build SOURCE` (`sim`, `sbnd` or `module:Class`) runs it; the source
 protocol and every option are in `helix/build.py`'s docstring. Everything after the read is
 shared: per `--events-per-shard` events, shard k is written as `PREFIX_coeff_k.h5` (and
 `PREFIX_optical_k.h5` when the source has light), each as `.part`, audited
@@ -339,7 +339,5 @@ sparse non-negative deconvolution with the measured single-photon response
 difference where the light reaches one noise sigma or the data depart from the light model by
 5 sigma; decoding is the exact inverse transform. `python -m helix.build sbnd` writes optical
 shards (`helix-optical-2`, `helix/optical/shard.py`, joined on identity) beside the TPC ones
-(`--no-optical` skips them); `goop` is optical only and
-`corpus.sh`, which calibrates a TPC `norm_sigma`, does not serve it. Nothing feeds light to
-the model. The validation numbers are in
+(`--no-optical` skips them). Nothing feeds light to the model. The validation numbers are in
 `docs/ARCHITECTURE.md` §5 at git tag `eval-probes-final`.
