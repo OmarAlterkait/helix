@@ -259,7 +259,7 @@ def test_cross_shard_damage_is_reported(tmp_path):
     what the corpus holds."""
     ok = _run(tmp_path / "ok", [[0, 1], [2, 3], [4, 5]])
     assert verify.verify(ok, "cx", expect_events=6) == []
-    assert verify.main([ok, "--dataset-name", "cx", "--modalities", "coeff", "--expect", "6"]) == 0      # RUNBOOK's form
+    assert verify.main([ok, "--dataset-name", "cx", "--expect", "6"]) == 0      # RUNBOOK's form
     gap = _run(tmp_path / "gap", [[0, 1], [2, 3], [4, 5]])
     os.remove(os.path.join(gap, "cx_coeff_0001.h5"))
     assert any("file_index gap" in p for p in verify.verify(gap, "cx"))
