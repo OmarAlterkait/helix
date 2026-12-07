@@ -83,16 +83,14 @@ import os
 import numpy as np
 
 from helix.core.xp import namespace
-from helix.data.cells import Q0, Grid, fkey, unkey
-from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, covering_tokens
+from helix.data.cells import Q0, Grid, unkey
+from helix.model.cells_join import cell_groups, cell_inputs, cell_neighbors, covering_tokens, footprint_cells
 from helix.eval.events import HEADLINE, LEVEL, PAD, SECONDARY, VIEWS, Scored, amplitude, bootstrap, cell_charge
 
 #: Truth-charge bins of the diagnostic (e-), from the presence label; the last is open.
 TRUTH_BINS = (25.0, 1e3, 4e3, 16e3, 64e3, 256e3, np.inf)
 #: Bins of the CALLED charge (e-) of the charge accuracy, from the presence label; the last is open.
 PRED_BINS = (25.0, 100.0, 500.0, 1e3, 2e3, 4e3, 16e3, 64e3, np.inf)
-#: The presence label's charge (e-): ``q > PRESENCE_Q``, the denoiser's training definition.
-PRESENCE_Q = 25.0
 #: The presence decision: a cell is called charged when ``p > CALL_P``.
 CALL_P = 0.5
 #: The share of the uncharged covered cells sampled per event (each weighted by its inverse).
@@ -177,43 +175,6 @@ def covered_cells(ev, cfg):
     return namespace(ck).numpy(footprint_cells(ck, ev.band_lengths, cfg, ev.grid))
 
 
-def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
-    """Every fine cell (on ``grid``) of a token's footprint in its band -- the token's wires, and
-    the ticks its taus round from, within one cell -- for which
-    :func:`helix.model.cells_join.covering_tokens` (``cell_inputs``' own lookup) finds a token;
-    sorted, unique. ``cell_key``: the tokens' keys, numpy or a tensor (answered in kind,
-    :mod:`helix.core.xp`). A cell beyond every footprint (before or past the readout, which
-    ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell. ``tokens``: the
-    footprints of these tokens (keys) only; a cell is still covered by any token of ``cell_key``."""
-    from helix.model.tokenize import tick_of_tau, unpack_cell_key
-    xp = namespace(cell_key)
-    g, b, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
-    if not xp.size(g):
-        return xp.full(0, 0, xp.int64)
-    grid = Grid(*grid)
-    FW, FT = grid.fw, grid.ft
-    nwc = -(-cfg.pw // FW)
-    cand = []
-    # A token's key names band 0: its span is band 0's, which the others' match to the
-    # few ticks of the shift's rounding, well inside the +-1 cell margin.
-    for band in xp.numpy(xp.unique(b)).tolist():
-        s = b == band
-        gg = g[s]
-        n = cfg.n_tau[band]
-        lo = tick_of_tau(xp.astype(tb[s] * n - cfg.shift[band], xp.float64) - 0.5, gg,
-                         xp.full(tuple(gg.shape), band, xp.int64), cfg)
-        nt = int(np.ceil(n * (1 << int(cfg.lev[band])) / FT)) + 3      # the span, +-1 cell
-        ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
-        fw0 = wb[s] * cfg.pw // FW
-        cand.append(fkey(gg[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],
-                         ft0[:, None, None] + xp.arange(nt)[None, None, :]).reshape(-1))
-    cand = xp.unique(xp.concat(cand))
-    step = 4_000_000                                  # bounds covering_tokens' temporaries
-    keep = xp.concat([(covering_tokens(cand[i:i + step], cell_key, band_lengths, cfg, grid) >= 0).any(1)
-                      for i in range(0, xp.size(cand), step)])
-    return cand[keep]
-
-
 def activity_class(keys, pos_keys, grid, near=None):
     """Per cell of ``keys`` (on ``grid``): 0 if it is one of ``pos_keys`` (the charged cells),
     else its distance stratum to the nearest of them on its plane -- 1 ``adjacent`` (within one
@@ -251,13 +212,12 @@ def view_of(keys):
     return (unkey(np.asarray(keys, np.int64))[0] % 3).astype(np.int64)
 
 
-def natural_cells(ev, cfg, seed, presence_q=PRESENCE_Q, empty_frac=EMPTY_FRAC):
+def natural_cells(ev, cfg, seed, presence_q, empty_frac=EMPTY_FRAC):
     """The natural covered cells of an event as the per-cell numbers sample them (module
     docstring): ``(K, ck, cq, cov, sk, scls)`` -- every covered cell (:func:`covered_cells`), the
     charged cells (``q > presence_q``) and their charge, which of those are covered, the uniform
     sample of ``empty_frac`` of the uncharged covered cells (drawn with ``[seed, event, 1]``) and
-    its distance strata (:func:`activity_class`). The fine-tuned denoiser and the frozen presence
-    probe (:class:`helix.eval.probe.Presence`) score the same cells."""
+    its distance strata (:func:`activity_class`)."""
     K = covered_cells(ev, cfg)
     keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
     pos = q > presence_q
@@ -421,7 +381,7 @@ def load_denoiser(path, device=None, *, fm=None, chunk=None):
     cell is covered when any band's column finds a token, as :func:`footprint_cells` (the cells
     ``DenoiseBlocks`` trains on) has it."""
     import torch
-    from helix.eval.recon import autocast
+    from helix.eval.events import autocast
     from helix.model.checkpoint import load_run
 
     run = load_run(path, device=device, fm=fm)
@@ -470,10 +430,7 @@ class Denoise:
     def __init__(self, ctx):
         self.ctx = ctx
         self.scored = Scored()
-        self.presence_q = float(getattr(ctx, "presence_q", PRESENCE_Q))
-        self.empty_frac = float(getattr(ctx, "empty_frac", EMPTY_FRAC))
-        if not 0 < self.empty_frac <= 1:
-            raise ValueError(f"empty_frac={self.empty_frac}: a share of the uncharged cells, in (0, 1]")
+        self.presence_q, self.empty_frac = float(ctx.presence_q), EMPTY_FRAC
         self.dump_dir = getattr(ctx, "dump_cells", None)
         if self.dump_dir:
             os.makedirs(self.dump_dir, exist_ok=True)
@@ -503,7 +460,7 @@ class Denoise:
 
         K, ck, cq, cov, sk, scls = natural_cells(ev, cfg, c.seed, pq, f)
         keys, q = np.asarray(ev.cells["key"], np.int64), np.asarray(ev.cells["q"], np.float64)
-        kept = np.isin(ck, ev.coeff_cells)
+        kept = np.isin(ck, ev.coeff_amp[0])
         y, lg = np.zeros(len(ck), np.float32), np.full(len(ck), UNCOVERED_LOGIT, np.float32)
         qm, sd = np.zeros(len(ck)), np.full(len(ck), np.nan)
         if cov.any():
@@ -556,7 +513,7 @@ class Denoise:
         fl = np.zeros(len(key), np.uint8)
         fl[:len(ck)] |= F_CHARGED
         fl[np.isin(key, K)] |= F_COVERED
-        fl[np.isin(key, np.asarray(ev.coeff_cells, np.int64))] |= F_KEPT
+        fl[np.isin(key, np.asarray(ev.coeff_amp[0], np.int64))] |= F_KEPT
         fl[np.isin(key, wk)] |= F_WINDOW
         fl[len(ck):len(ck) + len(sk)] |= F_SAMPLED
         w = np.concatenate([cov.astype(np.float32), np.full(len(sk), 1.0 / self.empty_frac, np.float32),

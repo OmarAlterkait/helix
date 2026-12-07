@@ -12,7 +12,8 @@ helix.data.denoise.DenoiseBlocks on the ``cells`` truth):
   (:mod:`helix.model.cells_join`);
 * ``model.lin_amp_scale`` 30 adds the linear amplitude sinh(inp) / S as input columns, zero at the
   start (it tightens bright charge at unchanged detection);
-* presence = q > 25 e- (``_SUPPORT_MIN_Q``), shared by the labels and the model (bin 0);
+* presence = q > 25 e- (``model.support_min_q``): the head's charged bins start there, and the
+  labels and the evaluation read it from the model;
 * encoder LR 3e-3 (muP-scaled), head LR 1e-2 (``model.lr_head``), linear warmup ("auto") then a
   cosine to 2 %; 4 epochs (~23.7k steps at 16 GPUs);
 * label cells drawn from the INPUT alone (``DenoiseBlocks``): every covered cell of 2,000 random
@@ -43,8 +44,6 @@ _base_ = ["./fm.py"]
 save_path = str(_root("HELIX_EXP") / "denoise")
 epoch = 4
 
-_SUPPORT_MIN_Q = 25.0                                            # e-: presence = q above this
-
 model = dict(
     _delete_=True,
     type="Coeff-Denoise",
@@ -53,7 +52,7 @@ model = dict(
     freeze_encoder=False,
     lr_head=1e-2,
     lin_amp_scale=30.0,
-    support_min_q=_SUPPORT_MIN_Q,
+    support_min_q=25.0,                 # e-: presence = q above this (the label, and the evaluation's)
     checkpoint_decoder=True,
     compile_blocks=True,
 )
@@ -68,8 +67,7 @@ data = dict(
     train=dict(data_root=str(_root("HELIX_SCRATCH") / "data_1x4_f3"),
                split=_corpus_runs(str(_root("HELIX_CORPUS").parent)),
                modalities=("coeff", "cells"), cells_columns=("key", "q"), n_events=None, subset_seed=0,
-               transform=[_tokenize, dict(type="DenoiseBlocks", part="coeff", n_blocks=2000,
-                                          support_min_q=_SUPPORT_MIN_Q), _collect]),
+               transform=[_tokenize, dict(type="DenoiseBlocks", part="coeff", n_blocks=2000), _collect]),
 )
 
 # ---------------------------------------------------------------------------- hooks
@@ -85,4 +83,4 @@ hooks = [                                   # the order is fm.py's, and why
     dict(type="StepWatchdog", timeout=300),     # a stuck rank dumps its stacks before NCCL's 600 s
 ]
 
-del _root, _corpus_runs, _tokenize, _collect, _SUPPORT_MIN_Q
+del _root, _corpus_runs, _tokenize, _collect

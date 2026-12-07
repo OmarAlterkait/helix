@@ -64,7 +64,7 @@ class HelixProvenance(HookBase):
         import json
         import os
 
-        from helix.integrations._bootstrap import provenance
+        from helix.provenance import provenance
 
         _deferred_check = None
         try:

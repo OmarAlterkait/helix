@@ -80,7 +80,7 @@ def _batch(s):
 
 def _cells(s):
     """The event's tokens and every natural covered cell of them on its truth's grid."""
-    from helix.eval.denoise import footprint_cells
+    from helix.model.cells_join import footprint_cells
     t = _tok(s)["coeff"]
     ck, bl, grid = np.asarray(t["cell_key"]), np.asarray(t["_meta"]["band_lengths"]), s["cells"]["grid"]
     return ck, bl, grid, footprint_cells(ck, bl, MCFG, grid)

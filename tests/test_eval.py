@@ -14,7 +14,7 @@ from helix.data import cells as C                                   # noqa: E402
 from helix.model.checkpoint import load_run, run_dir, tokenizer_config  # noqa: E402
 from helix.model.tokenize import PatchConfig, patch_config, tau_of_tick  # noqa: E402
 from helix.model import cells_join as J
-from helix.data.denoise import near_windows
+from helix.eval.events import near_windows
 from helix.eval import events as W
 
 
@@ -171,7 +171,7 @@ def _sample(rng, i, n_trk=60, grid=GRID):
 
 
 class _DS(list):
-    def get_data(self, i):
+    def _get_data(self, i):
         return self[i]
 
 
@@ -195,7 +195,7 @@ def _pctx(run, n, n_boot=20):
 
 def _dctx(run, denoiser, n_boot=20):
     from helix.eval import Context
-    return Context(run, denoiser, 0, n_boot)
+    return Context(run, denoiser, 25.0, 0, n_boot)
 
 
 def _token_feature(ev, values, d=SMALL["d"], seed=0):
@@ -226,7 +226,7 @@ def test_events_are_the_training_tokens_with_their_cells(synth):
     assert not torch.equal(f1, f2) and torch.equal(f2, other.encode(e.batch).float())
     assert e.features(run.model) is f1 and e.features(other) is f2     # each encodes the event once
     keys, amp = e.coeff_amp                          # norm_sigma 1: |value| itself, the largest per cell
-    assert np.array_equal(keys, e.coeff_cells) and (amp > 0).all()
+    assert (amp > 0).all()
     k0 = J.coeff_cells(*(ds[0]["coeff"][x][:1] for x in ("band", "plane_gid", "wire", "tau")), run.tokenizer, GRID)
     assert amp[np.searchsorted(keys, k0[0])] >= abs(ds[0]["coeff"]["value"][0, 0]) - 1e-6
 
@@ -607,7 +607,7 @@ def test_binary_calibration():
 def test_identity_reads_the_digest_and_the_truth_cut(tmp_path):
     import h5py
     from types import SimpleNamespace
-    from helix.eval.events import D1M_TRUTH_Q_CUT, identity
+    from helix.eval.events import identity
     paths = []
     for i, label in enumerate(({"hits_threshold": 25.0, "source": "hits"}, {"source": "hits"})):
         p = tmp_path / f"c{i}.h5"
@@ -619,9 +619,9 @@ def test_identity_reads_the_digest_and_the_truth_cut(tmp_path):
                          cells_reader=SimpleNamespace(h5_files=paths[:1]))
     assert identity(ds) == dict(basis_digest="d1g", truth_q_cut=25.0,
                                 truth_q_cut_source="cells /config label_json hits_threshold")
-    ds.cells_reader.h5_files = paths[1:]                # a shard that records no cut: the default, said so
-    got = identity(ds)
-    assert got["truth_q_cut"] == D1M_TRUTH_Q_CUT and "default" in got["truth_q_cut_source"]
+    ds.cells_reader.h5_files = paths                    # a shard that records no cut: refused
+    with pytest.raises(ValueError, match="hits_threshold"):
+        identity(ds)
     assert identity([]) == dict(basis_digest=None, truth_q_cut=None, truth_q_cut_source=None)
 
 
@@ -851,7 +851,7 @@ def test_truth_has_both_window_kinds_and_valid_keys():
     # near, then the extra clear windows, are drawn last: iso and bg are what they were without them
     from helix.eval import events as EV
     import unittest.mock as um
-    with um.patch("helix.data.denoise.near_windows", lambda *a, **k: []):
+    with um.patch("helix.eval.events.near_windows", lambda *a, **k: []):
         old = EV.event_truth(rec, ck, np.random.default_rng(1))
     keep = lambda meta: [m for m in meta if m["kind"] in ("iso", "bg")]          # noqa: E731
     assert keep(old["meta"]) == keep(tr["meta"])

@@ -69,28 +69,23 @@ def _log(*a):
 
 def card_datasets(run, corpus):
     """``(probe, train, info)``: the probe and train roles of ``run``'s corpus at ``corpus``."""
-    from helix.data import CoeffTPCDataset
     from helix.eval import _corpus
+    from helix.eval.events import dataset
     probe, info = _corpus(run, corpus)
-    d = run.config["data"]["train"]
-    train = CoeffTPCDataset(data_root=info["resolved"], split=d.get("split", ""),
-                            dataset_name=d.get("dataset_name", "sim_wire"), modalities=("coeff", "cells"),
-                            holdout=d.get("holdout"), split_role="train")
-    return probe, train, info
+    return probe, dataset(run, info["resolved"], "train"), info
 
 
-class _Items:
-    """The card events of one rank as a dataset :func:`helix.eval.events.events` reads."""
-
-    def __init__(self, items):
-        self.items = items
-
-    def __len__(self):
-        return len(self.items)
-
-    def _get_data(self, k):
-        _, ds, pos, _ = self.items[k]
-        return ds._get_data(pos)
+def _card_events(mine, tokenizer, device, rejected):
+    """``(item, Event)`` for each card item ``(id, dataset, position, cap)`` of ``mine``, in order
+    within each dataset (:func:`helix.eval.events.events`); a rejected item's id goes to
+    ``rejected``."""
+    from helix.eval.events import events
+    for ds in dict.fromkeys(it[1] for it in mine):
+        items = {it[2]: it for it in mine if it[1] is ds}
+        rej = []
+        for ev in events(ds, tokenizer, device, list(items), rejected=rej):
+            yield items[ev.index], ev
+        rejected += [items[p][0] for p in rej]
 
 
 def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_log):
@@ -100,7 +95,6 @@ def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_l
     import torch
     from helix.data.cells import cell_class
     from helix.eval import probe as P
-    from helix.eval.events import events
     from helix.model.cells_join import cell_inputs
     from helix.model.checkpoint import load_run
 
@@ -119,8 +113,7 @@ def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_l
     unt = P.untrained_model(run, 0) if baselines else None
     nmax = sum(it[3] for it in mine)
     mm, meta, n, t0, rej = {}, {}, 0, time.time(), []
-    for ev in events(_Items(mine), run.tokenizer, dev, len(mine), rejected=rej):
-        eid, _, _, cap = mine[ev.index]
+    for j, ((eid, _, _, cap), ev) in enumerate(_card_events(mine, run.tokenizer, dev, rej)):
         c = ev.cells
         keys = np.asarray(c["key"], np.int64)
         sig = np.asarray(c["q"], np.float64) > 0
@@ -144,12 +137,12 @@ def extract(path, work, rank=0, world=1, *, baselines=False, corpus=None, log=_l
                           y_pid=cls["pid"][pick].astype(np.int8), aux=aux[pick].astype(np.float16)).items():
             meta.setdefault(kk, []).append(v)
         n += k
-        if ev.index % 50 == 0:
-            log(f"extract rank {rank}: {ev.index + 1}/{len(mine)} events ({time.time() - t0:.0f} s)")
+        if j % 50 == 0:
+            log(f"extract rank {rank}: {j + 1}/{len(mine)} events ({time.time() - t0:.0f} s)")
     for x in mm.values():
         x.flush()
     np.savez(f"{out}/meta_r{rank}.npz", n=n, blocks=np.array(list(mm)),
-             rejected=np.asarray([mine[r][0] for r in rej], np.int64),
+             rejected=np.asarray(rej, np.int64),
              **{k: np.concatenate(v) for k, v in meta.items()})
     log(f"extract rank {rank}: done, {len(mine) - len(rej)} events, {n} rows, {time.time() - t0:.0f} s")
 

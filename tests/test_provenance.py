@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from helix.core.coeff_event import describe_checkout
-from helix.integrations._bootstrap import provenance
+from helix.provenance import provenance
 
 
 # ---- a run's provenance ------------------------------------------------------------------

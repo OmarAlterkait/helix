@@ -220,17 +220,13 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0, help="window placement")
     ap.add_argument("--boot", type=int, default=200, help="event-bootstrap resamples")
     ap.add_argument("--level", type=float, default=0.95, help="the bootstrap interval's coverage")
-    ap.add_argument("--presence-q", type=float, default=25.0, help="the presence label, q > this (e-)")
-    ap.add_argument("--empty-frac", type=float, default=0.05,
-                    help="the share of the uncharged covered cells sampled per event for the per-cell numbers")
     ap.add_argument("--dump-cells", default=None, metavar="DIR",
                     help="write each event's per-cell outputs (charged, window and sampled cells, with "
                     "weights) to DIR/ev<index>.npz")
     a = ap.parse_args(argv)
 
     common = dict(corpus=a.corpus, max_events=a.max_events, seed=a.seed, n_boot=a.boot)
-    res = E.evaluate(a.run, fm=a.fm, presence_q=a.presence_q,
-                     empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells, **common)
+    res = E.evaluate(a.run, fm=a.fm, level=a.level, dump_cells=a.dump_cells, **common)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     win = {}
     for r in (res.get("metrics") or {}).values():

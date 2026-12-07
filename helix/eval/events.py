@@ -30,7 +30,7 @@ Windows, per event, from the cells record (no tokenizer, no checkpoint): 32 wire
         :data:`N_BG_PLANE` per plane, so every view has its own background
   near  the NEAR background: no truth charge in the window or within :data:`MARGIN` of it, but some
         within +-16 w / +-128 t -- exactly the surroundings ``bg`` must keep empty
-        (:func:`helix.data.denoise.near_windows`) -- and at least one kept coefficient inside, as
+        (:func:`near_windows`) -- and at least one kept coefficient inside, as
         every ``bg`` window has (both uniform in area: they differ in distance to charge alone);
         up to :data:`N_BG_PLANE` per plane
   isox  extra CLEAR iso windows (clear windows are ~6% of iso ones, too few below 0.1 MeV): they
@@ -62,18 +62,27 @@ numpy at import; torch and pimm-data only when events are read.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from helix.data.cells import fkey, grid_of, unkey
+from helix.data.cells import Grid, fkey, grid_of, unkey
+
+
+def autocast(device):
+    """The context every evaluation forward runs under: bf16 autocast on CUDA, nothing elsewhere."""
+    import torch
+    return torch.autocast(device_type=device.type, dtype=torch.bfloat16) if device.type == "cuda" \
+        else contextlib.nullcontext()
+
 
 @dataclass
 class Event:
     index: int                 # its position in the dataset (a rejected position is skipped, not refilled)
-    cells: dict                # helix.data.cells record
-    coeff_cells: np.ndarray    # fine cells of the kept coefficients (helix.model.cells_join.coeff_cells)
-    coeff_amp: tuple           # (those cells, their largest |coefficient| / sigma): coeff_amplitude
+    cells: dict                # helix.data.cells record (None without the cells modality)
+    coeff_amp: tuple           # (the fine cells of the kept coefficients, their largest |coefficient| /
+                               # sigma): helix.model.cells_join.coeff_amplitude; None without cells
     band_lengths: np.ndarray
     cell_key: np.ndarray       # per token, the tokenizer's cell key (numpy)
     batch: dict                # the FM's batch (torch, on the device)
@@ -101,7 +110,6 @@ class Event:
         another's features."""
         if model not in self._feats:
             import torch
-            from helix.eval.recon import autocast
             with torch.no_grad(), autocast(self.batch["plane_id"].device):
                 self._feats[model] = model.encode(self.batch).float()
         return self._feats[model]
@@ -110,25 +118,20 @@ class Event:
         """:func:`event_truth` of the event, drawn with ``[seed, index]``, cached."""
         s, t = self._truth or (None, None)
         if s != seed:
-            t = event_truth(self.cells, self.coeff_cells, np.random.default_rng([seed, self.index]))
+            t = event_truth(self.cells, self.coeff_amp[0], np.random.default_rng([seed, self.index]))
             self._truth = (seed, t)
         return t
 
 
-def dataset(run, data_root=None):
-    """The run's corpus (``data.train`` of its config) restricted to the ``probe`` role of its
-    holdout, with the coefficients and their cells truth. ``data_root``: where that corpus is
-    at this site (:func:`helix.data.verify.resolve_corpus`); default the run's recorded path."""
+def dataset(run, data_root, role="probe", modalities=("coeff", "cells")):
+    """The run's corpus (``data.train`` of its config) at ``data_root`` (where that corpus is at
+    this site: :func:`helix.data.verify.resolve_corpus`), restricted to the ``role`` of its
+    holdout, with ``modalities``."""
     from helix.data import CoeffTPCDataset
-    d = (run.config.get("data") or {}).get("train") or {}
-    return CoeffTPCDataset(data_root=str(data_root or d["data_root"]), split=d.get("split", ""),
-                           dataset_name=d.get("dataset_name", "sim_wire"), modalities=("coeff", "cells"),
-                           holdout=d.get("holdout"), split_role="probe")
-
-
-#: The simulation's per-sample charge cut (e-) of the d1m campaign's hits (JAXTPC f0d2ed39,
-#: ``threshold: 25.0``), recorded when a cells shard does not carry its own.
-D1M_TRUTH_Q_CUT = 25.0
+    d = run.config["data"]["train"]
+    return CoeffTPCDataset(data_root=str(data_root), split=d.get("split", ""),
+                           dataset_name=d.get("dataset_name", "sim_wire"), modalities=tuple(modalities),
+                           holdout=d.get("holdout"), split_role=role)
 
 
 def identity(ds):
@@ -152,13 +155,11 @@ def identity(ds):
         for p in c.h5_files:
             with h5py.File(p, "r") as f:
                 cuts.add(json.loads(_text(f["config"].attrs.get("label_json")) or "{}").get("hits_threshold"))
-        cuts.discard(None)
-        if cuts:
-            cuts = sorted(cuts)
-            out.update(truth_q_cut=cuts[0] if len(cuts) == 1 else cuts,
-                       truth_q_cut_source="cells /config label_json hits_threshold")
-        else:   # TODO: a cells shard that records no cut; every d1m shard so far was built under 25 e-
-            out.update(truth_q_cut=D1M_TRUTH_Q_CUT, truth_q_cut_source="not recorded by the shards: the d1m default")
+        if None in cuts:
+            raise ValueError(f"{c.h5_files}: a cells shard records no hits_threshold in its label_json")
+        cuts = sorted(cuts)
+        out.update(truth_q_cut=cuts[0] if len(cuts) == 1 else cuts,
+                   truth_q_cut_source="cells /config label_json hits_threshold")
     return out
 
 
@@ -168,9 +169,9 @@ def _text(x):
     return x.decode() if isinstance(x, bytes) else str(x)
 
 
-def events(ds, tokenizer, device, max_events=None, rejected=None):
-    """:class:`Event` for each of the first ``max_events`` positions of ``ds``, in its order,
-    ``Event.index`` the position.
+def events(ds, tokenizer, device, positions=None, rejected=None):
+    """:class:`Event` for each of ``positions`` of ``ds`` (default all, in order), ``Event.index``
+    the position: the one event iterator of the evaluation.
 
     A position the dataset REJECTS (:meth:`helix.data.CoeffTPCDataset._get_data` gives None: its
     truth is off its planes) is skipped and its position appended to ``rejected``. ``get_data``
@@ -181,22 +182,21 @@ def events(ds, tokenizer, device, max_events=None, rejected=None):
     from helix.model.tokenize import CoeffTokenize
 
     tokenize = CoeffTokenize(part="coeff", cfg=tokenizer)          # the training transform itself
-    read = getattr(ds, "_get_data", None) or ds.get_data
-    n = len(ds) if not max_events else min(int(max_events), len(ds))
-    for i in range(n):
-        s = read(i)
+    for i in (range(len(ds)) if positions is None else positions):
+        s = ds._get_data(int(i))
         if s is None:
             if rejected is not None:
-                rejected.append(i)
+                rejected.append(int(i))
             continue
         c = dict(s["coeff"])
         meta = c["_meta"]
         fm = tokenize(dict(s))["coeff"]
         B = {k: torch.as_tensor(v).to(device) for k, v in fm.items() if isinstance(v, np.ndarray)}
         B["n_cells"] = B["plane_id"].shape[0]
-        amp = coeff_amplitude(c, tokenizer, grid_of(s["cells"]))
-        yield Event(index=i, cells=s["cells"], coeff_cells=amp[0], coeff_amp=amp,
-                    band_lengths=np.asarray(meta["band_lengths"]), cell_key=np.asarray(fm["cell_key"]), batch=B)
+        cells = s.get("cells")
+        amp = None if cells is None else coeff_amplitude(c, tokenizer, grid_of(cells))
+        yield Event(index=int(i), cells=cells, coeff_amp=amp, band_lengths=np.asarray(meta["band_lengths"]),
+                    cell_key=np.asarray(fm["cell_key"]), batch=B)
 
 
 # ---- windows ---------------------------------------------------------------------------------
@@ -234,6 +234,48 @@ def cell_charge(cells, keys):
     uk_s, fq_s = uk[o], fq[o]
     pos = np.clip(np.searchsorted(uk_s, keys), 0, len(uk_s) - 1)
     return np.where(uk_s[pos] == keys, fq_s[pos], 0.0)
+
+
+def near_windows(keys, q, rng, grid, n=60, margin=None, pad=None):
+    """Charge-free windows NEAR activity, as pixel origins ``[(g, w0, t0)]``.
+
+    No charge cell within ``margin`` (wires, ticks; default :data:`helix.eval.events.MARGIN`) of
+    the window, but at least one within ``pad`` (default :data:`PAD`, 16 wires /
+    128 ticks) -- exactly the surroundings the floor's own noise windows must keep EMPTY.
+    ``keys``/``q``: the event's cells (on ``grid``) and charge. Up to ``n`` windows, shared
+    equally over the planes that carry charge.
+    """
+    grid = Grid(*grid)
+    keys = np.asarray(keys, np.int64)[np.asarray(q) > 0]
+    if not len(keys):
+        return []
+    G, CW, CT = unkey(keys)
+    ww, wt = grid.cells(WW, WT)
+    mw, mt = grid.cells(*(MARGIN if margin is None else margin))
+    pw, pt = grid.cells(*(PAD if pad is None else pad))
+    planes = np.unique(G)
+    per = -(-n // len(planes))
+    out = []
+    for g in planes.tolist():
+        m = G == g
+        o = max(pw, pt) + max(mw, mt) + 1                         # grid offset: origins may sit left of 0
+        occ = np.zeros((int(CW[m].max()) + ww + 2 * o + 1, int(CT[m].max()) + wt + 2 * o + 1), np.int32)
+        occ[CW[m] + o, CT[m] + o] = 1
+        S = np.pad(occ.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+
+        def box(i0, i1, j0, j1):                                  # charge cells in [i0,i1) x [j0,j1), grid coords
+            i0, i1 = np.clip(i0, 0, occ.shape[0]), np.clip(i1, 0, occ.shape[0])
+            j0, j1 = np.clip(j0, 0, occ.shape[1]), np.clip(j1, 0, occ.shape[1])
+            return S[i1, j1] - S[i0, j1] - S[i1, j0] + S[i0, j0]
+
+        I, J = np.meshgrid(np.arange(o, occ.shape[0] - ww), np.arange(o, occ.shape[1] - wt), indexing="ij")
+        I, J = I.ravel(), J.ravel()
+        empty = box(I - mw, I + ww + mw, J - mt, J + wt + mt) == 0
+        near = box(I - pw, I + ww + pw, J - pt, J + wt + pt) > 0
+        cand = np.nonzero(empty & near)[0]
+        for c in rng.permutation(cand)[:per].tolist():
+            out.append((int(g), int(I[c] - o) * grid.fw, int(J[c] - o) * grid.ft))
+    return out[:n] if len(out) > n else out
 
 
 def event_truth(cells, coeff_cells, rng):
@@ -340,7 +382,6 @@ def event_truth(cells, coeff_cells, rng):
     # near background: drawn last, so every window above is the same with or without it.
     # Oversampled, then kept only with a kept coefficient inside, as every bg window has: the two
     # backgrounds then differ in their distance to charge alone.
-    from helix.data.denoise import near_windows
     planes = np.unique(unkey(uk[fq > 0])[0])
     n_near = dict.fromkeys(planes.tolist(), 0)
     for g, w0, t0 in (near_windows(uk, fq, rng, grid, n=4 * N_BG_PLANE * len(planes)) if len(planes) and len(ck) else []):

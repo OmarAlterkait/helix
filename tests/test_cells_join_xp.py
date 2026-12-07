@@ -20,7 +20,7 @@ torch = pytest.importorskip("torch")
 
 from _fixtures import CORPUS                                         # noqa: E402
 from helix.data import cells as C                                    # noqa: E402
-from helix.eval.denoise import footprint_cells                       # noqa: E402
+from helix.model.cells_join import footprint_cells                  # noqa: E402
 from helix.model import cells_join as J                              # noqa: E402
 from helix.model.tokenize import PatchConfig, assemble, patch_config, pixel_cells, tick_of_tau  # noqa: E402
 from test_eval import BL, TOK, _sample                               # noqa: E402
@@ -131,7 +131,7 @@ def test_the_joins_agree_on_numpy_and_torch_real(grid):
 def _reference(model, ev, keys, cfg):
     """What the predictor returned before it ran on the device: numpy inputs, one head call."""
     from helix.eval.denoise import UNCOVERED_LOGIT, head_charge
-    from helix.eval.recon import autocast
+    from helix.eval.events import autocast
     idx, aux = J.cell_inputs(keys, ev.cell_key, ev.band_lengths, cfg, ev.grid, one=True)
     ok = (J.covering_tokens(keys, ev.cell_key, ev.band_lengths, cfg, ev.grid) >= 0).any(1)   # any band's column
     nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, cfg, ev.grid, one=True)

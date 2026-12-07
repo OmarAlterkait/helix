@@ -77,15 +77,16 @@ def _batch(s):
 # ------------------------------------------------------------------------------------ transform
 def test_a_seed_fixes_the_draw_and_none_draws_afresh(sample):
     a, b = _blocks(sample, seed=0, n_blocks=5)["coeff"], _blocks(sample, seed=0, n_blocks=5)["coeff"]
-    for k in ("q_key", "q_y", "q_present"):
+    for k in ("q_key", "q_y"):
         np.testing.assert_array_equal(a[k], b[k])
     c, d = _blocks(sample, n_blocks=5)["coeff"], _blocks(sample, n_blocks=5)["coeff"]
     assert not np.array_equal(c["q_key"], d["q_key"])
 
 
-def test_support_threshold_decides_presence_not_the_target(sample):
-    """Presence counts a cell as charged only above ``support_min_q``; the charge target stays its
-    full charge, and the threshold is the evaluation's."""
+def test_the_head_s_threshold_decides_presence_not_the_target(fm_run, sample):
+    """The label is the cell's full charge; presence (cat's bin 0) is the head's ``support_min_q``,
+    the one threshold, which the loss and the evaluation both read."""
+    from helix.model.denoise import cat_nll
     cells = dict(sample["cells"])
     q = np.asarray(cells["q"], np.float64).copy()
     q[::3] = 10.0                                                      # a third of the charged cells below the cut
@@ -93,11 +94,24 @@ def test_support_threshold_decides_presence_not_the_target(sample):
     t = _blocks({**sample, "cells": cells}, seed=0, n_blocks=10**9)["coeff"]
     truth = dict(zip(cells["key"].tolist(), q.tolist()))
     tq = np.array([truth.get(k, 0.0) for k in t["q_key"].tolist()])
-    assert ((tq > 0) & (tq <= 25.0)).any()
+    assert ((tq > 0) & (tq <= 25.0)).any() and "q_present" not in t
     np.testing.assert_allclose(t["q_y"], np.log1p(tq / C.Q0).astype(np.float32))      # the full charge
-    np.testing.assert_array_equal(t["q_present"], (tq > 25.0).astype(np.float32))
-    from helix.eval.denoise import PRESENCE_Q
-    assert DenoiseBlocks().support_min_q == PRESENCE_Q == 25.0         # the cells-3 truth's cut, the eval's label
+    d, _ = fm_run
+    m = build_denoise(str(d), compile_blocks=False)
+    assert m.head.support_min_q == 25.0
+    B = _batch({"coeff": t})
+    seen = {}
+
+    def spy(logits, y, present, *rest):
+        seen["present"] = present
+        return cat_nll(logits, y, present, *rest)
+    import helix.model.denoise as MD
+    orig, MD.cat_nll = MD.cat_nll, spy
+    try:
+        m(B)
+    finally:
+        MD.cat_nll = orig
+    np.testing.assert_array_equal(seen["present"].numpy(), (tq > 25.0).astype(np.float32))
 
 
 def test_the_transform_needs_tokens_and_cells(sample):
@@ -158,7 +172,7 @@ def test_forward_backward_trains_what_it_should(fm_run, sample, freeze):
 def test_blocks_are_the_natural_covered_cells(request, which):
     """Every block drawn: exactly the event's covered cells, with their truth. Some drawn: a subset,
     whole blocks of it, fixed by the seed."""
-    from helix.eval.denoise import footprint_cells
+    from helix.model.cells_join import footprint_cells
     s = request.getfixturevalue(which)
     grid = s["cells"]["grid"]
     t = _blocks(s, seed=0, n_blocks=10**9)["coeff"]
@@ -168,7 +182,6 @@ def test_blocks_are_the_natural_covered_cells(request, which):
     truth = dict(zip(s["cells"]["key"].tolist(), s["cells"]["q"].tolist()))
     q = np.array([truth.get(k, 0.0) for k in full.tolist()])
     np.testing.assert_allclose(t["q_y"], np.log1p(q / C.Q0).astype(np.float32))
-    np.testing.assert_array_equal(t["q_present"], (t["q_y"] > np.log1p(25.0 / C.Q0)).astype(np.float32))
     a, b = (_blocks(s, seed=0, n_blocks=5)["coeff"]["q_key"] for _ in range(2))
     np.testing.assert_array_equal(a, b)
     assert 0 < len(a) < len(full) and np.isin(a, full).all()
@@ -184,7 +197,7 @@ def test_blocks_do_not_see_the_truth(sample):
     empty = {**sample, "cells": {**sample["cells"], "key": sample["cells"]["key"][:0], "q": sample["cells"]["q"][:0]}}
     t = _blocks(empty, seed=0, n_blocks=5)["coeff"]
     np.testing.assert_array_equal(t["q_key"], k)
-    assert not t["q_present"].any()
+    assert not t["q_y"].any()
 
 
 def test_the_loss_is_the_joint_cross_entropy():
@@ -548,10 +561,8 @@ def test_config_is_the_recipe_and_resolves_its_tokenizer(fm_run):
     assert tuple(dd["modalities"]) == ("coeff", "cells") and dd["holdout"] == cfg.HOLDOUT
     assert [t["type"] for t in dd["transform"]] == ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect"]
     assert dd["transform"][1]["n_blocks"] == 2000 and "n_charged" not in dd["transform"][1] and "charge_weight" not in m
-    # presence = q > 25 e-, the cells-3 truth's cut: the labels, the model (cat's bin 0), the
-    # transform's own default and the evaluation agree
-    from helix.eval.denoise import PRESENCE_Q
-    assert dd["transform"][1]["support_min_q"] == m["support_min_q"] == DenoiseBlocks().support_min_q == PRESENCE_Q
+    # presence = q > 25 e-: one threshold, the model's (cat's bin 0), which the evaluation reads
+    assert m["support_min_q"] == 25.0 and "support_min_q" not in dd["transform"][1]
     assert "seed" not in dd["transform"][1]
     hooks = [h["type"] for h in cfg.hooks]
     assert [h for h in hooks if "Saver" in h] == ["CheckpointSaverIteration"] and "FiniteGuard" in hooks

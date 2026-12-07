@@ -52,10 +52,9 @@ class Context:
     window seed, the bootstrap and the per-cell sampling (:mod:`helix.eval.denoise`)."""
     run: object
     denoiser: object                 # predict(event, keys) -> (y, logit[, q_mean[, y_sd]])
+    presence_q: float                # the presence label, q > presence_q (e-): the run's support_min_q
     seed: int = 0
     n_boot: int = 200
-    presence_q: float = 25.0         # the presence label, q > presence_q (e-)
-    empty_frac: float = 0.05         # the share of the uncharged covered cells sampled per event
     level: float = 0.95              # the bootstrap interval's coverage
     dump_cells: str = None           # a directory for each event's per-cell outputs, or None
 
@@ -89,8 +88,9 @@ def resolve_exp(recorded, *, override=None):
                             f"maps onto this one's ({here}); pass its location (--fm)")
 
 
-def _corpus(run, override):
-    """The run's corpus at this site and the identity check: ``(dataset, info)``."""
+def _corpus(run, override, role="probe", modalities=("coeff", "cells")):
+    """The run's corpus at this site, held to its recorded identity: ``(dataset, info)``, the
+    dataset its ``role`` with ``modalities`` (:func:`helix.eval.events.dataset`)."""
     from helix.data.verify import resolve_corpus
     from helix.eval.events import dataset
 
@@ -98,7 +98,7 @@ def _corpus(run, override):
     root, check = resolve_corpus(d["data_root"], override=override,
                                  identity=(run.provenance.get("corpus") or {}).get("identity"),
                                  dataset_name=d.get("dataset_name", "sim_wire"), split=d.get("split"))
-    return dataset(run, root), dict(recorded=d["data_root"], resolved=root, check=check)
+    return dataset(run, root, role, modalities), dict(recorded=d["data_root"], resolved=root, check=check)
 
 
 def _score(run, ds, metric, max_events, log):
@@ -113,7 +113,7 @@ def _score(run, ds, metric, max_events, log):
     import time
     dev = next(run.model.parameters()).device
     rejected, k, t0 = [], 0, time.time()
-    for ev in events(ds, run.tokenizer, dev, n, rejected=rejected):
+    for ev in events(ds, run.tokenizer, dev, range(n), rejected=rejected):
         metric.add(ev)
         k += 1
         if ev.index % 100 == 0 or ev.index + 1 == n:
@@ -124,7 +124,7 @@ def _score(run, ds, metric, max_events, log):
 
 
 def _record(run, n, rejected, ident, corpus, seed, n_boot):
-    from helix.integrations._bootstrap import provenance
+    from helix.provenance import provenance
     return dict(run=run.provenance, tokenizer=asdict(run.tokenizer), n_events=n, rejected=rejected, seed=seed,
                 n_boot=n_boot, code=provenance(), corpus=dict(corpus, basis_digest=ident["basis_digest"]),
                 truth=dict(q_cut=ident["truth_q_cut"], q_cut_source=ident["truth_q_cut_source"]))
@@ -145,10 +145,11 @@ def _load(path, fm, device):
 
 
 def evaluate(path, *, corpus=None, fm=None, max_events=None, seed=0, n_boot=200,
-             presence_q=25.0, empty_frac=0.05, level=0.95, dump_cells=None, device=None, log=print):
+             level=0.95, dump_cells=None, device=None, log=print):
     """Score the fine-tuned denoiser at ``path`` on its own probe events; returns the results as
     one JSON-able dict, the window scores under ``metrics.denoise._windows``; ``dump_cells`` a
-    directory for each event's per-cell outputs (:meth:`helix.eval.denoise.Denoise.dump`)."""
+    directory for each event's per-cell outputs (:meth:`helix.eval.denoise.Denoise.dump`). A cell
+    is charged above the run's own presence threshold (its head's ``support_min_q``)."""
     from helix.eval.denoise import Denoise
 
     predict, fmrec = _load(path, fm, device)
@@ -156,10 +157,11 @@ def evaluate(path, *, corpus=None, fm=None, max_events=None, seed=0, n_boot=200,
     ds, cinfo = _corpus(run, corpus)
     log(f"[helix.eval] {run.provenance['run']} weights={run.provenance['weights']} step={run.provenance['step']}"
         f" corpus={cinfo['resolved']} ({cinfo['check']}) fm={fmrec['resolved']} ({fmrec['note']})")
-    m = Denoise(Context(run, predict, seed, n_boot, float(presence_q), float(empty_frac), float(level), dump_cells))
+    presence_q = float(run.model.head.support_min_q)
+    m = Denoise(Context(run, predict, presence_q, seed, n_boot, float(level), dump_cells))
     n, rejected, ident = _score(run, ds, m, max_events, log)
     out = _record(run, n, rejected, ident, cinfo, seed, n_boot)
-    out.update(fm=fmrec, presence_q=float(presence_q), level=float(level), dump_cells=dump_cells,
+    out.update(fm=fmrec, presence_q=presence_q, level=float(level), dump_cells=dump_cells,
                metrics={"denoise": m.result()})
     return out
 

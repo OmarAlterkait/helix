@@ -95,6 +95,7 @@ class CellDecoder(nn.Module):
         # charge logit by the weights (M5d/M5dc capped near 0.8M e- per cell, M4n reaches 2.6M)
         self.out = nn.Linear(proj, int(n_bins) + 1)
         nn.init.normal_(self.pos, std=0.02); nn.init.normal_(self.null, std=0.02)
+        self.support_min_q = float(support_min_q)                               # the presence label, e-
         edges = cat_edges(support_min_q, y_hi, n_bins)
         self.register_buffer("edges", edges, persistent=False)                  # derived from the arguments
         self.register_buffer("centers", 0.5 * (edges[1:] + edges[:-1]), persistent=False)
@@ -191,7 +192,7 @@ def group_tiles(group, n_groups, tile):
 class DenoiseModel(nn.Module):
     """The FM encoder + :class:`CellDecoder`; ``forward(batch) -> {loss, bce, ce, mse}`` (pimm's
     Trainer contract) on the cells :class:`helix.data.denoise.DenoiseBlocks` put in the batch
-    (``q_key``, ``q_y``, ``q_present``, ...).
+    (``q_key``, ``q_y``, ...); a cell is charged above the head's ``support_min_q``.
 
     ``loss`` is the head's cross-entropy averaged over those cells, ``bce + ce`` (:func:`cat_nll`):
     ``bce`` presence, ``ce`` charge given presence. ``mse`` (the charge point estimate's squared
@@ -228,7 +229,8 @@ class DenoiseModel(nn.Module):
         B = dict(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
         y_hat, _, logits = self.outputs(B, *self.join(B))
-        y, present = B["q_y"].float(), B["q_present"].float()
+        y = B["q_y"].float()
+        present = (B["q_y"].double() > math.log1p(self.head.support_min_q / Q0)).float()
         occ, val = cat_nll(logits, y, present, self.head.edges, self.head.hl_sigma)
         mse = ((y_hat - y) ** 2 * present).sum() / present.sum().clamp(min=1)
         return {"loss": occ + val, "bce": occ.detach(), "ce": val.detach(), "mse": mse.detach()}

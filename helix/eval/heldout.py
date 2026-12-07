@@ -49,48 +49,28 @@ def fixed_masks(B, i):
 
 def held_out_dataset(run, corpus=None):
     """``(dataset, info)``: the probe role of ``run``'s corpus (its coefficients only), found at
-    this site and held to the run's recorded identity (:func:`helix.data.verify.resolve_corpus`)."""
-    from helix.data import CoeffTPCDataset
-    from helix.data.verify import resolve_corpus
+    this site and held to the run's recorded identity (:func:`helix.eval._corpus`)."""
+    from helix.eval import _corpus
     from helix.eval.events import identity
-
-    d = run.config["data"]["train"]
-    root, check = resolve_corpus(d["data_root"], override=corpus,
-                                 identity=(run.provenance.get("corpus") or {}).get("identity"),
-                                 dataset_name=d.get("dataset_name", "sim_wire"), split=d.get("split"))
-    ds = CoeffTPCDataset(data_root=root, split=d.get("split", ""), dataset_name=d.get("dataset_name", "sim_wire"),
-                         modalities=("coeff",), holdout=d.get("holdout"), split_role="probe")
-    return ds, dict(recorded=d["data_root"], resolved=root, check=check, basis_digest=identity(ds)["basis_digest"])
+    ds, info = _corpus(run, corpus, modalities=("coeff",))
+    return ds, dict(info, basis_digest=identity(ds)["basis_digest"])
 
 
 def held_out_events(ds, tokenizer, n_events=N_EVENTS, rejected=None):
     """The first ``n_events`` positions of ``ds`` tokenized by ``tokenizer``, each ``(position,
-    batch, masks)`` on the CPU; a position the dataset rejects is skipped (appended to
-    ``rejected``)."""
+    batch, masks)`` on the CPU (:func:`helix.eval.events.events`); a position the dataset rejects
+    is skipped (appended to ``rejected``)."""
     import torch
-    from helix.model.tokenize import CoeffTokenize
-
-    tok = CoeffTokenize(part="coeff", cfg=tokenizer)
-    read = getattr(ds, "_get_data", None) or ds.get_data
-    out = []
-    for i in range(min(int(n_events), len(ds))):
-        s = read(i)
-        if s is None:
-            if rejected is not None:
-                rejected.append(i)
-            continue
-        c = tok(dict(s))["coeff"]
-        B = {k: torch.as_tensor(v) for k, v in c.items() if isinstance(v, np.ndarray)}
-        B["n_cells"] = B["plane_id"].shape[0]
-        out.append((i, B, fixed_masks(B, i)))
-    return out
+    from helix.eval.events import events
+    return [(ev.index, ev.batch, fixed_masks(ev.batch, ev.index))
+            for ev in events(ds, tokenizer, torch.device("cpu"), range(min(int(n_events), len(ds))), rejected)]
 
 
 def nats(model, events, device):
     """``{mask: {total, occ, val, n_occ}}``: ``model``'s nats per occupied hidden slot over
     ``events`` (:func:`held_out_events`), summed over the events before dividing."""
     import torch
-    from helix.eval.recon import autocast
+    from helix.eval.events import autocast
     from helix.model.loss import cat_head_sparse
 
     acc = {k: np.zeros(3) for k in MASKS}
@@ -123,7 +103,7 @@ def evaluate_heldout(paths, *, n_events=N_EVENTS, corpus=None, device=None, log=
     Returns ``{"events": ..., "results": {path: {mask: {...}}}}``; the reducible loss is reported
     only on the events the floor was measured on (:data:`N_EVENTS` events of coeff_tpc_f3)."""
     import torch
-    from helix.integrations._bootstrap import provenance
+    from helix.provenance import provenance
     from helix.model.checkpoint import load_run
 
     paths = [str(p) for p in paths]

@@ -21,7 +21,7 @@ bands' spans differ (a band's span is the ticks its taus round from, and the shi
 bands to whole coefficients only) and D3's and D2's columns name the next token: at tt=32 for 8
 of a token's 32 ticks on U and V, 12 on Y (the TOFF differs), i.e. 25% / 37.5% of 1 x 4 cells.
 ``one=True`` joins band 0's column alone: the token whose span -- band 0's, which its key,
-``t_phys`` and :func:`helix.eval.denoise.footprint_cells` use -- holds the cell; the denoiser
+``t_phys`` and :func:`footprint_cells` use -- holds the cell; the denoiser
 reads that one column. The neighbourhood (:func:`cell_neighbors`) still reaches the token on
 either side.
 """
@@ -182,3 +182,39 @@ def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1, one=False)
             k2 = pack(pg, pb, xp.clip(w2, 0, None) * cfg.pw, xp.clip(t2, 0, None) * n_tau - shift, cfg)
             cols.append(xp.where(ok, row(k2), -1))
     return xp.stack(cols, 1).reshape(pc.shape[0], pc.shape[1], len(cols))
+
+
+def footprint_cells(cell_key, band_lengths, cfg, grid, tokens=None):
+    """Every fine cell (on ``grid``) of a token's footprint in its band -- the token's wires, and
+    the ticks its taus round from, within one cell -- for which
+    :func:`covering_tokens` (``cell_inputs``' own lookup) finds a token;
+    sorted, unique. ``cell_key``: the tokens' keys, numpy or a tensor (answered in kind,
+    :mod:`helix.core.xp`). A cell beyond every footprint (before or past the readout, which
+    ``tau_of_tick``'s clipping would attach to an edge token) is not a natural cell. ``tokens``: the
+    footprints of these tokens (keys) only; a cell is still covered by any token of ``cell_key``."""
+    xp = namespace(cell_key)
+    g, b, wb, tb = unpack_cell_key(cell_key if tokens is None else tokens)
+    if not xp.size(g):
+        return xp.full(0, 0, xp.int64)
+    grid = Grid(*grid)
+    FW, FT = grid.fw, grid.ft
+    nwc = -(-cfg.pw // FW)
+    cand = []
+    # A token's key names band 0: its span is band 0's, which the others' match to the
+    # few ticks of the shift's rounding, well inside the +-1 cell margin.
+    for band in xp.numpy(xp.unique(b)).tolist():
+        s = b == band
+        gg = g[s]
+        n = cfg.n_tau[band]
+        lo = tick_of_tau(xp.astype(tb[s] * n - cfg.shift[band], xp.float64) - 0.5, gg,
+                         xp.full(tuple(gg.shape), band, xp.int64), cfg)
+        nt = int(np.ceil(n * (1 << int(cfg.lev[band])) / FT)) + 3      # the span, +-1 cell
+        ft0 = xp.astype(xp.floor(lo / FT), xp.int64) - 1
+        fw0 = wb[s] * cfg.pw // FW
+        cand.append(fkey(gg[:, None, None], fw0[:, None, None] + xp.arange(nwc)[None, :, None],
+                         ft0[:, None, None] + xp.arange(nt)[None, None, :]).reshape(-1))
+    cand = xp.unique(xp.concat(cand))
+    step = 4_000_000                                  # bounds covering_tokens' temporaries
+    keep = xp.concat([(covering_tokens(cand[i:i + step], cell_key, band_lengths, cfg, grid) >= 0).any(1)
+                      for i in range(0, xp.size(cand), step)])
+    return cand[keep]

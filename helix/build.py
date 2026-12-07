@@ -1,8 +1,10 @@
 """Build shards: the events of a source through the TPC chain and the optical codec.
 
-A source is a small class that only reads, kept next to its reader: :class:`SimSource` here (the
-JAXTPC campaign, :mod:`helix.tpc.io`; here rather than there because it densifies with pimm-data,
-which ``helix.tpc`` may not import), ``SBNDSource`` in :mod:`helix.tpc.io_sbnd` (:data:`SOURCES`). The command line names one:
+A source is a small class that only reads; the readers are in :mod:`helix.tpc`. The sources are
+here (:data:`SOURCES`): :class:`SimSource` (the JAXTPC campaign, :mod:`helix.tpc.io`; it densifies
+with pimm-data, which ``helix.tpc`` may not import) and :class:`SBNDSource` (extracted SBND files,
+:mod:`helix.tpc.io_sbnd`, with their optical waveforms, which ``helix.tpc`` does not read). The
+command line names one:
 
     python -m helix.build SOURCE --input FILE [FILE ...] --output DIR/PREFIX --device cuda \\
         [--first 0] [--count N | --spread N] [--events-per-shard 100] [--shard-start K] \\
@@ -365,7 +367,7 @@ def main(Source, argv=None, prog=None):
 
 
 #: The sources by name: ``python -m helix.build NAME`` builds from ``module:Class``.
-SOURCES = {"sim": "helix.build:SimSource", "sbnd": "helix.tpc.io_sbnd:SBNDSource"}
+SOURCES = {"sim": "helix.build:SimSource", "sbnd": "helix.build:SBNDSource"}
 
 
 def source(name):
@@ -532,6 +534,47 @@ class SimSource:
                     seed_formula="blake2b(run/source_file/ev{event})",
                     sim=dict(campaign=self.campaign, jaxtpc=sorted(self.commits)))
         return dict(noise=noise, provenance=prov)
+
+
+
+class SBNDSource:
+    """Extracted SBND files: the TPC readout and the PMT / X-ARAPUCA waveforms."""
+
+    systems = ("pmt", "xarapuca")
+    dataset = "sbnd"
+    pattern = "*.h5"
+
+    def __init__(self, files, device, optical=True):
+        self.files, self.device = sorted(files), device
+        self.systems = SBNDSource.systems if optical else ()
+        from helix.tpc.io_sbnd import SBNDEvents
+        self.n = len(SBNDEvents(self.files))
+
+    def __len__(self):
+        return self.n
+
+    def chain_config(self, overrides):
+        from helix.tpc.chain import make_config
+        return make_config(overrides)
+
+    def bind(self, chain):
+        pass
+
+    def optical_chain(self, overrides):
+        from helix.optical.codec import OpticalChain
+        return OpticalChain(overrides, device=self.device)
+
+    def events(self, indices, workers):
+        from helix.tpc.io_sbnd import loader
+        for ev in loader(self.files, workers=workers, indices=indices, optical_kinds=self.systems):
+            m = ev["meta"]
+            yield dict(ident=dict(run=str(m["run"]), source_file=Path(m["file"]).name, event=int(m["event"]),
+                                  subrun=int(m["subrun"]), time=float(m["time"])),
+                       readout=(ev["adc"], ev["pedestal"], ev["present"]),
+                       optical={s: ev[s] for s in self.systems})
+
+    def shard_attrs(self):
+        return dict(noise=None, provenance=None)
 
 
 if __name__ == "__main__":
