@@ -14,7 +14,8 @@ detect:
 
 roots:
   HELIX_CORPUS_ROOT:   /sdf/data/neutrino/omara
-  HELIX_CORPUS:        /sdf/data/neutrino/omara/coeff_tpc_d1m/j000000
+  # No format-3 corpus is built at S3DF (it lives at NERSC); the d1m corpus is retired.
+  HELIX_CORPUS:        null
   # The JAXTPC campaign the corpus is built from, format 3 (helix/tpc/io.py): its data directory,
   # stages jaxtpc_wire (sensor, hits, step_deposit), supera_wire (labels) and edepsim (steps).
   HELIX_SIM_ROOT:      /sdf/data/neutrino/omara/doraemon_campaigns/doraemon_2026_f3_10k/data
