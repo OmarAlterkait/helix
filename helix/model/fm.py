@@ -69,12 +69,16 @@ from helix.model.loss import cat_head_sparse
 # still train, as readouts on detached features, and still report nats, but the encoder and
 # decoder learn from the latent term alone), ``lat_weight`` the latent term; ``ema`` the teacher's
 # momentum (a number, or (m0, m1) ramped over ``ema_steps`` global steps); ``tau_s`` / ``tau_t``
-# the student / teacher temperatures and ``sk_iters`` the Sinkhorn iterations of ``proto``.
+# the student / teacher temperatures and ``sk_iters`` the Sinkhorn iterations of ``proto``;
+# ``tgt_layers`` K > 1 makes the target data2vec's (the mean of the teacher's top-K block outputs, each
+# instance-normalised over the event's tokens), ``tgt_center`` T > 0 subtracts from every target the mean
+# target of its (plane, T-tick drift block) over the event, so what the query's position predicts is gone
+# (:meth:`FMModel.latent_targets`).
 _TRAIN_OPTS = dict(mask_mode="random", mask_ratio=0.75, n_planes=1,
                    plane_frac=0.0, block_scales=0, shared_mask_draw=False,
                    compile_blocks=False, act_ckpt=False, fused_qk=False, qk_gain="train",
                    pix_weight=1.0, lat_weight=1.0, ema=0.996, ema_steps=0, tau_s=0.1, tau_t=0.05,
-                   sk_iters=3)
+                   sk_iters=3, tgt_layers=1, tgt_center=0)
 
 #: ``qk_gain`` modes (see above).
 QK_GAIN_MODES = ("train", "mup", "fixed")
@@ -740,6 +744,30 @@ class FMModel(nn.Module):
         with torch.no_grad():
             return self._encode(B, None, at, aw, net=self.teacher)[0]
 
+    def latent_targets(self, B):
+        """Every token's latent target (no grad), fp32 and LayerNorm'd: the teacher's last block output,
+        or (``tgt_layers`` K > 1) the mean of its top-K block outputs each instance-normalised over the
+        event's tokens; with ``tgt_center`` T > 0, minus the mean target of the token's (plane, T-tick
+        drift block) in the event."""
+        at, aw = self._angles(B)
+        K, nb = int(self.tgt_layers), len(self.enc)
+        with torch.no_grad():
+            if K <= 1:
+                x = self._encode(B, None, at, aw, net=self.teacher)[0].float()
+            else:
+                ls = self._encode(B, None, at, aw, layers=tuple(range(nb - K + 1, nb + 1)), net=self.teacher)[1]
+                xs = [v.float() for v in ls.values()]
+                x = sum((v - v.mean(0)) / v.std(0).clamp_min(1e-6) for v in xs) / len(xs)
+            T = float(self.tgt_center)
+            if T > 0:
+                tb = torch.div(B["t_phys"].double(), T, rounding_mode="floor").long()
+                _, g = torch.unique(torch.stack([B["plane_id"].long(), tb], 1), dim=0, return_inverse=True)
+                ng = int(g.max()) + 1
+                cnt = torch.zeros(ng, device=x.device).index_add_(0, g, torch.ones_like(g, dtype=x.dtype))
+                mu = torch.zeros(ng, x.shape[1], device=x.device).index_add_(0, g, x) / cnt[:, None]
+                x = x - mu[g]
+            return F.layer_norm(x, (x.shape[-1],))
+
     def _latent(self, B, feat, rows):
         """``(L_lat, stats)`` for the decoded hidden rows ``rows`` (features ``feat``): the EMA
         step (training forwards only), the teacher's targets at those rows, the loss and detached
@@ -750,9 +778,7 @@ class FMModel(nn.Module):
         if self.training and torch.is_grad_enabled():
             ema_update(self.teacher, self, self._teacher_parts,
                        ema_momentum(self.ema, getattr(self, "mask_step", None), self.ema_steps))
-        with torch.no_grad():
-            t = self.teacher_encode(B)[rows].float()
-            t = F.layer_norm(t, (t.shape[-1],))
+        t = self.latent_targets(B)[rows]
         stats = {"lat_std": t.std(0).mean().detach(), "lat_erank": effective_rank(t)}
         if self.latent == "capi":
             # The clustering: prototypes on the L2-normalised teacher tokens, Sinkhorn per plane; its

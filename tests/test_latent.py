@@ -188,3 +188,21 @@ def test_capi_clustering_gradient_reaches_only_its_prototypes():
     out["loss"].backward()
     assert m.lat_protos.grad is not None and m.lat_protos.grad.abs().sum() > 0
     assert m.teacher is not None and not hasattr(m.teacher, "lat_head")
+
+
+def test_targets_default_is_the_layernormed_last_layer_and_centring_removes_position_means():
+    m = lat("l2")
+    B = batch()
+    t = m.latent_targets(B)
+    ref = torch.nn.functional.layer_norm(m.teacher_encode(B).float(), (SMALL["d"],))
+    assert torch.allclose(t, ref, atol=1e-5)
+    m.tgt_center = 1e9                                                 # one drift block: per-plane centring
+    c = m.latent_targets(B)
+    raw = m.teacher_encode(B).float()
+    for p in torch.unique(B["plane_id"]):
+        sel = B["plane_id"] == p
+        cen = raw[sel] - raw[sel].mean(0)
+        assert torch.allclose(c[sel], torch.nn.functional.layer_norm(cen, (SMALL["d"],)), atol=1e-4)
+    m.tgt_center, m.tgt_layers = 0, 2
+    d = m.latent_targets(B)
+    assert d.shape == t.shape and torch.isfinite(d).all()
