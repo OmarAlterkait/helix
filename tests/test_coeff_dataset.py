@@ -267,6 +267,22 @@ def test_n_events_is_a_fixed_nested_subset_in_corpus_order(tmp_path):
         _ds(tmp_path, n_events=11)
 
 
+def test_an_events_budget_cuts_the_pimm_dataset_the_trainer_builds(tmp_path):
+    """FMTrainer._set_length subsets the dataset pimm builds -- the pimm adapter, not
+    helix.data's reader -- so a cooldown_frac budget short of the split must reach the reader."""
+    pytest.importorskip("pimm")
+    from types import SimpleNamespace
+    from helix.integrations.pimm.data import CoeffTPCDataset as PimmDataset
+    from helix.integrations.pimm.trainer import FMTrainer
+    _write(tmp_path, list(range(10)))
+    data = PimmDataset(data_root=str(tmp_path), dataset_name="cx")
+    trainer = SimpleNamespace(cfg=SimpleNamespace(data=SimpleNamespace(train={})),
+                              logger=SimpleNamespace(info=lambda *_: None), _record=lambda _: None)
+    FMTrainer._set_length(trainer, data, 6)
+    assert len(data) == 6 and trainer.cfg.epoch == trainer.max_epoch == 1
+    assert data._inner.data_list == _ds(tmp_path, n_events=6).data_list
+
+
 def test_max_event_size_drops_the_largest_events(tmp_path):
     _write(tmp_path, list(range(10)))
     sizes = CoeffTPCReader(data_root=str(tmp_path), dataset_name="cx").event_sizes()

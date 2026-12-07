@@ -108,7 +108,12 @@ class FMTrainer(Trainer):
             if k in oc:
                 mine[k] = oc[k]
         self.cfg.lr_ref_world = p.config.get("lr_ref_world")
-        self._record(dict(optimizer=dict(mine), lr_ref_world=self.cfg.lr_ref_world,
+        # The branch is built with the init run's architecture (Coeff-FM's ``init``), and reading
+        # the branch back ignores ``init``: so its config must carry that architecture itself, or
+        # a branch of a non-default width reads back at the default one.
+        from helix.model.checkpoint import arch_keys
+        arch = {k: v for k, v in (p.config.get("model") or {}).items() if k in arch_keys()}
+        self._record(dict(optimizer=dict(mine), lr_ref_world=self.cfg.lr_ref_world, model=arch,
                           init_point=dict(weights=p.weights, epoch=p.epoch, step=p.step, events=p.events)))
         self.logger.info(f"branch from {p.weights} (epoch {p.epoch}, step {p.step}, {p.events} events): "
                          f"its optimizer {dict(mine)} at lr_ref_world {self.cfg.lr_ref_world}")
@@ -150,6 +155,9 @@ class FMTrainer(Trainer):
         if not os.path.isfile(path):
             return
         c = json.load(open(path))
+        values = dict(values)
+        if "model" in values:                       # merged into the model section, not replacing it
+            c["model"] = {**(c.get("model") or {}), **values.pop("model")}
         c.update(values)
         with open(path + ".tmp", "w") as f:
             json.dump(c, f, indent=2, default=str)
