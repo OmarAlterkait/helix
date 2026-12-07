@@ -254,12 +254,12 @@ def test_the_objective_trains_through_event_groups():
 
 # ---- the config ------------------------------------------------------------------------------
 
-def test_a_run_that_recorded_the_event_grouping_still_loads():
-    """The event-group pilot recorded ``groups="event"``: the one grouping now, so it is dropped."""
+def test_a_run_recording_the_retired_grouping_option_is_refused():
+    """``groups`` (only the event-group pilot recorded it) is no longer an option: a config naming
+    it is refused like any unknown key, not read past."""
     from helix.model.checkpoint import model_config
-    m = build_fm(model_config({"model": {"type": "Coeff-FM", **SMALL, "groups": "event"}}))
-    torch.manual_seed(0); ref = build_fm(SMALL)
-    assert set(m.state_dict()) == set(ref.state_dict())
+    with pytest.raises(TypeError, match="groups"):
+        build_fm(model_config({"model": {"type": "Coeff-FM", **SMALL, "groups": "event"}}))
 
 
 def test_the_pretraining_config_groups_4096_and_8192_event_tokens():

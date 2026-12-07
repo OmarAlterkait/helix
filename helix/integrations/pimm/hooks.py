@@ -127,16 +127,6 @@ class HelixProvenance(HookBase):
 
 
 @HOOKS.register_module()
-class HelixPathBootstrap(HelixProvenance):
-    """The old name of :class:`HelixProvenance`, kept so a config dumped by a run started before
-    the rename still resolves. It no longer rewrites the dumped config: helix reaches every link
-    on the PYTHONPATH scripts/submit.sh exports (``configs/launch/_common.yaml``)."""
-
-    def __init__(self, root=None):                  # ``root`` was the rewrite's; ignored
-        pass
-
-
-@HOOKS.register_module()
 class FiniteGuard(HookBase):
     """Skip a step whose gradients are not finite; stop a run whose weights are not.
 

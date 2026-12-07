@@ -7,16 +7,13 @@ and by helix's hooks, so nothing is exported or promoted first:
                              (the architecture, ``build_fm``), the train split's CoeffTokenize cfg
                              (the tokenizer), the corpus (data.train)
     model/last/weights.pth   pimm's split checkpoint: {state_dict}; its step is in
-                             model/last/trainer.dcp (``trainer.global_step``). THE weight set:
-                             a current run writes nothing else
+                             model/last/trainer.dcp (``trainer.global_step``). THE weight set
+    model/iter_N.pth         pimm's CheckpointSaver with save_iter_checkpoints: {state_dict}, one
+                             per save (fm.py: per epoch), the points a cooldown branches from
     provenance.json          HelixProvenance: one record per link (code, corpus identity, step)
 
-Older runs may also hold ``model/model_ema.pth`` (the retired WeightEMA hook: {state_dict, decay,
-step}), ``model/iter_N.pth`` and ``model/model_best.pth`` (pimm's CheckpointSaver: {state_dict});
-they stay readable.
-
-``load_run(path, weights="last")`` takes the run directory (``weights`` picks the last checkpoint,
-or an older run's EMA or best) or one of those weight files / the ``last`` directory, and returns a
+``load_run(path)`` takes the run directory (its ``model/last``) or one weight file / the ``last``
+directory, and returns a
 :class:`Run`: the model in eval mode with the bins it trained with (``bin_edges`` and the
 centroid tables are persistent buffers, so they ride in every weight file), the tokenizer's
 ``PatchConfig``, and the run's provenance.
@@ -40,8 +37,6 @@ import os
 import re
 from dataclasses import dataclass, field
 
-WEIGHTS = ("last", "ema", "best")
-_WEIGHT_PATH = {"ema": "model_ema.pth", "last": "last", "best": "model_best.pth"}
 _CONFIG = "resolved_config.json"
 
 
@@ -68,18 +63,11 @@ def run_dir(path):
     raise FileNotFoundError(f"{p}: no {_CONFIG} in it or above it -- not inside a pimm run directory")
 
 
-#: Options a run's config may carry that the model no longer accepts, none of which changes what
-#: a run's weights compute now: partial decoding (``dec_frac``) and several masks per step
-#: (``n_masks``), both training-only; the denoiser's per-charged-cell loss (``per_charged``) and
-#: its charge term's weight (``charge_weight``), training-only, now the plain cross-entropy; the
-#: attention grouping (``groups``), only ever recorded as ``"event"``, the one grouping there is;
-#: whole-location masking mixed per step (``loc_frac``) and its length (``loc_ticks``),
-#: training-only, now ``mask_mode="block"``; the optimizer's treatment of the QK-norm gains
-#: (``qk_gain``) and one masking draw per step shared by every rank (``shared_mask_draw``), both
-#: training-only. (A run's data options, e.g. ``DenoiseBlocks``' retired ``n_charged``, are never
-#: rebuilt when reading it: only its CoeffTokenize is read.)
-RETIRED_TRAIN_OPTS = ("dec_frac", "n_masks", "per_charged", "charge_weight", "groups", "loc_frac",
-                      "loc_ticks", "qk_gain", "shared_mask_draw")
+#: Training-only options an f3 run may record that the model no longer accepts; neither changes
+#: what its weights compute: the optimizer's treatment of the QK-norm gains (``qk_gain``) and one
+#: masking draw per step shared by every rank (``shared_mask_draw``). (A run's data options are
+#: never rebuilt when reading it: only its CoeffTokenize is read.)
+RETIRED_TRAIN_OPTS = ("qk_gain", "shared_mask_draw")
 
 #: Architecture options removed at the one value the model keeps: a run recording that value reads
 #: (the option is dropped), any other value is refused -- its weights compute something else.
@@ -131,17 +119,7 @@ def build_model(config):
     m = dict(config["model"])
     if m.get("type") == "Coeff-Denoise":
         from helix.model.denoise import build_denoise
-        # Earlier denoiser runs record their charge head (``dist``) and whether charge was given
-        # presence (``cond_charge``). The categorical head is the one there is, and it only ever
-        # trained with cond_charge=True, so for a "cat" run neither says anything; the point and
-        # gauss heads were removed and are refused here. (A run from before ``dist`` existed, a
-        # point head, records neither: its 2-output readout does not load into the categorical's
-        # K + 1, and the strict load refuses it.)
-        dist = m.pop("dist", "cat")
-        if dist != "cat":
-            raise ValueError(f"a denoiser run with the {dist!r} charge head: that head was removed, "
-                             f"only the categorical head ('cat') builds")
-        kw = {k: v for k, v in _drop_retired(m).items() if k not in ("type", "fm", "cond_charge")}
+        kw = {k: v for k, v in _drop_retired(m).items() if k not in ("type", "fm")}
         return build_denoise(m["fm"], **dict(kw, pretrained=False, compile_blocks=False))
     from helix.model import build_fm
     return build_fm(model_config(config))
@@ -151,12 +129,9 @@ def _read_config(path):
     return json.load(open(os.path.join(run_dir(path), _CONFIG)))
 
 
-def load_run(path, weights="last", *, device=None, fm=None):
-    """A :class:`Run` from a run directory, or from one weight file (or ``last`` directory) of it.
-
-    ``weights``: ``"last"`` (``model/last``, the default), or an older run's ``"ema"``
-    (``model/model_ema.pth``) or ``"best"`` (``model/model_best.pth``), used when ``path`` is the run
-    directory; a weight file names itself. A missing one is an error, never a fallback to another.
+def load_run(path, *, device=None, fm=None):
+    """A :class:`Run` from a run directory (its ``model/last``), or from one weight file (or
+    ``last`` directory) of it. A missing one is an error, never a fallback to another.
     ``fm``: for a denoiser, where its FM run is at this site when the recorded ``model.fm`` (an
     absolute path) has moved -- its architecture and tokenizer are read from there.
     """
@@ -168,13 +143,10 @@ def load_run(path, weights="last", *, device=None, fm=None):
         config["model"]["fm"] = str(fm)
     p = os.path.abspath(str(path))
     if p == rd:
-        if weights not in WEIGHTS:
-            raise ValueError(f"weights={weights!r}: one of {WEIGHTS}")
-        p = os.path.join(rd, "model", _WEIGHT_PATH[weights])
+        p = os.path.join(rd, "model", "last")
         if not os.path.exists(p):
-            raise FileNotFoundError(f"{rd}: no {os.path.relpath(p, rd)} (weights={weights!r})")
-    name = os.path.basename(p)
-    kind = {v: k for k, v in _WEIGHT_PATH.items()}.get(name, name)
+            raise FileNotFoundError(f"{rd}: no model/last")
+    kind = os.path.basename(p)
     wfile = os.path.join(p, "weights.pth") if os.path.isdir(p) else p
     blob = torch.load(wfile, map_location="cpu", weights_only=False)
     sd = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob

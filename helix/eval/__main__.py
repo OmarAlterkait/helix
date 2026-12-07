@@ -190,7 +190,6 @@ def subcell(argv):
     ap.add_argument("--fine", required=True, help="the fine-grid denoiser run (its corpus holds the fine truth)")
     ap.add_argument("--coarse", required=True, help="the coarse-grid denoiser run")
     ap.add_argument("--coarse-grid", default="2x16", help="the grid --coarse was trained on")
-    ap.add_argument("--weights", default="last", choices=("last", "best"))
     ap.add_argument("--corpus", default=None, help="the fine run's corpus root at this site")
     ap.add_argument("--fm", default=None, help="the runs' FM run at this site")
     ap.add_argument("--max-events", type=int, default=None)
@@ -201,7 +200,7 @@ def subcell(argv):
     ap.add_argument("--level", type=float, default=0.95)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    res = E.evaluate_subcell(a.fine, a.coarse, coarse_grid=a.coarse_grid, weights=a.weights, corpus=a.corpus,
+    res = E.evaluate_subcell(a.fine, a.coarse, coarse_grid=a.coarse_grid, corpus=a.corpus,
                              fm=a.fm, max_events=a.max_events, seed=a.seed, n_boot=a.boot,
                              presence_q=a.presence_q, bright_q=a.bright_q, level=a.level)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -229,8 +228,6 @@ def main(argv=None):
     ap.add_argument("--metrics", default=None, help="--probe: a comma list of uprobe,motif,pid,presence (default all)")
     ap.add_argument("--uprobe", action="store_true", help="the frozen along-wire probe alone: --probe --metrics uprobe")
     ap.add_argument("--out", required=True, help="results JSON (written whole)")
-    ap.add_argument("--weights", default=None, choices=("ema", "last", "best"),
-                    help="for a run directory (default: last; ema and best read runs from before 2026-11-09)")
     ap.add_argument("--corpus", default=None, help="the run's corpus at this site, where its recorded path is "
                     "absent and this site's corpus root does not hold it")
     ap.add_argument("--fm", default=None, help="the denoiser's FM run at this site, where its recorded model.fm "
@@ -261,10 +258,10 @@ def main(argv=None):
             raise SystemExit("--fm, --model-grid and --dump-cells are a denoiser's; --probe reads an FM run")
         metrics = ("uprobe",) if a.uprobe else (tuple(x.strip() for x in a.metrics.split(",") if x.strip())
                                                if a.metrics else None)
-        res = E.evaluate_probe(a.run, metrics=metrics, weights=a.weights or "last", probe_seeds=a.probe_seeds,
+        res = E.evaluate_probe(a.run, metrics=metrics, probe_seeds=a.probe_seeds,
                                presence_q=a.presence_q, empty_frac=a.empty_frac, **common)
     else:
-        res = E.evaluate(a.run, weights=a.weights or "last", fm=a.fm, presence_q=a.presence_q,
+        res = E.evaluate(a.run, fm=a.fm, presence_q=a.presence_q,
                          empty_frac=a.empty_frac, level=a.level, dump_cells=a.dump_cells,
                          model_grid=a.model_grid, **common)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

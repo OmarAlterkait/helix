@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 
 import json
 import os
+import shutil
 
 import numpy as np
 
@@ -54,20 +55,17 @@ def _model(seed):
     return m
 
 
-def _write_run(d, *, ema_step=5, last_step=7, prefix=""):
-    """A run directory: resolved_config.json, provenance.json, an old run's EMA sidecar (the retired
-    WeightEMA's layout), pimm's split checkpoint model/last (weights.pth + trainer.dcp) and an iter
-    snapshot."""
+def _write_run(d, *, last_step=7, prefix=""):
+    """A run directory: resolved_config.json, provenance.json, pimm's split checkpoint model/last
+    (weights.pth + trainer.dcp) and an iter snapshot."""
     import torch.distributed.checkpoint as dcp
     d = str(d)
     os.makedirs(os.path.join(d, "model"), exist_ok=True)
     json.dump(_config(), open(os.path.join(d, "resolved_config.json"), "w"), default=str)
     json.dump([{"step": 0, "corpus": {"basis_digest": "abc"}, "helix": {"commit": "c0ffee", "dirty": False}}],
               open(os.path.join(d, "provenance.json"), "w"))
-    raw, ema = _model(1), _model(2)
+    raw = _model(1)
     sd = {prefix + k: v for k, v in raw.state_dict().items()}
-    torch.save({"state_dict": {k: v.float() for k, v in ema.state_dict().items()}, "decay": 0.9999,
-                "step": ema_step}, os.path.join(d, "model", "model_ema.pth"))
     last = os.path.join(d, "model", "last")
     try:
         from pimm.utils.checkpoints import save_split_checkpoint
@@ -77,7 +75,7 @@ def _write_run(d, *, ema_step=5, last_step=7, prefix=""):
         torch.save({"state_dict": sd}, os.path.join(last, "weights.pth"))
         dcp.save({"trainer": {"global_step": last_step, "epoch": 0}}, checkpoint_id=os.path.join(last, "trainer.dcp"))
     torch.save({"state_dict": sd}, os.path.join(d, "model", "iter_3.pth"))
-    return raw, ema
+    return raw
 
 
 def _same(a, b):
@@ -86,8 +84,8 @@ def _same(a, b):
 
 
 # ---------------------------------------------------------------------------------------- loader
-def test_load_run_reads_the_last_checkpoint_and_an_old_runs_ema(tmp_path):
-    raw, ema = _write_run(tmp_path)
+def test_load_run_reads_the_last_checkpoint(tmp_path):
+    raw = _write_run(tmp_path)
     r = load_run(tmp_path, device="cpu")
     assert _same(r.model, raw) and not r.model.training
     assert not any(p.requires_grad for p in r.model.parameters())
@@ -96,17 +94,12 @@ def test_load_run_reads_the_last_checkpoint_and_an_old_runs_ema(tmp_path):
     p = r.provenance
     assert (p["weights"], p["step"], p["run"], p["bins"]) == ("last", 7, str(tmp_path), "/archive/bins.pt")
     assert p["corpus"]["identity"] == {"basis_digest": "abc"} and p["code"]["helix"]["commit"] == "c0ffee"
-    r = load_run(tmp_path, "ema", device="cpu")                     # a run from before WeightEMA went
-    assert _same(r.model, ema) and (r.provenance["weights"], r.provenance["step"]) == ("ema", 5)
 
 
 def test_a_run_recording_retired_options_still_reads():
-    """``cell_t`` (in TOK) and the training-only ``dec_frac`` / ``n_masks`` are in the resolved
-    configs of runs made before they were removed: reading such a run ignores them."""
-    from helix.model.checkpoint import model_config
+    """``cell_t`` (in TOK) is in the resolved configs of runs made before it was removed: reading
+    such a run ignores it."""
     cfg = _config()
-    cfg["model"].update(dec_frac=0.5, n_masks=2)
-    assert not {"dec_frac", "n_masks", "type", "bins"} & set(model_config(cfg))
     assert "cell_t" in TOK and tokenizer_config(cfg) == PatchConfig(pw=4, pt=2)
 
 
@@ -125,7 +118,7 @@ def test_a_run_recording_a_removed_option_reads_at_its_kept_value_only():
 
 
 def test_load_run_takes_one_checkpoint_and_finds_its_run(tmp_path):
-    raw, _ = _write_run(tmp_path, prefix="module.")                  # a DDP-saved state_dict
+    raw = _write_run(tmp_path, prefix="module.")                     # a DDP-saved state_dict
     f = tmp_path / "model" / "iter_3.pth"
     assert run_dir(f) == str(tmp_path)
     r = load_run(f, device="cpu")
@@ -135,11 +128,9 @@ def test_load_run_takes_one_checkpoint_and_finds_its_run(tmp_path):
 
 def test_load_run_refuses_what_it_cannot_read(tmp_path):
     _write_run(tmp_path)
-    os.remove(tmp_path / "model" / "model_ema.pth")
-    with pytest.raises(FileNotFoundError, match="model_ema.pth"):
-        load_run(tmp_path, "ema", device="cpu")                      # no silent fallback to raw weights
-    with pytest.raises(ValueError, match="weights="):
-        load_run(tmp_path, "raw", device="cpu")
+    shutil.rmtree(tmp_path / "model" / "last")
+    with pytest.raises(FileNotFoundError, match="model/last"):
+        load_run(tmp_path, device="cpu")                             # no silent fallback to an iter_N
     deep = tmp_path / "a" / "b" / "c" / "d"                          # four levels below the run: not inside it
     deep.mkdir(parents=True)
     with pytest.raises(FileNotFoundError, match="resolved_config.json"):

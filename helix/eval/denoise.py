@@ -409,10 +409,9 @@ def head_chunk(head, batch, device, frac=0.5):
     return max(1, int(frac * free) // per_cell)
 
 
-def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
+def load_denoiser(path, device=None, *, fm=None, chunk=None):
     """``(predict, tokenizer)`` from a denoiser run (``configs/pimm/denoise.py``): its run
-    directory -- ``weights`` ``"last"`` (the end of the fixed budget, default) or ``"best"`` (the
-    lowest validation loss) -- or one checkpoint in it (:func:`helix.model.checkpoint.load_run`;
+    directory (its ``model/last``, the end of the fixed budget) or one checkpoint in it (:func:`helix.model.checkpoint.load_run`;
     ``fm`` relocates its FM run). ``predict(ev, keys) -> (y, logit, q_mean, y_sd)`` (module
     docstring); the event is encoded once (:meth:`helix.eval.events.Event.features`, cached for
     this encoder) however many calls read it. ``predict.provenance`` is that run's,
@@ -429,7 +428,7 @@ def load_denoiser(path, device=None, *, weights="last", fm=None, chunk=None):
     from helix.eval.recon import autocast
     from helix.model.checkpoint import load_run
 
-    run = load_run(path, weights, device=device, fm=fm)
+    run = load_run(path, device=device, fm=fm)
     model, cfg = run.model, run.tokenizer
     if not hasattr(model, "head"):
         raise ValueError(f"{path}: not a denoiser run (model type {run.config['model'].get('type')!r})")

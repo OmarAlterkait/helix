@@ -402,16 +402,16 @@ def test_init_warm_starts_from_a_runs_last_and_is_not_reread(tmp_path):
     cooldown's warm start, in place of pimm's weight=), and reading the warm-started run back
     builds its architecture without touching ``init`` -- whose run may be gone by then."""
     torch = pytest.importorskip("torch")
-    from test_eval import SMALL, _config, _same, _write_run
+    from test_eval import SMALL, _config, _model, _same, _write_run
 
     import helix.integrations.pimm  # noqa: F401
     from helix.model.checkpoint import model_config
     from pimm.models.builder import MODELS
 
-    raw, ema = _write_run(tmp_path / "stable")
+    raw = _write_run(tmp_path / "stable")
     bins = dict(edges=raw.bin_edges.clone())
     m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=str(tmp_path / "stable"), **SMALL))
-    assert _same(m, raw) and not _same(m, ema)
+    assert _same(m, raw) and not _same(m, _model(2))
     cool = _config()
     cool["model"]["init"] = str(tmp_path / "gone")
     assert "init" not in model_config(cool)

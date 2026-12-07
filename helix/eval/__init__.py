@@ -138,7 +138,7 @@ def _record(run, n, rejected, ident, corpus, seed, n_boot):
                 truth=dict(q_cut=ident["truth_q_cut"], q_cut_source=ident["truth_q_cut_source"]))
 
 
-def _load(path, weights, fm, device):
+def _load(path, fm, device):
     """``(predict, fm record)``: :func:`helix.eval.denoise.load_denoiser` on the denoiser run at
     ``path``, its FM run found at this site (:func:`resolve_exp`)."""
     import json
@@ -148,11 +148,11 @@ def _load(path, weights, fm, device):
 
     recorded = (json.load(open(os.path.join(run_dir(path), "resolved_config.json"))).get("model") or {}).get("fm")
     fm_path, fm_note = resolve_exp(recorded, override=fm) if recorded or fm else (None, "none recorded")
-    predict, _ = load_denoiser(path, device, weights=weights, fm=fm_path)
+    predict, _ = load_denoiser(path, device, fm=fm_path)
     return predict, dict(recorded=recorded, resolved=fm_path, note=fm_note)
 
 
-def evaluate(path, *, weights="last", corpus=None, fm=None, max_events=None, seed=0, n_boot=200,
+def evaluate(path, *, corpus=None, fm=None, max_events=None, seed=0, n_boot=200,
              presence_q=25.0, empty_frac=0.05, level=0.95, dump_cells=None, model_grid=None, device=None,
              log=print):
     """Score the fine-tuned denoiser at ``path`` on its own probe events; returns the results as
@@ -166,7 +166,7 @@ def evaluate(path, *, weights="last", corpus=None, fm=None, max_events=None, see
     from helix.data.cells import parse_grid
     from helix.eval.denoise import Denoise, coarsen
 
-    predict, fmrec = _load(path, weights, fm, device)
+    predict, fmrec = _load(path, fm, device)
     run = predict.run
     if model_grid:
         predict = coarsen(predict, parse_grid(model_grid))
@@ -182,7 +182,7 @@ def evaluate(path, *, weights="last", corpus=None, fm=None, max_events=None, see
     return out
 
 
-def evaluate_subcell(fine, coarse, *, coarse_grid="2x16", weights="last", corpus=None, fm=None, max_events=None,
+def evaluate_subcell(fine, coarse, *, coarse_grid="2x16", corpus=None, fm=None, max_events=None,
                      seed=0, n_boot=200, presence_q=25.0, bright_q=None, level=0.95, device=None, log=print):
     """The sub-cell charge score (:class:`helix.eval.denoise.SubCell`) of the denoiser run
     ``fine`` against the even spread of the run ``coarse`` (trained on ``coarse_grid``), on the
@@ -191,14 +191,14 @@ def evaluate_subcell(fine, coarse, *, coarse_grid="2x16", weights="last", corpus
     from helix.data.cells import parse_grid
     from helix.eval.denoise import BRIGHT_Q, SubCell
 
-    pf, fmf = _load(fine, weights, fm, device)
-    pc, fmc = _load(coarse, weights, fm, device)
+    pf, fmf = _load(fine, fm, device)
+    pc, fmc = _load(coarse, fm, device)
     run = pf.run
     if run.tokenizer != pc.run.tokenizer:
         raise ValueError(f"{fine} and {coarse} tokenize differently; the sub-cell score encodes one event for both")
     ds, cinfo = _corpus(run, corpus)
     log(f"[helix.eval subcell] fine={run.provenance['run']} coarse={pc.run.provenance['run']} ({coarse_grid}) "
-        f"weights={weights} corpus={cinfo['resolved']} ({cinfo['check']})")
+        f"corpus={cinfo['resolved']} ({cinfo['check']})")
     m = SubCell(pf, pc, parse_grid(coarse_grid), bright_q=BRIGHT_Q if bright_q is None else bright_q,
                 presence_q=presence_q, n_boot=n_boot, seed=seed, level=level)
     n, rejected, ident = _score(run, ds, m, max_events, log)
@@ -207,7 +207,7 @@ def evaluate_subcell(fine, coarse, *, coarse_grid="2x16", weights="last", corpus
     return out
 
 
-def evaluate_probe(path, *, metrics=None, weights="last", corpus=None, max_events=None, seed=0, n_boot=200,
+def evaluate_probe(path, *, metrics=None, corpus=None, max_events=None, seed=0, n_boot=200,
                    probe_seeds=2, presence_q=25.0, empty_frac=0.05, device=None, log=print):
     """The frozen probes ``metrics`` (default all, :data:`helix.eval.probe.METRICS`) of the FM run
     at ``path`` on one pass over its probe events (:class:`helix.eval.probe.Suite`); the untrained
@@ -217,7 +217,7 @@ def evaluate_probe(path, *, metrics=None, weights="last", corpus=None, max_event
 
     if int(probe_seeds) < 1:
         raise ValueError(f"probe_seeds={probe_seeds}: a probe arm needs at least one fit")
-    run = load_run(path, weights, device=device)
+    run = load_run(path, device=device)
     if run.config["model"].get("type") == "Coeff-Denoise":
         raise ValueError(f"{path}: a denoiser run; the frozen probes read a pretrained FM's encoder")
     ds, cinfo = _corpus(run, corpus)

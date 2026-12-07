@@ -38,8 +38,8 @@ is scored afterwards (``python -m helix.eval``, and a fine-tune) from its ``mode
 
 from helix.data.denoise import DenoiseBlocks
 from helix.integrations.pimm.data import CoeffCollect, CoeffTPCDataset
-from helix.integrations.pimm.hooks import (FiniteGuard, HelixPathBootstrap, HelixProvenance,
-                                           StepWatchdog, TimedCheckpointSaver)
+from helix.integrations.pimm.hooks import (FiniteGuard, HelixProvenance, StepWatchdog,
+                                           TimedCheckpointSaver)
 from helix.integrations.pimm.trainer import (FMTrainer, WarmupCosineLR,
                                              WSDCooldownLR, WSDStableLR)
 from helix.model.tokenize import CoeffTokenize
@@ -49,7 +49,7 @@ __all__ = ["CoeffTokenize", "DenoiseBlocks", "CoeffCollect", "CoeffTPCDataset", 
            "CoeffDenoise", "build_coeff_fm",
            "FMTrainer", "WarmupCosineLR",
            "WSDStableLR", "WSDCooldownLR", "FiniteGuard", "StepWatchdog", "HelixProvenance",
-           "HelixPathBootstrap", "TimedCheckpointSaver"]
+           "TimedCheckpointSaver"]
 
 
 @MODELS.register_module("Coeff-FM")

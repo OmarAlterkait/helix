@@ -137,8 +137,7 @@ def save_every(steps, ckpt_seconds=CKPT_SECONDS, step_seconds=STEP_SECONDS, over
 # * every length -- warmup, checkpoint spacing -- is in events: a config's step count is at
 #   lr_ref_world ranks, and steps = events / world. (A run's length is in events already:
 #   epochs, max_len; and so is a cooldown's.)
-# * a weight EMA, if one is ever configured, would need rho -> rho ** kappa (none is: the
-#   WeightEMA hook is retired).
+# * a weight EMA, if one is ever added, would need rho -> rho ** kappa.
 #
 # At kappa = 1 every value is the config's. A config with ``lr_ref_world=None`` (an absolute LR:
 # the denoiser's) moves nothing.

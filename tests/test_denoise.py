@@ -36,7 +36,7 @@ CFG = patch_config(TOK)
 @pytest.fixture(scope="module")
 def fm_run(tmp_path_factory):
     d = tmp_path_factory.mktemp("fm")
-    last, _ = _write_run(d)
+    last = _write_run(d)
     return d, last
 
 
@@ -451,10 +451,8 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
 
     d, _ = fm_run
     m = _write_denoise_run(str(tmp_path), d)
-    r = load_run(tmp_path, "last", device="cpu")
+    r = load_run(tmp_path, device="cpu")
     assert _same(r.model, m) and r.tokenizer == CFG and r.provenance["weights"] == "last"
-    with pytest.raises(FileNotFoundError, match="model_ema"):
-        load_run(tmp_path, "ema", device="cpu")                    # a denoiser has no EMA
     predict, cfg = load_denoiser(str(tmp_path), "cpu")
     assert cfg == CFG and predict.run.tokenizer == CFG
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
@@ -472,48 +470,15 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
         load_denoiser(os.path.join(d, "model", "iter_3.pth"), "cpu")
 
 
-def test_a_run_that_recorded_retired_denoiser_options_still_builds(fm_run):
-    """dn1x4_blocks_c3_full records ``dist="cat"``, ``cond_charge=True``, ``per_charged=True`` and
-    ``charge_weight=2.0`` (dn1x4_cat the first two): the one head, a hurdle by construction, and
-    two training-only loss options since removed -- none changes what the weights compute, so it
-    builds."""
-    from helix.model.checkpoint import build_model
-    d, _ = fm_run
-    m = build_model({"model": {"type": "Coeff-Denoise", "fm": str(d), "cond_charge": True, "dist": "cat",
-                               "per_charged": True, "charge_weight": 2.0, "checkpoint_decoder": True}})
-    assert not hasattr(m, "charge_weight") and not hasattr(m, "per_charged") and m.head.checkpoint
-
-
-@pytest.mark.parametrize("dist", ["point", "gauss", None])
-def test_a_run_of_a_removed_head_is_refused(fm_run, tmp_path, dist):
-    """The point and gauss heads were removed: a run that records one is refused by name, and a run
-    from before ``dist`` was recorded (a point head) does not load into the categorical's readout."""
-    from helix.model.checkpoint import build_model, load_run
-    d, _ = fm_run
-    if dist is not None:
-        with pytest.raises(ValueError, match=f"'{dist}' charge head"):
-            build_model({"model": {"type": "Coeff-Denoise", "fm": str(d), "dist": dist, "cond_charge": True}})
-        return
-    m = _write_denoise_run(str(tmp_path), d)
-    sd = {"module." + k: v for k, v in m.state_dict().items()}
-    for k in ("head.out.weight", "head.out.bias"):                   # a point head's readout: charge, presence
-        sd["module." + k] = sd["module." + k][:2]
-    torch.save({"state_dict": sd}, os.path.join(tmp_path, "model", "last", "weights.pth"))
-    with pytest.raises(RuntimeError, match="head.out"):
-        load_run(tmp_path, "last", device="cpu")
-
-
 def test_load_denoiser_reads_last_and_scores_presence_as_a_logit(fm_run, sample, tmp_path):
-    """The default weight set is ``model/last`` (the end of the fixed budget), ``best`` on request.
-    A head confident everywhere (presence logit ~40) is exactly 1.0 as a float32 probability on
+    """The weight set is ``model/last`` (the end of the fixed budget). A head confident everywhere (presence logit ~40) is exactly 1.0 as a float32 probability on
     every cell -- all tied at the top, so a 1% threshold cannot separate them -- and still ordered
     as log-odds, which is what the window score is."""
     from helix.eval.denoise import load_denoiser
     from helix.eval.events import events
 
     d, _ = fm_run
-    best = _write_denoise_run(str(tmp_path), d)
-    torch.save({"state_dict": best.state_dict()}, os.path.join(tmp_path, "model", "model_best.pth"))  # an older run's
+    _write_denoise_run(str(tmp_path), d)
     torch.manual_seed(9)
     last = build_denoise(str(d), compile_blocks=False)
     with torch.no_grad():
@@ -521,8 +486,6 @@ def test_load_denoiser_reads_last_and_scores_presence_as_a_logit(fm_run, sample,
     torch.save({"state_dict": last.state_dict()}, os.path.join(tmp_path, "model", "last", "weights.pth"))
     predict, _ = load_denoiser(str(tmp_path), "cpu")
     assert predict.provenance["weights"] == "last" and _same(predict.run.model, last)
-    pb, _ = load_denoiser(str(tmp_path), "cpu", weights="best")
-    assert pb.provenance["weights"] == "best" and _same(pb.run.model, best)
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
     ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
@@ -539,7 +502,7 @@ def test_a_run_with_the_amplitude_channel_reads_back_and_predicts(fm_run, sample
 
     d, _ = fm_run
     m = _write_denoise_run(str(tmp_path), d, lin_amp_scale=30.0)
-    assert _same(load_run(tmp_path, "last", device="cpu").model, m)
+    assert _same(load_run(tmp_path, device="cpu").model, m)
     predict, _ = load_denoiser(str(tmp_path), "cpu")
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
