@@ -403,8 +403,6 @@ class CoeffTPCDataset(ShardEventDataset):
         modalities=('coeff',),
         dataset_name='coeff_tpc',
         transform=None,
-        loop=1,
-        max_len=-1,
         ignore_index=-1,
         holdout=None,
         split_role=None,
@@ -424,7 +422,6 @@ class CoeffTPCDataset(ShardEventDataset):
             raise ValueError("modalities must include 'coeff': 'cells' is checked against the coeff event's "
                              "identity, so load it with 'coeff'")
         self._dataset_name = dataset_name
-        self._max_len = max_len
         # Strict, unlike the other datasets: the corpus is built by hundreds of independent jobs, and
         # a cells shard short of its coeff shard would otherwise ALIGN quietly on what it found --
         # a silently shorter corpus.
@@ -449,7 +446,7 @@ class CoeffTPCDataset(ShardEventDataset):
 
         super().__init__(
             split=split, data_root=data_root,
-            transform=transform, ignore_index=ignore_index, loop=loop,
+            transform=transform, ignore_index=ignore_index, loop=1,
         )
         # AFTER super().__init__, because `data_list` is what the base class
         # builds there. Calling it before gets an AttributeError, and calling it
@@ -461,8 +458,9 @@ class CoeffTPCDataset(ShardEventDataset):
     def _subset(self, n, seed):
         """Keep a fixed random ``n`` of this split's events, in corpus order.
 
-        The label-efficiency control: a downstream task trained on 64, 256, ... labelled
-        events. The draw is a prefix of one permutation of the split (``seed``), so the subsets
+        A run's length in events (FMTrainer's ``events`` / ``cooldown_frac`` budget) and the
+        label-efficiency control (a downstream task trained on 64, 256, ... labelled events) are
+        both this. The draw is a prefix of one permutation of the split (``seed``), so the subsets
         of one seed are NESTED -- a larger arm holds every event of a smaller one -- and
         independent of the GPU count and the loader.
         """

@@ -24,8 +24,9 @@ is built on. A denoiser's architecture and tokenizer are that run's, so reading 
 the FM run's ``resolved_config.json`` too (its weights are the denoiser's own).
 
 A TRAINING run warm-starts through this loader: the ``Coeff-FM`` model key ``init``
-(``configs/pimm/fm_cooldown.py``) and a denoiser's encoder from its FM run
-(:func:`helix.model.denoise.build_denoise`) both read another run's ``last`` with it.
+(``configs/pimm/fm_cooldown.py``; ``<run>@epoch<k>`` or ``<run>@last``, :func:`init_point`) and a
+denoiser's encoder from its FM run (:func:`helix.model.denoise.build_denoise`) both read another
+run's weights with it.
 
 No pimm import: pimm is needed to write a run, not to read one.
 """
@@ -141,6 +142,49 @@ def n_bins_of(state_dict):
 
 def _read_config(path):
     return json.load(open(os.path.join(run_dir(path), _CONFIG)))
+
+
+@dataclass(frozen=True)
+class InitPoint:
+    """Where a branch starts: a run's checkpoint at the end of one of its epochs."""
+    run: str                        # the run directory
+    weights: str                    # its model/iter_<step>.pth
+    epoch: int                      # the epochs it had trained
+    step: int                       # its optimizer steps there
+    world: int                      # its ranks: one event per rank per step
+    config: dict                    # its resolved_config.json
+
+    @property
+    def events(self):
+        """The events it had trained on."""
+        return self.step * self.world
+
+
+def init_point(spec):
+    """``<run>@epoch<k>`` (the end of epoch k) or ``<run>@last`` (the end of the run: its
+    ``epoch``) -> :class:`InitPoint`. ``<run>`` is a run directory or a run name under
+    ``HELIX_EXP``. The run's saver keeps one ``iter_<N>.pth`` per epoch (``fm.py``), so epoch k
+    ends at ``k`` times the first one's step; a checkpoint that is not there is refused (for
+    ``@last``: the run has not finished)."""
+    run, sep, at = str(spec).rpartition("@")
+    m = re.fullmatch(r"epoch(\d+)", at)
+    if not sep or not run or not (at == "last" or m):
+        raise ValueError(f"model.init={spec!r}: write <run>@epoch<k> or <run>@last")
+    if not os.path.isabs(run) and not os.path.exists(run):
+        from helix.paths import root
+        run = str(root("HELIX_EXP") / run)
+    d = run_dir(run)
+    config = _read_config(d)
+    iters = sorted(int(x.group(1)) for x in (re.fullmatch(r"iter_(\d+)\.pth", f)
+                                              for f in os.listdir(os.path.join(d, "model"))) if x)
+    if not iters:
+        raise FileNotFoundError(f"{d}/model: no iter_<N>.pth (the per-epoch saves a branch starts from)")
+    k = int(config["epoch"]) if at == "last" else int(m.group(1))
+    step = k * iters[0]
+    path = os.path.join(d, "model", f"iter_{step}.pth")
+    if k < 1 or not os.path.isfile(path):
+        raise FileNotFoundError(f"{spec}: no {path} (epochs saved: {[n // iters[0] for n in iters]})")
+    return InitPoint(run=d, weights=path, epoch=k, step=step, world=int(config["batch_size"]), config=config)
 
 
 def load_run(path, *, device=None, fm=None):

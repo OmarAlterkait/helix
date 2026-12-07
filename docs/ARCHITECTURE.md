@@ -242,7 +242,7 @@ local commits on the site's pinned checkout (`docs/STATUS.md`). A config's
 |---|---|
 | TRANSFORMS | `CoeffTokenize`, `DenoiseBlocks`, `CoeffCollect` |
 | DATASETS | `CoeffTPCDataset` |
-| MODELS | `Coeff-FM` (with `init=<run or weight file>`: a warm start, the cooldown's), `Coeff-Denoise` |
+| MODELS | `Coeff-FM` (with `init=<run>@epoch<k>` or `@last`: a warm start, the cooldown's), `Coeff-Denoise` |
 | TRAINERS | `FMTrainer`: the one-event-per-rank check, muP param groups, the sde rule at a rank count other than `lr_ref_world`, `"auto"` warmup and `"epoch"` / auto save cadence from the step count, a model and tokenizer that must agree, the denoiser's tokenizer from its FM run |
 | SCHEDULERS | `WSDStableLR`, `WSDCooldownLR`, `WarmupCosineLR` |
 | HOOKS | `HelixProvenance` (provenance.json; refuses a resume on another corpus), `FiniteGuard`, `StepWatchdog`, `TimedCheckpointSaver` (added by `save_every_minutes`) |
@@ -258,7 +258,7 @@ pimm's standard (DCP), written by `CheckpointSaverIteration` to `model/last`, pl
 
 Configs (`configs/pimm/`) state intent and hold one rank's batch; `scripts/submit.sh` appends
 the batch for nodes x GPUs. There is one per component: `fm.py` the stable phase, `fm_cooldown.py`
-its 20 % cooldown branch (`model.init=$HELIX_EXP/fm`), `fm_smoke.py` a wiring check, `denoise.py`
+its 20 % cooldown branch (`model.init=<run>@epoch<k>`, required), `fm_smoke.py` a wiring check, `denoise.py`
 the denoiser on `model.fm`.
 
 ## 10. Evaluation (`helix/eval`)

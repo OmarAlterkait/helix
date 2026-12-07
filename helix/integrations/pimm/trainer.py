@@ -10,9 +10,11 @@ an FM run (``configs/pimm/denoise.py``).
 from __future__ import annotations
 
 import math
+from functools import partial
 
 from torch.optim.lr_scheduler import LambdaLR as _LambdaLR
 
+from pimm.datasets import build_dataset, collate_fn
 from pimm.distributed import unwrap_model
 from pimm.engines.train import TRAINERS, Trainer
 from pimm.utils import comm
@@ -42,14 +44,18 @@ class FMTrainer(Trainer):
     Config: ``train = dict(type="FMTrainer")``.
 
     pimm's own machinery covers everything else — DDP, resume, logging, hooks,
-    the loop itself, the training step. Five things cannot be expressed in
-    config: the one-event-per-rank check, muP's param groups, the peak LR's
-    sqrt(world) scaling (:func:`scaled_lr`) with the rest of the sde rule (AdamW's beta2 and
-    weight decay, and warmup and save spacing in events: :mod:`helix.model.schedule`),
-    the ``"auto"`` cadences that follow from the run's step count, and a
-    ``CoeffTokenize`` with ``cfg="model"`` -- the tokenizer of the FM run a model is
-    built on, known only once the model is (:func:`resolve_tokenizer`). Besides: no
-    GradScaler under bf16 and an optional timed resume-state save (``save_every_minutes``).
+    the loop itself, the training step. What cannot be expressed in config: the
+    one-event-per-rank check, muP's param groups, the peak LR's sqrt(world) scaling
+    (:func:`scaled_lr`) with the rest of the sde rule (AdamW's beta2 and weight decay, and
+    warmup and save spacing in events: :mod:`helix.model.schedule`), the ``"auto"`` cadences
+    that follow from the run's step count, a ``CoeffTokenize`` with ``cfg="model"`` -- the
+    tokenizer of the FM run a model is built on, known only once the model is
+    (:func:`resolve_tokenizer`) -- and a length in events (:meth:`build_train_loader`): an
+    ``events`` budget, or a cooldown's ``cooldown_frac`` of the events its ``model.init`` had
+    trained on, whose optimizer (LR, betas, weight decay, ``lr_ref_world``) it continues.
+    ``optimizer.beta2`` is AdamW's beta2 with beta1 0.9, a scalar a ``key=value`` override can
+    set. Besides: no GradScaler under bf16 and an optional timed resume-state save
+    (``save_every_minutes``).
     """
 
     def build_train_loader(self):
@@ -72,7 +78,82 @@ class FMTrainer(Trainer):
         if resolve_tokenizer(self.cfg.data, getattr(core, "tokenizer", None)):
             self.logger.info(f"tokenizer from the model's FM run: {core.tokenizer}")
         check_tokenizers(self.cfg.data, getattr(core, "fm", core))      # the denoiser's encoder is an FM
-        return super().build_train_loader()
+        init = self._init_point()
+        if init is not None:
+            self._continue_optimizer(init)
+        data = build_dataset(self.cfg.data.train)
+        budget = self._events_budget(init)
+        if budget:
+            self._set_length(data, budget)
+        return self._build_stateful_train_loader(data, partial(collate_fn, mix_prob=self.cfg.mix_prob))
+
+    def _init_point(self):
+        """The warm start (``model.init``, :func:`helix.model.checkpoint.init_point`) or None; a
+        cooldown schedule refuses to run without one."""
+        from helix.model.checkpoint import init_point
+        spec = (self.cfg.model or {}).get("init")
+        if not spec:
+            if (self.cfg.scheduler or {}).get("type") == "WSDCooldownLR" or self.cfg.get("cooldown_frac"):
+                raise ValueError("a cooldown branches from a run: model.init=<run>@epoch<k> or <run>@last")
+            return None
+        return init_point(spec)
+
+    def _continue_optimizer(self, p):
+        """The branch continues ``p``'s optimizer: its LR, betas and weight decay at its
+        ``lr_ref_world`` (this run's sde rule then maps them to this world size)."""
+        oc, mine = dict(p.config.get("optimizer") or {}), self.cfg.optimizer
+        for k in ("betas", "beta2"):
+            mine.pop(k, None)
+        for k in ("lr", "weight_decay", "betas", "beta2"):
+            if k in oc:
+                mine[k] = oc[k]
+        self.cfg.lr_ref_world = p.config.get("lr_ref_world")
+        self._record(dict(optimizer=dict(mine), lr_ref_world=self.cfg.lr_ref_world,
+                          init_point=dict(weights=p.weights, epoch=p.epoch, step=p.step, events=p.events)))
+        self.logger.info(f"branch from {p.weights} (epoch {p.epoch}, step {p.step}, {p.events} events): "
+                         f"its optimizer {dict(mine)} at lr_ref_world {self.cfg.lr_ref_world}")
+
+    def _events_budget(self, init):
+        """The run's length in events: ``events``, or ``cooldown_frac`` x the events ``init``
+        had trained on; None for a length in epochs."""
+        events, frac = self.cfg.get("events"), self.cfg.get("cooldown_frac")
+        if events and frac:
+            raise ValueError("events and cooldown_frac both set: a run has one length")
+        if frac:
+            return round(float(frac) * init.events)
+        return int(events) if events else None
+
+    def _set_length(self, data, budget):
+        """``budget`` events as whole passes over a nested subset of the training split
+        (``CoeffTPCDataset``'s ``n_events``): ``epoch = ceil(budget / N)`` passes over the first
+        ``round(budget / epoch)`` events of the split's fixed permutation."""
+        if self.cfg.data.train.get("n_events") is not None:
+            raise ValueError("data.train.n_events and an events budget both set: the budget sets the subset")
+        n = len(data)
+        epoch = max(1, math.ceil(budget / n))
+        keep = min(n, round(budget / epoch))
+        if keep < n:
+            data._subset(keep, int(self.cfg.data.train.get("subset_seed", 0)))
+        self.cfg.epoch = self.max_epoch = epoch
+        self.logger.info(f"length {budget} events: {epoch} epoch(s) over {keep} of the split's {n} events")
+        self._record(dict(epoch=epoch, train_events=keep, events_budget=budget))
+
+    def _record(self, values):
+        """Write what this run derived (its length, a branch's optimizer) into its
+        ``resolved_config.json`` -- pimm dumps it before the trainer exists -- so the run reads
+        back as it trained (rank 0)."""
+        import json
+        import os
+        if comm.get_rank() != 0:
+            return
+        path = os.path.join(self.cfg.save_path, "resolved_config.json")
+        if not os.path.isfile(path):
+            return
+        c = json.load(open(path))
+        c.update(values)
+        with open(path + ".tmp", "w") as f:
+            json.dump(c, f, indent=2, default=str)
+        os.replace(path + ".tmp", path)
 
     def build_optimizer(self):
         """Take param groups from the MODEL rather than from name matching.
@@ -95,6 +176,10 @@ class FMTrainer(Trainer):
                 "having both would silently pick one — remove param_dicts.")
 
         cfg = dict(self.cfg.optimizer)
+        if "beta2" in cfg:
+            if "betas" in cfg:
+                raise ValueError("optimizer: betas and beta2 both set; write beta2 (beta1 is 0.9)")
+            cfg["betas"] = (0.9, float(cfg.pop("beta2")))
         base_lr = cfg["lr"] = scaled_lr(cfg.get("lr"), getattr(self.cfg, "lr_ref_world", None),
                                         comm.get_world_size())
         if base_lr != self.cfg.optimizer.get("lr"):
@@ -105,7 +190,7 @@ class FMTrainer(Trainer):
         opt = OPTIMIZERS.build(cfg)
         kappa = batch_kappa(self.cfg)
         if kappa is not None:
-            self._apply_sde(opt, kappa)
+            self._apply_sde(opt, kappa, cfg.get("betas", ()))
         ratios = param_group_ratios(opt.param_groups, base_lr)
         self.logger.info(
             f"muP param groups: " + ", ".join(
@@ -114,7 +199,7 @@ class FMTrainer(Trainer):
                 for i, (g, r) in enumerate(zip(opt.param_groups, ratios))))
         return opt
 
-    def _apply_sde(self, opt, kappa):
+    def _apply_sde(self, opt, kappa, betas):
         """Every group's beta2 and weight_decay at ``kappa`` times the reference batch
         (:func:`helix.model.schedule.sde_adamw`; beta1 and eps unchanged); each group's own
         values are scaled, so muP's per-group weight decay keeps its ratio."""
@@ -124,7 +209,7 @@ class FMTrainer(Trainer):
         g0 = opt.param_groups[0]
         self.logger.info(
             f"sde rule: kappa = {comm.get_world_size()} / {self.cfg.lr_ref_world} = "
-            f"{kappa:g}; betas {tuple(self.cfg.optimizer.get('betas', ()))} -> "
+            f"{kappa:g}; betas {tuple(betas)} -> "
             f"({g0['betas'][0]:.6g}, {g0['betas'][1]:.6g}), eps {g0['eps']:.6g}, "
             f"weight_decay x{kappa ** 0.5:.6g} -> "
             + ", ".join(f"[{i}] {g.get('weight_decay')!r}" for i, g in enumerate(opt.param_groups)))
@@ -192,7 +277,7 @@ class FMTrainer(Trainer):
         elif sch.get("warmup") is not None:
             # In events: the warmup a run at lr_ref_world ranks takes over the same events (its
             # "auto" from ITS step count), in this run's steps. The run's own length is in events
-            # already (epochs, max_len), and so is a cooldown's.
+            # already (epochs over n_events, or an events budget), and so is a cooldown's.
             ref = (cadence.warmup_steps(round(steps * kappa), fm.d, fm.d_base)
                    if sch.get("warmup") == "auto" else int(sch.get("warmup")))
             sch.warmup = cadence.sde_steps(ref, kappa)
@@ -283,20 +368,10 @@ class WarmupCosineLR(_LambdaLR):
 
 @SCHEDULERS.register_module()
 class WSDStableLR(_LambdaLR):
-    """Warmup-stable phase with an ABSOLUTE warmup step count.
-
-    ``Trainer.build_scheduler`` (pimm engines/train.py:733) OVERWRITES
-    ``cfg.scheduler.total_steps`` with ``iters_per_epoch * epoch`` before
-    building, unconditionally — so any ``warmup_rate`` (pimm's
-    ``MultiStepWithWarmupLR``, for one) is a RATIO of a number that moves with
-    max_len, epoch and GPU count. 4,000 warmup steps written as a rate against a
-    long run become ~6 steps on a 1,500-step one: a cold transformer at full LR
-    by step 7, the classic loss-spike configuration.
-
-    So warmup is specified in STEPS here (a config writes ``"auto"``, which FMTrainer resolves)
-    and total_steps is ignored entirely (the stable phase is flat, so it needs no horizon — which
-    is the point of WSD). The ramp is ``lr * s / warmup``.
-    """
+    """Warmup-stable phase: a linear ramp over ``warmup`` STEPS (a config writes ``"auto"``, which
+    FMTrainer resolves), then flat. ``total_steps``, which pimm injects (``iters_per_epoch * epoch``),
+    is ignored: the stable phase needs no horizon, and a warmup written as a share of it would move
+    with the run's length and GPU count."""
 
     def __init__(self, optimizer, warmup, total_steps=None, last_epoch=-1):
         # total_steps is accepted and ignored: the trainer injects it whether or

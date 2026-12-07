@@ -57,7 +57,7 @@ across nodes against shifter's 4.9). shifter is the batch runtime pimm's launche
   written up, not kept beside the recipe. No backwards compatibility for removed options: a run
   that recorded one at another value is refused, not reinterpreted.
 - **Configs state intent.** No step counts (`"auto"` warmup, `"epoch"` saves), no world size.
-  Warm starts are `model.init=<run>` / `model.fm=<run>`, never pimm's `weight=`.
+  Warm starts are `model.init=<run>@epoch<k>` / `model.fm=<run>`, never pimm's `weight=`.
 - **Reading a run has one owner:** `helix.model.checkpoint.load_run` on pimm's run directory
   (`resolved_config.json`, `model/last`, `provenance.json`). Nothing is exported.
 - **`plane_id` serves four roles** (FiLM index, RoPE axis, masking group, plane identity). A

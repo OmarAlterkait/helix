@@ -397,23 +397,39 @@ def test_the_fm_variants_inherit_the_base_hooks():
 
 
 @pimm_required
-def test_init_warm_starts_from_a_runs_last_and_is_not_reread(tmp_path):
-    """``Coeff-FM``'s ``init`` loads an FM run's ``model/last`` into the freshly built model (the
-    cooldown's warm start, in place of pimm's weight=), and reading the warm-started run back
-    builds its architecture without touching ``init`` -- whose run may be gone by then."""
+def test_init_warm_starts_from_an_epoch_of_a_run_and_is_not_reread(tmp_path):
+    """``Coeff-FM``'s ``init`` (``<run>@epoch<k>`` / ``<run>@last``) loads that epoch's
+    ``iter_<N>.pth`` into a model of the init run's architecture (the cooldown's warm start, in
+    place of pimm's weight=); the branch point knows its step and events; a missing epoch or a bare
+    path is refused; and reading the warm-started run back builds its architecture without
+    touching ``init`` -- whose run may be gone by then."""
+    import json
     torch = pytest.importorskip("torch")
     from test_eval import SMALL, _config, _model, _same, _write_run
 
     import helix.integrations.pimm  # noqa: F401
-    from helix.model.checkpoint import model_config
+    from helix.model.checkpoint import init_point, model_config
     from pimm.models.builder import MODELS
 
-    raw = _write_run(tmp_path / "stable")
+    raw = _write_run(tmp_path / "stable")                      # iter_3.pth: epoch 1
+    c = json.load(open(tmp_path / "stable" / "resolved_config.json"))
+    json.dump(dict(c, epoch=2, batch_size=4), open(tmp_path / "stable" / "resolved_config.json", "w"))
+    later = _model(2)
+    torch.save({"state_dict": later.state_dict()}, tmp_path / "stable" / "model" / "iter_6.pth")
     bins = dict(edges=raw.bin_edges.clone())
-    m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=str(tmp_path / "stable"), **SMALL))
-    assert _same(m, raw) and not _same(m, _model(2))
+    p = init_point(f"{tmp_path / 'stable'}@epoch1")
+    assert (p.epoch, p.step, p.world, p.events) == (1, 3, 4, 12)
+    small = dict(SMALL, d=SMALL["d"] * 2)                       # this config's width yields to the run's
+    m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=f"{tmp_path / 'stable'}@epoch1", **small))
+    assert _same(m, raw) and not _same(m, later)
+    m = MODELS.build(dict(type="Coeff-FM", bins=bins, init=f"{tmp_path / 'stable'}@last", **SMALL))
+    assert _same(m, later) and init_point(f"{tmp_path / 'stable'}@last").step == 6
+    with pytest.raises(FileNotFoundError, match="epochs saved"):
+        init_point(f"{tmp_path / 'stable'}@epoch3")
+    with pytest.raises(ValueError, match="@epoch"):
+        init_point(str(tmp_path / "stable"))
     cool = _config()
-    cool["model"]["init"] = str(tmp_path / "gone")
+    cool["model"]["init"] = str(tmp_path / "gone") + "@last"
     assert "init" not in model_config(cool)
     assert model_config(cool) == model_config(_config())
 
@@ -472,8 +488,7 @@ def test_the_recipe_reaches_the_model_with_its_mask_range(tmp_path):
             assert pathlib.Path(tr["data_root"]).name == "coeff_tpc_f3" and tr["split_role"] == "train"
             assert dict(tr["holdout"]["fractions"]) == dict(train=0.95, val=0.03, probe=0.02)
             assert pathlib.Path(c.model["bins"]).name == f"{reference_name()}.pt"
-        assert stable.epoch == 16 and cool.epoch * cool.data["train"]["max_len"] == 303_820
-        assert pathlib.Path(cool.model["init"]).name == "fm"
+        assert stable.epoch == 16 and cool.cooldown_frac == 0.2 and not cool.model.get("init")
         assert pathlib.Path(stable.save_path).name == "fm" and pathlib.Path(cool.save_path).name == "fm_cooldown"
 
 

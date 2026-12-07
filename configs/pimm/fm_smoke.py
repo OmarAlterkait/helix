@@ -13,6 +13,6 @@ save_path = str(_root("HELIX_EXP") / "fm_smoke")
 num_worker = 2
 epoch = 1
 model = dict(d=256, blocks=2, dec_blocks=1, compile_blocks=False)
-data = dict(train=dict(max_len=32))
+data = dict(train=dict(n_events=32))
 
 del _root

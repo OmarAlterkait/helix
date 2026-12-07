@@ -13,10 +13,13 @@ not in the repo):
     arms:                               # run name -> its own overrides (and optional submit flags)
       lr1.1e-3: {overrides: {optimizer.lr: 1.1e-3}}
       lr2.2e-3: {overrides: {optimizer.lr: 2.2e-3}, submit: [--chain.jobs, "4"]}
+    grid:                               # optional, with or instead of arms: one arm per point of
+      optimizer.lr: [1.1e-3, 2.2e-3]    #   the cartesian product, named from its values
+      model.block_scales: [0, 3]        #   (lr1.1e-3_block_scales0, ...)
     then:                               # optional: a second training run per arm, after the first
       config: fm_cooldown               #   (here the WSD cooldown of each stable phase)
       suffix: _cool                     #   its run name: <arm><suffix>
-      overrides: {model.init: "$HELIX_EXP/{run}"}
+      overrides: {model.init: "{run}@last"}
     after_each:                         # optional: one job per arm, once that arm has succeeded
       command: python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json
       time: "02:00:00"
@@ -28,7 +31,9 @@ Each arm goes through scripts/submit.sh (so through pimm's launcher, site facts 
 one-GPU batch jobs of the site's ``eval`` job kind (helix/sites/<site>.yaml), held by ``--dependency=afterok`` on the arm's
 job: submitit requeues a preempted chain under the same job id, so the dependency waits for the
 whole chain. ``then`` is submitted the same way, behind its arm, with the study's and the arm's
-overrides carried over (a cooldown keeps its arm's LR and seed) under its own. In ``then`` overrides ``{run}`` is
+overrides carried over under its own, EXCEPT the length (``epoch``, ``events``, ``data.*``): a
+cooldown's length, architecture and optimizer follow from its ``model.init`` run (FMTrainer), so an
+arm's epoch count or data subset must not reach it. In ``then`` overrides ``{run}`` is
 the arm's first run; in ``after_*`` commands ``{run}`` is the arm's LAST run (its ``then`` run if
 there is one) and ``{runs}`` the run directories of all of them, space-separated. ``$VARS`` in overrides expand from the
 site environment (scripts/helix_env.sh).
@@ -58,6 +63,22 @@ def _overrides(*ds):
     for d in ds:
         out.update(d or {})
     return [f"{k}={v}" for k, v in out.items()]
+
+
+#: Overrides that set a run's length; ``then`` derives its own (see the module docstring).
+LENGTH_KEYS = ("epoch", "events")
+
+
+def grid_arms(grid):
+    """The cartesian product of ``{dotted.key: [values]}`` as arms, each named
+    ``<last key part><value>`` joined by ``_`` (``optimizer.lr: 1e-3`` -> ``lr0.001``)."""
+    import itertools
+    keys = list(grid)
+    arms = {}
+    for vals in itertools.product(*(grid[k] if isinstance(grid[k], list) else [grid[k]] for k in keys)):
+        name = "_".join(f"{k.rsplit('.', 1)[-1]}{v}" for k, v in zip(keys, vals))
+        arms[name] = {"overrides": dict(zip(keys, vals))}
+    return arms
 
 
 def submit_arm(study, tag, arm, dry, env, after=None):
@@ -127,7 +148,13 @@ def main():
     ap.add_argument("--only", default=None, help="comma-separated arm names")
     a = ap.parse_args()
     study = yaml.safe_load(open(a.study))
-    arms = study["arms"]
+    arms = dict(study.get("arms") or {})
+    for name, arm in grid_arms(study.get("grid") or {}).items():
+        if name in arms:
+            raise SystemExit(f"sweep: grid arm {name} is also in arms")
+        arms[name] = arm
+    if not arms:
+        raise SystemExit("sweep: the study has no arms and no grid")
     if a.only:
         keep = a.only.split(",")
         unknown = sorted(set(keep) - set(arms))
@@ -142,10 +169,10 @@ def main():
         jid = submit_arm(study, tag, arm or {}, a.dry_run, env)
         then = study.get("then")
         if then:
-            # the stage continues the arm: the study's and the arm's overrides (its LR, its seed),
-            # then the stage's own on top -- without them a cooldown anneals from the config's LR
-            ov = dict(study.get("overrides") or {})
-            ov.update((arm or {}).get("overrides") or {})
+            # the stage continues the arm: the study's and the arm's overrides (its seed, its
+            # masking) but not its length, then the stage's own on top
+            ov = {k: v for d in (study.get("overrides"), (arm or {}).get("overrides")) for k, v in (d or {}).items()
+                  if k not in LENGTH_KEYS and not k.startswith("data.")}
             ov.update({k: str(v).replace("{run}", tag) for k, v in (then.get("overrides") or {}).items()})
             stage = dict(config=then["config"], recipe=then.get("recipe", study.get("recipe", "preempt")),
                          submit=then.get("submit"), overrides=ov)

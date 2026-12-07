@@ -95,11 +95,13 @@ def test_corpus_sh_plans_a_campaign_and_submits_every_task_once(tmp_path, env):
     assert a[a.index("--norm-sigma") + 1] == str(out / "_calib" / "norm_sigma_global.npy")
 
 
-#: A study as scripts/sweep.py reads it: two arms of the stable phase, each cooled, each evaluated.
+#: A study as scripts/sweep.py reads it: one named arm and a 2 x 1 grid of the stable phase, each
+#: cooled, each evaluated.
 STUDY = dict(
     config="fm", submit=["--resources.nnodes", "4"], overrides={"epoch": 4},
-    arms={"bs0": {"overrides": {"model.block_scales": 0}}, "bs3": {"overrides": {"model.block_scales": 3}}},
-    then=dict(config="fm_cooldown", suffix="_cool", overrides={"model.init": "$HELIX_EXP/{run}"}),
+    arms={"bs0": {"overrides": {"model.block_scales": 0, "data.train.n_events": 1000}}},
+    grid={"model.block_scales": [2, 3], "seed": 7},
+    then=dict(config="fm_cooldown", suffix="_cool", overrides={"model.init": "{run}@last"}),
     after_each=dict(command="python -m helix.eval heldout $HELIX_EXP/{run} --out $HELIX_EXP/{run}/heldout.json",
                     time="02:00:00"),
 )
@@ -128,25 +130,56 @@ def test_sweep_renders_every_arm_of_a_study(tmp_path, env, monkeypatch, capsys):
 
     subs = [ln.split() for ln in log.read_text().splitlines()]
     then = spec.get("then")
-    assert len(subs) == len(spec["arms"]) * (2 if then else 1)
+    arms = dict(spec["arms"], **sweep.grid_arms(spec["grid"]))
+    assert sorted(sweep.grid_arms(spec["grid"])) == ["block_scales2_seed7", "block_scales3_seed7"]
+    assert len(subs) == len(arms) * (2 if then else 1)
     by_name = {s[s.index("--run.name") + 1]: s for s in subs}
-    for tag, arm in spec["arms"].items():
-        stages = [(tag, spec["config"], {})]
+    for tag, arm in arms.items():
+        stages = [(tag, spec["config"], {}, False)]
         if then:
-            stages.append((tag + then.get("suffix", "_then"), then["config"], then.get("overrides") or {}))
-        for name, config, own in stages:
+            stages.append((tag + then.get("suffix", "_then"), then["config"], then.get("overrides") or {}, True))
+        for name, config, own, is_then in stages:
             s = by_name[name]
             assert s[0] == config and (H / "configs" / "pimm" / f"{config}.py").is_file()
             assert "--dry-run" in s
             ov = s[s.index("--") + 1:]
             for k, v in {**(spec.get("overrides") or {}), **((arm or {}).get("overrides") or {})}.items():
+                length = k == "epoch" or k.startswith("data.")
                 if k not in own:
-                    assert f"{k}={v}" in ov, (name, k)
+                    assert (f"{k}={v}" in ov) != (is_then and length), (name, k)      # a cooldown's length is its own
+            if is_then:
+                assert f"model.init={tag}@last" in ov
             assert not any("{run}" in x or "$HELIX" in x for x in ov), ov
     sb = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("+ sbatch")]
     if spec.get("after_each"):
-        assert len(sb) == len(spec["arms"])
-        for tag, ln in zip(spec["arms"], sb):
+        assert len(sb) == len(arms)
+        for tag, ln in zip(arms, sb):
             last = tag + then.get("suffix", "_then") if then else tag
             assert "--gpus=2" in ln and "--qos=shared" in ln and "--account=m5238_g" in ln
             assert f"/{last}" in ln and "{run}" not in ln
+
+
+def test_submit_continues_a_run_only_with_a_larger_epoch(tmp_path, env):
+    """scripts/submit.sh keeps a run name to one run (its config, overrides and topology); a
+    larger ``epoch=`` continues it (the stable phase resumed from model/last), any other change
+    is refused. pimm's launcher is a stub that prints a job id."""
+    real = sys.executable
+    py = _stub(tmp_path / "bin" / "launcher-python",
+               f'if [ "$1" = -m ]; then echo "job id: 7"; else exec {real} "$@"; fi\n')
+    e = dict(env, HELIX_PIMM_PYTHON=py, HELIX_PIMM_UNPINNED="1", HELIX_CONTAINER_RUNTIME="shifter")
+    sh = str(H / "scripts" / "submit.sh")
+
+    def submit(*over):
+        return subprocess.run([sh, "fm", "--run.name", "r", "--", *over], env=e, capture_output=True, text=True)
+
+    r = submit("epoch=16", "seed=3")
+    assert r.returncode == 0, r.stderr
+    import re
+    run = Path(re.search(r", exp (\S+)$", r.stderr, re.M).group(1)) / "r"
+    assert "epoch=16 seed=3" in (run / "submit.cmd").read_text()
+    assert submit("epoch=16", "seed=3").returncode == 0                 # the same run, resubmitted
+    r = submit("epoch=24", "seed=3")
+    assert r.returncode == 0 and "continues from epoch 16 to 24" in r.stderr, r.stderr
+    for bad in (("epoch=20", "seed=3"), ("epoch=32", "seed=4")):
+        r = submit(*bad)
+        assert r.returncode == 2 and "is a run of" in r.stderr, (bad, r.stderr)

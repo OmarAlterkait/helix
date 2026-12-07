@@ -152,21 +152,25 @@ is refused. `--resources.nnodes N` gives 4 GPUs per node; `--dry-run` renders on
 (`HELIX_PIMM_UNPINNED=1` overrides). **NERSC:** QOS preempt with a 2 h floor; a preempted link is
 requeued under the same job id. **S3DF:** QOS normal (not preempted); links end on walltime.
 
-    scripts/submit.sh fm --resources.nnodes 4                      # stable phase over HELIX_CORPUS's corpus
-    scripts/submit.sh fm_cooldown --resources.nnodes 4             # 20 % cooldown branch from $HELIX_EXP/fm/model/last
+    scripts/submit.sh fm                                           # stable phase over HELIX_CORPUS's corpus, 4 nodes
+    scripts/submit.sh fm_cooldown -- model.init=fm@last           # its 20 % cooldown branch
     scripts/submit.sh fm --run.name fm_bs0 -- model.block_scales=0
-    scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 2 --chain.jobs 1
+    scripts/submit.sh fm_smoke --recipe interactive --resources.nnodes 1 --chain.jobs 1
     scripts/submit.sh denoise --resources.nnodes 4 -- model.fm=$HELIX_EXP/fm_cooldown
 
 - **No step counts.** Warmup is `"auto"` and the FM keeps one `iter_<N>.pth` per epoch; change
-  the length with `epoch=`. A label subset (`data.train.n_events=N`) needs more epochs.
+  the length with `epoch=`, or in events with `events=N` (whole passes over a nested subset of
+  the split: `epoch` and `data.train.n_events` follow). A label subset (`data.train.n_events=N`)
+  needs more epochs.
 - **Batch = GPUs.** `submit.sh` appends `batch_size=W ... num_worker=...` for W = nodes x
   GPUs; `FMTrainer` refuses anything else and applies the sde rule to the FM's optimizer away
   from 16 ranks (the denoiser's LR is absolute). By hand (`python -m pimm.train`) on several
   ranks, pass the batch.
-- **A cooldown from epoch k** is `fm_cooldown` with `model.init=$HELIX_EXP/fm/model/iter_<N>.pth`
-  and `data.train.max_len` x `epoch` = 0.2 x k x 94,944 (`fm_cooldown.py`'s docstring).
-- **Warm starts** are `model.init=<run>` (the cooldown) or `model.fm=<run or checkpoint>` (the
+- **A cooldown from epoch k** is `fm_cooldown` with `model.init=<run>@epoch<k>` (or `@last`), no
+  default. Its architecture and optimizer are the init run's, its length `cooldown_frac` (0.2) of
+  the events that run had seen there (`fm_cooldown.py`'s docstring). A longer stable phase is the
+  same run name with a larger `epoch=`: the chain resumes from its `model/last`.
+- **Warm starts** are `model.init=<run>@epoch<k>` (the cooldown) or `model.fm=<run or checkpoint>` (the
   denoiser), never pimm's `weight=`. `model.pretrained=False` is from scratch;
   `model.freeze_encoder=True` trains the head only.
 - **A hung rank** dumps its stacks and exits after 300 s without a step (`StepWatchdog`); the
