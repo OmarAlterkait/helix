@@ -444,3 +444,28 @@ def test_cell_key_agrees_with_assemble():
         np.searchsorted(uniq, keys), tok["cell"])
 
 
+
+
+@pytest.mark.parametrize("cfg", GEOMETRIES, ids=("8x32", "4x64"))
+def test_the_grid_places_every_position_by_the_tokens_own_formula(cfg):
+    """``token_grid`` tabulates every position a token can occupy -- each plane's wire blocks up to
+    its own wire count, every tick block a band reaches -- through ``token_coords``, the formula
+    ``assemble`` places its tokens with: at a position that holds a token the tables give its
+    ``t_phys`` and ``wire_pos`` bit for bit, and the wire feature as ``to_fm`` derives it."""
+    from helix.model.tokenize import token_coords, to_fm
+    band, gid, wire, tau, val = _inv_rows(n=2000)
+    tok = assemble(band, gid, wire, tau, val, gids=GIDS, n_wires=N_WIRES,
+                   band_lengths=BAND_LENGTHS, norm_sigma=_norm_sigma(), cfg=cfg)
+    B = to_fm(tok)
+    g, wb, tb = (np.asarray(a) for a in unpack_cell_key(tok["cell_key"]))
+    row = np.searchsorted(B["grid_gid"], g)
+    np.testing.assert_array_equal(B["grid_gid"], GIDS)
+    np.testing.assert_array_equal(B["grid_nwb"], -(-N_WIRES // cfg.pw))
+    T = max((BAND_LENGTHS[b] - 1 + cfg.shift[b]) // cfg.n_tau[b] for b in range(cfg.n_bands)) + 1
+    assert B["grid_t"].shape == (len(GIDS), T) and B["grid_wire"].shape == (B["grid_nwb"].max(),)
+    assert (wb < B["grid_nwb"][row]).all() and (tb < T).all()
+    assert B["grid_t"][row, tb].tobytes() == B["t_phys"].tobytes()
+    assert B["grid_wire"][wb].tobytes() == B["wire_pos"].tobytes()
+    assert B["grid_wirefeat"][wb].tobytes() == B["wirefeat"].tobytes()
+    t, w = token_coords(g, wb, tb, cfg)
+    assert t.tobytes() == B["t_phys"].tobytes() and w.tobytes() == B["wire_pos"].tobytes()

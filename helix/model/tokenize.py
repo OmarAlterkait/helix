@@ -358,14 +358,8 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
     tok = (tau_s >= 0) & (tau_s < bl[sb][None, :])
     valid = (wok[:, :, None] & tok[:, None, :]).reshape(n_cells, nslot)
 
-    # RoPE time coord: the centre of the patch's tick range, which depends only on WHICH cell it
-    # is (never on its contents: `t_phys` is the masked tokens' position), TOFF-corrected so
-    # planes share a zero. A token's range is its band 0's.
-    dec = np.float32(1 << int(cfg.lev[0]))
-    toff = np.asarray(cfg.toff, np.float32)
-    nt = np.float32(n_tau[0])
-    center_tau = cell_tb.astype(np.float32) * nt + nt / 2.0 - np.float32(shift[0])
-    cell_t = ((center_tau + np.float32(cfg.delta[0])) * dec - toff[cell_gid % 3]).astype(np.float32)
+    cell_t, cell_wire = token_coords(cell_gid, cell_wb, cell_tb, cfg)
+    grid = token_grid(gids, n_wires, band_lengths, cfg)
 
     return dict(
         band=band, val=val, cell=cell.astype(np.int64),
@@ -377,8 +371,53 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
         # Returned rather than recomputed by callers: `np.unique` already
         # produced it here, and a second derivation is a second chance to drift.
         cell_key=uniq.astype(np.int64),
-        cell_t=cell_t, cell_wire=(cell_wb * pw).astype(np.float32),
+        cell_t=cell_t, cell_wire=cell_wire, **grid,
     )
+
+
+def token_coords(plane_gid, wire_block, tick_block, cfg):
+    """``(t_phys, wire_pos)`` float32 of the token at ``(plane_gid, wire block, tick block)``: THE
+    position formula, whether the position holds a token (:func:`assemble`) or not
+    (:func:`token_grid`, the FM's existence queries), so the two are placed identically.
+
+    Time: the centre of the token's tick range -- its band 0's -- TOFF-corrected so the planes
+    share a zero. It depends only on WHICH token it is, never on its contents (``t_phys`` is a
+    masked token's position). Wire: the token's first wire."""
+    cfg = _require_cfg(cfg)
+    gid = np.asarray(plane_gid, np.int64)
+    wb, tb = np.asarray(wire_block, np.int64), np.asarray(tick_block, np.int64)
+    band = np.zeros(tb.shape, np.int64)                        # a token's range is its band 0's
+    dec = (1 << np.asarray(cfg.lev, np.int64)).astype(np.float32)
+    toff = np.asarray(cfg.toff, np.float32)
+    nt = np.asarray(cfg.n_tau, np.int64).astype(np.float32)[band]
+    center_tau = tb.astype(np.float32) * nt + nt / 2.0 - np.asarray(cfg.shift, np.int64).astype(np.float32)[band]
+    t = ((center_tau + np.asarray(cfg.delta, np.float32)[band]) * dec[band] - toff[gid % 3]).astype(np.float32)
+    return t, (wb * cfg.pw).astype(np.float32)
+
+
+def token_grid(gids, n_wires, band_lengths, cfg):
+    """Every position a token can occupy, as tables (:func:`token_coords`):
+
+    * ``grid_gid`` (G,): the planes, in ``gids`` order;
+    * ``grid_nwb`` (G,): each plane's wire blocks, ``ceil(n_wires / pw)`` of its real wire count;
+    * ``grid_t`` (G, T): ``t_phys`` of each plane's tick blocks ``0..T-1``, the blocks any band's
+      coefficients reach (the canonical tokenizer's A4 reaches block 0);
+    * ``grid_wire`` (W,): ``wire_pos`` of wire blocks ``0..W-1``, ``W = max(grid_nwb)``.
+
+    A token at ``(plane row g, wire block w, tick block t)`` sits at ``(grid_t[g, t],
+    grid_wire[w])`` -- bit for bit its own ``t_phys`` and ``wire_pos``."""
+    cfg = _require_cfg(cfg)
+    gids = np.asarray(gids, np.int64)
+    nwb = (np.asarray(n_wires, np.int64).reshape(-1) + cfg.pw - 1) // cfg.pw   # rows in gids order
+    if nwb.shape != gids.shape:
+        raise ValueError(f"n_wires {nwb.shape} must have one row per gid {gids.shape}")
+    bl, n_tau, shift = (np.asarray(v, np.int64) for v in (band_lengths, cfg.n_tau, cfg.shift))
+    T = int(max((bl[b] - 1 + shift[b]) // n_tau[b] for b in range(cfg.n_bands))) + 1
+    W = int(nwb.max())
+    gt = np.broadcast_to(gids[:, None], (len(gids), T))
+    t, _ = token_coords(gt, np.zeros_like(gt), np.broadcast_to(np.arange(T), gt.shape), cfg)
+    _, w = token_coords(np.zeros(W, np.int64), np.arange(W), np.zeros(W, np.int64), cfg)
+    return dict(grid_gid=gids.copy(), grid_nwb=nwb, grid_t=t, grid_wire=w)
 
 
 def bin_centroids_ratio(edges, cent_ratio=None):
@@ -470,9 +509,16 @@ def to_fm(tok: dict, *, nw_max: float = NW_MAX) -> dict:
     corpus instead of the trained-model constant.
     """
     out = {FM_RENAME.get(k, k): v for k, v in tok.items() if k != "_meta"}
-    wp = np.asarray(out["wire_pos"], np.float32)
-    out["wirefeat"] = (wp / np.float32(nw_max))[:, None].astype(np.float32)
+    out["wirefeat"] = wire_feature(out["wire_pos"], nw_max)
+    if "grid_wire" in out:                    # the existence queries' wire feature, the same way
+        out["grid_wirefeat"] = wire_feature(out["grid_wire"], nw_max)
     return out
+
+
+def wire_feature(wire_pos, nw_max=NW_MAX):
+    """The FiLM wire feature (N, 1) of positions ``wire_pos``: ``wire_pos / nw_max``."""
+    wp = np.asarray(wire_pos, np.float32)
+    return (wp / np.float32(nw_max))[:, None].astype(np.float32)
 
 
 # ---- transform wrapper (helix owns the whole tokenizer) --------------------
