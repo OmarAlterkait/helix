@@ -385,10 +385,11 @@ class FMModel(nn.Module):
         hd = self.d // self.heads
         return rope_angles(B["t_phys"], hd, *self.lam_t), rope_angles(B["wire_pos"], hd, *self.lam_w)
 
-    def _encode(self, B, idx, at, aw):
+    def _encode(self, B, idx, at, aw, taps=None):
         """The encoder over rows ``idx`` of B (None = all), in natural order. ``at``/``aw`` are
         already those rows'. The residual stream is fp32 (the weights' dtype), whatever autocast
-        made of the embedding."""
+        made of the embedding. ``taps``: a dict keyed by 1-based block index, filled with the
+        stream after each of those blocks (natural order)."""
         x = self._emb(B, idx).to(self.embed.weight.dtype)
         lay = []
         for o, cu, mx in self._groups(B, idx):
@@ -406,6 +407,8 @@ class FMModel(nn.Module):
                 xp = _permute(xp, step[j])
             _, inv, cu, mx, cos, sin = lay[j]
             xp = self_blk(blk, xp, cos, sin, cu, mx, self.fused_qk)
+            if taps is not None and i + 1 in taps:
+                taps[i + 1] = _permute(xp, inv)
         return _permute(xp, inv)
 
     def _decode(self, qm, xv, qpos, kpos, t_all):
@@ -443,6 +446,17 @@ class FMModel(nn.Module):
         features the probe card reads and the denoiser fine-tunes."""
         at, aw = self._angles(B)
         return self._encode(B, None, at, aw)
+
+    def encode_layers(self, B, layers):
+        """``{k: (N, d)}``: the per-token stream after each requested encoder block (1-based), all
+        tokens visible -- for asking WHICH block carries a property (layer-wise probes)."""
+        bad = [k for k in layers if not 1 <= k <= len(self.enc)]
+        if bad:
+            raise ValueError(f"layers {bad}: the encoder has blocks 1..{len(self.enc)}")
+        taps = dict.fromkeys(layers)
+        at, aw = self._angles(B)
+        self._encode(B, None, at, aw, taps)
+        return taps
 
     def forward_feat(self, B, tok_mask, masked_only=False):
         """(N, d) decoded features: visible rows are the encoder's output, masked

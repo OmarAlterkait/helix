@@ -158,6 +158,21 @@ def test_encode_is_bit_exact(kw, n_cells):
         assert torch.equal(m.encode(B), _encode_ref(m, B, slice(None)))
 
 
+def test_encode_layers_are_the_stream_after_each_block():
+    """Layer-wise probes read these: block k's output, every token, no masking; the last is encode."""
+    B, m = make_batch(n_cells=100), _model(blocks=6)
+    at, aw = _angles_ref(m, B, slice(None))
+    x, ref = m._emb(B, None), {}
+    with torch.no_grad():
+        for k, (blk, (o, g)) in enumerate(zip(m.enc, _sched(m, B["plane_id"], B["t_phys"], B["wire_pos"])), 1):
+            x = ref[k] = _self_ref(blk, x, at, aw, o, g)
+        got = m.encode_layers(B, [2, 4, 6])
+        assert set(got) == {2, 4, 6} and all(torch.equal(got[k], ref[k]) for k in got)
+        assert torch.equal(got[6], m.encode(B))
+    with pytest.raises(ValueError, match="blocks 1..6"):
+        m.encode_layers(B, [7])
+
+
 def test_masked_only_is_the_masked_rows():
     B, m = make_batch(), _model()
     mask = _mask(B["n_cells"])
