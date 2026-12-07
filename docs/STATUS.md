@@ -152,12 +152,12 @@ cross-plane study (`/pscratch/sd/o/oalter/helix_work/xplane/`) and the card's fl
 | item | state | what decides it |
 |---|---|---|
 | max_scale (was block_scales) 0 vs 3 | now the transform's `max_scale`. Under the old block masks: cooled held-out A (0) 5.176 / 4.417 vs B (3) 5.284 / 4.527, 3-4x the seed noise (B's 20 % cooldown 5.258 / 4.489); cards tie (motif 0.841 / 0.840); B wins the uprobe, 0.616 vs 0.578. The held-out block mask uses locations, which favours A | the paired card of both cooled arms, a second seed of each, held-out under a multi-scale mask |
-| objective | the loss scores content given the token occupancy map, never where charge is; per-view blocks leave ~46% of hidden tokens visible in another view at the same time → one general masking transform (per-view boxes, all-plane time slabs, whole views; data-independent placement) plus a token-existence term (the full likelihood of the hidden region); d512 pilot on branch `existence` | the pilot's held-out nats and card against its control |
+| objective | the loss scored content given the token occupancy map, never where charge is; per-view blocks left ~46% of hidden tokens visible in another view at the same time → one general masking transform (per-view boxes, all-view time slabs, whole views; data-independent placement) plus the existence term (the full likelihood of the hidden region). `fm.py` trains it; untested at scale. Pilot `fm_f3_w512_exist` (4 stable epochs at d512, only the masking changed) prepared, not launched | its held-out (block75, view content; box75, slab75) and card against the control `fm_f3_w512_lr07`'s `iter_23736.pth` (the same stable phase, step for step) |
 | flagship width | d1536 has only e2 (5.434); at 5 epochs d1536 ~ d1024 held-out, higher on linear probes | resume `w1536_long` and its branches |
 | LR at 16 epochs | 3.1e-3 is monotone to e16; optimality untested | one 2.2e-3 16-epoch run with its cooldown |
 | unique data | 4x repetition free; the unique-data axis never ran | u11k / u23k / u47k, then whether to build j001000+ |
 | long-range context | `gp` / `gd` untested on f3 | `gp` / `gd` x2 at d768 |
-| mask_ratio range | user decision, no A/B | one A/B on f3 |
+| ratio_lo / ratio_hi range | user decision, no A/B | one A/B on f3 |
 | value bins K | K = 16 ties K = 128 on d256 probes | a d768 card A/B (held-out nats do not compare across K) |
 | beta2 / wd / depth | never run; `optimizer.beta2` is a scalar override | wd x {1/2, 2}; beta2 0.99 vs 0.999 |
 | cooldown data | the branch reads a nested hashed subset; the file-order prefix it replaced was never compared | one branch of each, held-out nats |
