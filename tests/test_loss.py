@@ -257,17 +257,15 @@ def _perfect_logits(B, e):
     return L
 
 
-@pytest.mark.parametrize("merged", (False, True), ids=("band", "merged"))
-def test_every_coefficients_bin_is_its_own_bands_under_band_and_merged_tokens(merged):
-    """Under band tokens and merged ones alike, every coefficient is binned with its own band's
-    edges, through both shipped losses (the dense ``losses_cat`` and the training path
-    ``cat_head_sparse``): logits that are certain of each coefficient's own-band bin cost ~0 nats.
-    Binning a merged token by ``band_id`` alone (``slot_band`` dropped) bins every slot with A4's
-    edges, which this would see -- the control at the end."""
+def test_every_coefficients_bin_is_its_own_bands():
+    """Every coefficient is binned with its own band's edges, through both shipped losses (the
+    dense ``losses_cat`` and the training path ``cat_head_sparse``): logits that are certain of each
+    coefficient's own-band bin cost ~0 nats. Binning a token by ``band_id`` alone (``slot_band``
+    dropped) bins every slot with A4's edges, which this would see -- the control at the end."""
     from types import SimpleNamespace
     from helix.model.loss import cat_head_sparse
     from helix.model.tokenize import PatchConfig
-    cfg = PatchConfig(pw=8, tt=32) if merged else PatchConfig()
+    cfg = PatchConfig()
     B = _tokens(cfg)
     e = _edges()
     L = _perfect_logits(B, e)
@@ -289,9 +287,8 @@ def test_every_coefficients_bin_is_its_own_bands_under_band_and_merged_tokens(me
     _, val, n = cat_head_sparse(model, torch.eye(n_cells), B, torch.arange(n_cells))
     assert int(n) == len(B["val"]) and float(val) < 1e-6 * int(n)
 
-    if merged:                                     # the control: band_id alone is wrong here
-        _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e)
-        assert float(val) > 1.0 * int(n)
+    _, val, n = losses_cat(torch.zeros(n_cells, n_slot), L, B, all_rows, e)     # the control: band_id alone
+    assert float(val) > 1.0 * int(n)
 
 
 # ---- the categorical head's bin centroids ------------------------------------------------

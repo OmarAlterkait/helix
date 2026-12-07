@@ -92,9 +92,10 @@ def test_sparse_is_dense_and_the_sums_add_over_events():
 
 
 # ------------------------------------------------------------------------------------ the step
-CFG = patch_config(dict(pw=16, pt=8))
+CFG = patch_config(dict(pw=8, tt=32))
 GEO = dict(gids=np.arange(3), n_wires=np.array([40, 33, 16]), band_lengths=np.array([17, 17, 34, 68, 136]))
-SMALL = dict(n_slot=128, n_band=4, n_plane=3, d=64, blocks=2, dec_blocks=1, heads=4, n_bins=8)
+SMALL = dict(n_slot=CFG.n_slot, slot_band=CFG.slot_band, n_band=4, n_plane=3, d=64, blocks=2, dec_blocks=1,
+             heads=4, n_bins=8)
 
 
 def _fm(**kw):
@@ -126,10 +127,11 @@ def test_the_step_is_the_hidden_tokens_nats_per_occupied_slot():
         mask = m.make_mask(B, gen=torch.Generator().manual_seed(3))
         got = m(B, tok_mask=mask)
         f, rows = m.forward_feat(B, mask, masked_only=True)
-        valid, occ_t, tgt, band = B["valid"][rows], B["occ"][rows].bool(), B["tgt"][rows], B["band_id"][rows]
+        valid, occ_t, tgt = B["valid"][rows], B["occ"][rows].bool(), B["tgt"][rows]
+        band = B["band_id"][rows][:, None] + m.slot_band[None, :]           # each slot's own band
         lg = m.occ_head(f) * m.readout_mult
         lq = (m.val_head(f) * m.readout_mult).view(-1, 128, 8).log_softmax(-1)
-        k = (tgt[..., None] >= m.bin_edges[band][:, None, 1:-1]).sum(-1)
+        k = (tgt[..., None] >= m.bin_edges[band][..., 1:-1]).sum(-1)
         lp = torch.where(occ_t, F.logsigmoid(lg) + lq.gather(-1, k[..., None])[..., 0], F.logsigmoid(-lg))
         want = -(lp * valid).sum() / (occ_t & valid).sum()
     assert float(got["loss"]) == pytest.approx(float(want), rel=1e-5)

@@ -139,9 +139,9 @@ def _reference(model, ev, keys, cfg):
     """What the predictor returned before it ran on the device: numpy inputs, one head call."""
     from helix.eval.denoise import UNCOVERED_LOGIT, head_charge
     from helix.eval.recon import autocast
-    idx, aux = J.cell_inputs(keys, ev.cell_key, ev.band_lengths, cfg, ev.grid)
-    ok = (idx >= 0).any(1)
-    nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, cfg, ev.grid)
+    idx, aux = J.cell_inputs(keys, ev.cell_key, ev.band_lengths, cfg, ev.grid, one=True)
+    ok = (J.covering_tokens(keys, ev.cell_key, ev.band_lengths, cfg, ev.grid) >= 0).any(1)   # any band's column
+    nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, cfg, ev.grid, one=True)
     dev = next(model.parameters()).device
     t = lambda a: torch.as_tensor(a, device=dev)                     # noqa: E731
     y, lg = np.zeros(len(keys), np.float32), np.full(len(keys), UNCOVERED_LOGIT, np.float32)

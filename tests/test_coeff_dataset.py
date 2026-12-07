@@ -118,7 +118,7 @@ def test_full_chain_to_model_keys_at_batch_gt_1(tmp_path):
     collect = dict(type="Collect", part="coeff", keys=(
         "band_id", "plane_id", "t_phys", "wire_pos", "wirefeat", "inp", "occ", "valid", "tgt"),
         offset_keys_dict=dict(offset="band_id"))
-    ds = _ds(tmp_path, transform=[CoeffTokenize(part="coeff", cfg=PatchConfig()), collect])
+    ds = _ds(tmp_path, transform=[CoeffTokenize(part="coeff", cfg=PatchConfig(n_bands=3)), collect])   # the fixture writes 3 bands
     one = ds[0]
     assert all(k in one for k in ("band_id", "plane_id", "t_phys", "wire_pos", "wirefeat"))
     assert not any(k.startswith("coeff_") for k in one)

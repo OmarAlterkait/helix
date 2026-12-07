@@ -194,7 +194,8 @@ class FMModel(nn.Module):
 
     ``slot_band`` (n_slot,): the tokenizer's :attr:`~helix.model.tokenize.PatchConfig.slot_band`,
     the band whose bin edges each slot's value is binned with on top of its token's ``band_id``
-    (:func:`helix.model.loss.losses_cat`); None (all zeros) is band tokens. A model config states
+    (:func:`helix.model.loss.losses_cat`); None is all zeros (every slot the token's own band, as a
+    synthetic model in the tests has it). A model config states
     it, so a run reads back with it; :meth:`check_tokenizer` refuses a tokenizer it does not
     match."""
 

@@ -30,8 +30,9 @@ from helix.eval import events as W
 # feature carries (an informative "trained" arm beats geometry alone); a perfect denoiser scores
 # perfectly, every probe event is scored, and an uncovered charged cell is a miss.
 
-SMALL = dict(n_slot=8, n_band=4, n_plane=6, d=32, blocks=2, dec_blocks=1, heads=2, n_bins=16, gp=64, gd=128)
-TOK = dict(cell_t="grid_center", pw=4, pt=2)
+TOK = dict(pw=2, tt=32)                # n_tau (2, 2, 4, 8): 16 slots per wire, 32 per token
+SMALL = dict(n_slot=PatchConfig(**TOK).n_slot, slot_band=list(PatchConfig(**TOK).slot_band), n_band=4, n_plane=6,
+             d=32, blocks=2, dec_blocks=1, heads=2, n_bins=16, gp=64, gd=128)
 BL = np.array([216, 216, 432, 864, 1728])
 GRID = C.Grid(2, 16)                 # the synthetic truth's cell grid (the d1m truth's)
 
@@ -94,13 +95,6 @@ def test_load_run_reads_the_last_checkpoint(tmp_path):
     p = r.provenance
     assert (p["weights"], p["step"], p["run"], p["bins"]) == ("last", 7, str(tmp_path), "/archive/bins.pt")
     assert p["corpus"]["identity"] == {"basis_digest": "abc"} and p["code"]["helix"]["commit"] == "c0ffee"
-
-
-def test_a_run_recording_retired_options_still_reads():
-    """``cell_t`` (in TOK) is in the resolved configs of runs made before it was removed: reading
-    such a run ignores it."""
-    cfg = _config()
-    assert "cell_t" in TOK and tokenizer_config(cfg) == PatchConfig(pw=4, pt=2)
 
 
 def test_a_run_recording_a_removed_option_reads_at_its_kept_value_only():
@@ -741,7 +735,7 @@ def test_the_probe_fits_on_a_budget_and_keeps_no_features_of_a_scored_event(synt
     for e in _events(run, ds):
         m.add(e)
         assert (m.fit is None) == (e.index >= ctx.n_train)      # fitted at the first scored event
-    assert P.gather(torch.zeros((5, 3)), np.zeros((0, 4), np.int64)).shape == (0, 12)   # an event without rows
+    assert P.gather(torch.zeros((5, 3)), np.zeros((0, 4), np.int64)).shape == (0, 3)    # an event without rows
     held = list(m.p["trained"])
     assert held and all(isinstance(x, np.ndarray) and x.ndim == 1 for x in held)    # predictions, no features
     assert 0 < m.result()["n_fit_rows"] <= 3000
@@ -1277,7 +1271,7 @@ def test_cell_inputs_matches_the_gather_arithmetic():
     offs = []
     for b in range(cfg.n_bands):
         tau = (t + toff) / dec[b] - cfg.delta[b]
-        offs += [(w % cfg.pw + 0.5) / cfg.pw, (tau / cfg.pt) % 1.0]
+        offs += [(w % cfg.pw + 0.5) / cfg.pw, ((tau + cfg.shift[b]) / cfg.n_tau[b]) % 1.0]
     x = np.stack(offs, 1).astype(np.float32)
     ang = 2 * np.pi * x[..., None] * np.array([1, 2, 3], np.float32)
     ref_aux = np.concatenate([(ref_idx >= 0).astype(np.float32),
@@ -1327,10 +1321,9 @@ def test_cell_neighbors_centre_is_the_covering_token_and_shifts_by_one_patch():
     bl = np.array([271, 271, 542, 1084, 2168])
     rng = np.random.default_rng(0)
     toks = []
-    for b in range(cfg.n_bands):
-        for wb in range(2, 8):
-            for tb in range(2, 12):
-                toks.append(cell_key(1, b, wb * cfg.pw, tb * cfg.pt, cfg))
+    for wb in range(2, 8):                       # a token holds every band: its key names band 0
+        for tb in range(2, 12):
+            toks.append(cell_key(1, 0, wb * cfg.pw, tb * cfg.n_tau[0] - cfg.shift[0], cfg))
     ck = np.array(rng.permutation(toks), np.int64)
     keys = C.fkey(np.full(40, 1), rng.integers(40, 100, 40), rng.integers(20, 60, 40))
     nbr = J.cell_neighbors(keys, ck, bl, cfg, GRID)

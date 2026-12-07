@@ -1,14 +1,13 @@
-"""The denoiser on merged-band tokens (``PatchConfig.tt``, the format-3 FM's): the cell join
-(helix.model.cells_join, ``one``), its labels (helix.data.denoise.DenoiseBlocks), its head
+"""The denoiser on the tokenizer's tokens (``PatchConfig``, every band in one token): the cell
+join (helix.model.cells_join, ``one``), its labels (helix.data.denoise.DenoiseBlocks), its head
 (helix.model.denoise.CellDecoder, one column) and reading it back (load_denoiser).
 
-A merged token holds every band of ``pw`` wires x ``tt`` ticks and its key names band 0, so the
-head joins a cell to ONE token: band 0's covering token, the one whose span holds the cell's
-centre tick. Pinned: that is the token's plane, wire block and band-0 span; the neighbourhood
-tiles by the merged geometry (``tb * n_tau - shift``, never ``pt``, which is None); the blocks'
-cells are the natural covered cells; the model builds with one column and trains; a run reads
-back and predicts every covered cell. Band tokens are unchanged (tests/test_denoise.py,
-tests/test_eval.py; ``one`` defaults off, and on band tokens the new tiling is ``tb * pt``).
+A token holds every band of ``pw`` wires x ``tt`` ticks and its key names band 0, so the head
+joins a cell to ONE token: band 0's covering token, the one whose span holds the cell's centre
+tick. Pinned: that is the token's plane, wire block and band-0 span; the neighbourhood tiles by
+the tokenizer's geometry (``tb * n_tau - shift``); the blocks' cells are the natural covered
+cells; the model builds with one column and trains; a run reads back and predicts every covered
+cell.
 """
 import json
 import os
@@ -90,7 +89,6 @@ def _cells(s):
 # ------------------------------------------------------------------------------------ the join
 def test_a_cell_joins_the_merged_token_whose_span_holds_it(sample_1x4):
     ck, bl, grid, keys = _cells(sample_1x4)
-    assert J.merged(MCFG) and J.n_columns(MCFG) == 1 and J.n_columns(PatchConfig()) == 4
     idx, aux = J.cell_inputs(keys, ck, bl, MCFG, grid, one=True)
     full, faux = J.cell_inputs(keys, ck, bl, MCFG, grid)
     assert idx.shape == (len(keys), 1) and aux.shape == (len(keys), 13)
@@ -114,8 +112,8 @@ def test_a_cell_joins_the_merged_token_whose_span_holds_it(sample_1x4):
 
 
 def test_the_neighbourhood_tiles_by_the_merged_geometry(sample_1x4):
-    """``pt`` is None for merged tokens; the neighbours are the (wire, tick) blocks around the
-    covering one, tiled as the tokenizer tiles (``tb * n_tau - shift``)."""
+    """The neighbours are the (wire, tick) blocks around the covering one, tiled as the tokenizer
+    tiles (``tb * n_tau - shift``)."""
     ck, bl, grid, keys = _cells(sample_1x4)
     idx, _ = J.cell_inputs(keys, ck, bl, MCFG, grid, one=True)
     nbr = J.cell_neighbors(keys, ck, bl, MCFG, grid, one=True)

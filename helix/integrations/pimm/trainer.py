@@ -266,8 +266,8 @@ def resolve_tokenizer(data, tokenizer):
 
 def check_tokenizers(data, fm):
     """``fm.check_tokenizer`` for every ``CoeffTokenize`` of ``data`` (every split): a model and a
-    tokenizer are stated separately in a config, and a merged tokenizer under a band-token model
-    would bin every value with A4's edges without failing."""
+    tokenizer are stated separately in a config, and a model whose slots disagree with the
+    tokenizer's would bin values with another band's edges without failing."""
     from helix.model.tokenize import patch_config
     for split in (data or {}).values():
         for t in (split.get("transform") or []) if isinstance(split, dict) else []:

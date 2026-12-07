@@ -65,8 +65,8 @@ def _inputs(B):
     """Per-cell ``(idx, aux, nbr)`` of the batch's cells ``q_key`` (cells_join, one row each)."""
     keys, ck = B["q_key"].numpy(), B["cell_key"].numpy()
     bl, grid = B["q_bl"].numpy(), C.Grid(*B["q_grid"].tolist())
-    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid)
-    return tuple(torch.from_numpy(a) for a in (idx, aux, J.cell_neighbors(keys, ck, bl, CFG, grid)))
+    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid, one=True)
+    return tuple(torch.from_numpy(a) for a in (idx, aux, J.cell_neighbors(keys, ck, bl, CFG, grid, one=True)))
 
 
 def _batch(s):
@@ -209,8 +209,8 @@ def test_blocks_train_through_the_grouped_head(fm_run, sample_1x4):
     assert torch.isfinite(out["loss"]) and m.fm.enc[0].qkv.weight.grad.abs().sum() > 0
     bl, grid, keys = B["q_bl"].numpy(), C.Grid(*B["q_grid"].tolist()), B["q_key"].numpy()
     ck = B["cell_key"].numpy()
-    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid)
-    nbr = J.cell_neighbors(keys, ck, bl, CFG, grid)
+    idx, aux = J.cell_inputs(keys, ck, bl, CFG, grid, one=True)
+    nbr = J.cell_neighbors(keys, ck, bl, CFG, grid, one=True)
     with torch.no_grad():
         y, lg = m.outputs(B, *(torch.from_numpy(a) for a in (idx, aux, nbr)))[:2]
         yg, lgg = m.outputs(B, *m.join(B))[:2]
@@ -438,8 +438,8 @@ def _write_denoise_run(d, fm_dir, **model):
 
 def _model_logits(model, ev, keys, ok):
     """The presence logits of ``model`` on the covered ``keys``, straight from the model."""
-    idx, aux = J.cell_inputs(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid)
-    nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid)
+    idx, aux = J.cell_inputs(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)
+    nbr = J.cell_neighbors(keys[ok], ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)
     with torch.no_grad():
         return model.outputs(ev.batch, *(torch.as_tensor(a) for a in (idx, aux, nbr)))[1].numpy()
 
@@ -458,7 +458,7 @@ def test_a_denoiser_run_reads_back_with_its_fm_runs_tokenizer(fm_run, sample, tm
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
     y, pr, qm, sd = predict(ev, keys)
-    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
+    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)[0] >= 0).any(1)
     assert y.shape == pr.shape == qm.shape == sd.shape == (len(keys),) and ok.any()
     assert (y[~ok] == 0).all() and (pr[~ok] == UNCOVERED_LOGIT).all() and (qm[~ok] == 0).all()
     # the mean charge comes from the distribution: at least the point's (Jensen: E[expm1 y] >= expm1 E[y])
@@ -488,7 +488,7 @@ def test_load_denoiser_reads_last_and_scores_presence_as_a_logit(fm_run, sample,
     assert predict.provenance["weights"] == "last" and _same(predict.run.model, last)
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
-    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
+    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)[0] >= 0).any(1)
     top = predict(ev, keys)[1][ok]
     p = torch.sigmoid(torch.from_numpy(top)).numpy()
     assert (p == 1.0).all() and top.min() > 20 and not (p > np.quantile(p, 0.99)).any()   # tied: nothing above
@@ -507,7 +507,7 @@ def test_a_run_with_the_amplitude_channel_reads_back_and_predicts(fm_run, sample
     ev = next(events(_DS([sample]), CFG, torch.device("cpu")))
     keys = sample["cells"]["key"]
     y, pr, qm, sd = predict(ev, keys)
-    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid)[0] >= 0).any(1)
+    ok = (J.cell_inputs(keys, ev.cell_key, ev.band_lengths, CFG, ev.grid, one=True)[0] >= 0).any(1)
     assert ok.any() and np.isfinite(y).all() and np.isfinite(pr).all() and np.isfinite(qm[ok]).all()
     np.testing.assert_allclose(pr[ok], _model_logits(m, ev, keys, ok), rtol=1e-5, atol=1e-5)
 

@@ -79,60 +79,50 @@ from dataclasses import dataclass
 class PatchConfig:
     """Patch geometry + time-coordinate constants of the FM tokenizer.
 
-    Band tokens (``tt=None``): one band's PW=16 wires x PT=8 coefficients -> 128 slots, over the
-    first 4 bands (A4, D4, D3, D2; D1 is dropped).
-
-    Merged tokens (``tt`` ticks): every band's coefficients over ``pw`` wires x ``tt`` ticks in
-    one token, ``n_tau[b] = tt >> lev[b]`` per band and wire (tt=32: 2 A4 + 2 D4 + 4 D3 + 8 D2 =
-    16), slots wire-major and band-major within a wire. A band's coefficient ``tau`` sits at tick
-    ``(tau + delta[b]) * 2**lev[b]``, so A4 and D4 at the same ``tau`` are 48 ticks apart; each
-    band is shifted by a whole number of coefficients (``shift``) so that a token's bands cover
-    the same ticks (to the 4 ticks the shift's rounding leaves between them). ``pt`` means
-    nothing there and is ``None``, so code that reads it fails rather than tiling with it.
+    A token holds every band's coefficients (A4, D4, D3, D2; D1 is dropped) over ``pw`` wires x
+    ``tt`` ticks: ``n_tau[b] = tt >> lev[b]`` per band and wire (tt=32: 2 A4 + 2 D4 + 4 D3 + 8 D2 =
+    16), slots wire-major and band-major within a wire (pw=8: 128 slots). A band's coefficient
+    ``tau`` sits at tick ``(tau + delta[b]) * 2**lev[b]``, so A4 and D4 at the same ``tau`` are 48
+    ticks apart; each band is shifted by a whole number of coefficients (``shift``) so that a
+    token's bands cover the same ticks (to the 4 ticks the shift's rounding leaves between them).
+    (One band per token, 16 wires x 8 coefficients, was the d1m tokenizer; merged tokens replaced
+    it: type 0.874 vs 0.833, PID 0.705 vs 0.680 on d1m probes.)
     """
-    pw: int = 16
-    pt: int | None = 8
+    pw: int = 8
+    tt: int = 32                                      # ticks per token
     n_bands: int = 4                                  # A4,D4,D3,D2 (D1 dropped)
     lev: tuple = (4, 4, 3, 2)                         # DWT level per band
     delta: tuple = (-2.38, 0.62, 0.75, 0.50)          # per-band tick offset
     toff: tuple = (-17.4, 2.6, 5.5)                   # U,V,Y sensor->drift (pb_labels.TOFF)
-    tt: int | None = None                             # ticks per merged token; None = band tokens
 
     def __post_init__(self):
-        if self.tt is None:
-            return
-        object.__setattr__(self, "pt", None)
         if any(self.tt % (1 << int(v)) for v in self.lev[:self.n_bands]):
             raise ValueError(f"tt={self.tt} is not a whole number of coefficients in every band "
                              f"(levels {self.lev[:self.n_bands]})")
+        if min(self.shift) < 0:
+            raise ValueError(f"tt={self.tt} is shorter than the bands' offsets (shift {self.shift}): "
+                             f"a band's first coefficients would fall before tick block 0")
 
     @property
     def n_tau(self) -> tuple:
         """Coefficients of each band per wire of a token."""
-        if self.tt is None:
-            return (self.pt,) * self.n_bands
         return tuple(self.tt >> int(v) for v in self.lev[:self.n_bands])
 
     @property
     def shift(self) -> tuple:
-        """Per band, added to ``tau`` before tiling: zero for band tokens; for merged ones, the
-        whole coefficients that align the bands' tick offsets (``delta``), plus one token so it
-        is never negative."""
-        if self.tt is None:
-            return (0,) * self.n_bands
+        """Per band, added to ``tau`` before tiling: the whole coefficients that align the bands'
+        tick offsets (``delta``), plus one token so it is never negative."""
         return tuple(n + int(np.floor(d + 0.5)) for n, d in zip(self.n_tau, self.delta))
 
     @property
     def slot_off(self) -> tuple:
         """Per band, its first slot within a wire's run of slots."""
-        if self.tt is None:
-            return (0,) * self.n_bands
         return tuple(int(v) for v in np.cumsum((0,) + self.n_tau[:-1]))
 
     @property
     def wire_slots(self) -> int:
         """Slots per wire of a token."""
-        return self.pt if self.tt is None else sum(self.n_tau)
+        return sum(self.n_tau)
 
     @property
     def n_slot(self) -> int:
@@ -140,28 +130,17 @@ class PatchConfig:
 
     @property
     def slot_band(self) -> tuple:
-        """Per slot, the band added to its token's ``band_id`` to pick the bin edges its value is
-        binned with: zero for band tokens (the token's band is every slot's), the slot's own band
-        for merged ones (whose ``band_id`` is 0)."""
-        if self.tt is None:
-            return (0,) * self.n_slot
+        """Per slot, its band: the bin edges its value is binned with (a token's ``band_id`` is
+        0)."""
         return tuple(b for b, n in enumerate(self.n_tau) for _ in range(n)) * self.pw
 
 
-#: Keys a recorded tokenizer cfg may hold that configure nothing any more. ``cell_t`` chose the
-#: RoPE time coordinate; the only accepted value was the patch's grid centre (a coordinate from
-#: the cell's own coefficients would leak the masked target into its position), and every
-#: resolved config written before its removal records it.
-RETIRED_KEYS = ("cell_t",)
-
-
 def patch_config(cfg) -> PatchConfig:
-    """A :class:`PatchConfig` from a config dict (a run's recorded one included): lists become
-    tuples (JSON has none) and :data:`RETIRED_KEYS` are dropped."""
+    """A :class:`PatchConfig` from a config dict (a run's recorded one included; lists become
+    tuples, JSON has none)."""
     if isinstance(cfg, PatchConfig):
         return cfg
-    return PatchConfig(**{k: tuple(v) if isinstance(v, list) else v
-                          for k, v in dict(cfg or {}).items() if k not in RETIRED_KEYS})
+    return PatchConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in dict(cfg or {}).items()})
 
 
 def _require_cfg(cfg):
@@ -171,7 +150,7 @@ def _require_cfg(cfg):
     if cfg is None:
         raise ValueError(
             "cfg is REQUIRED: pass the PatchConfig the model was trained with "
-            "(a default geometry would silently mis-tokenize a pw/pt variant).")
+            "(a default geometry would silently mis-tokenize a pw/tt variant).")
     return cfg
 
 
@@ -202,8 +181,8 @@ def cell_key(plane_gid, band, wire, tau, cfg=None):
 
     ``wire``/``tau`` are RAW coordinates; the patch division happens here, so a
     caller never has to know the geometry. Returns int64, directly comparable
-    against the keys :func:`assemble` builds. A merged token (``cfg.tt``) holds
-    every band, so its key's band field is 0.
+    against the keys :func:`assemble` builds. A token holds every band, so its
+    key's band field is 0.
     """
     cfg = _require_cfg(cfg)
     xp = namespace(plane_gid, band, wire, tau)
@@ -224,8 +203,7 @@ def cell_key(plane_gid, band, wire, tau, cfg=None):
                         ("tick block", tb, _CELL_BLOCK_MASK),
                         ("plane_gid", plane_gid, _CELL_GID_MASK)):
         _check_field(name, a, hi, xp)
-    if cfg.tt is not None:
-        band = band * 0
+    band = band * 0
     return ((plane_gid << _CELL_GID_SHIFT) | (band << _CELL_BAND_SHIFT)
             | (wb << _CELL_WB_SHIFT) | tb)
 
@@ -317,8 +295,7 @@ def pixel_cells(plane_gid, wire, tick, band_lengths, cfg=None):
 
 def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
              norm_sigma, cfg=None, dead_frac=0.0, rng=None, wire_valid=None):
-    """Coefficient rows -> 2-D patch tokens, one band's or every band's (``cfg.tt``)
-    (stateless, pure numpy).
+    """Coefficient rows -> 2-D patch tokens holding every band (stateless, pure numpy).
 
     Values are normalised to ``arcsinh(raw / norm_sigma)`` per (plane, band).
 
@@ -403,7 +380,7 @@ def assemble(band, plane_gid, wire, tau, value, *, gids, n_wires, band_lengths,
 
     # RoPE time coord: the centre of the patch's tick range, which depends only on WHICH cell it
     # is (never on its contents: `t_phys` is the masked tokens' position), TOFF-corrected so
-    # planes share a zero. A merged token's range is its band 0's (`cell_band` is 0).
+    # planes share a zero. A token's range is its band 0's (`cell_band` is 0).
     dec = (1 << np.asarray(cfg.lev, np.int64)).astype(np.float32)
     toff = np.asarray(cfg.toff, np.float32)
     nt = n_tau.astype(np.float32)[cell_band]

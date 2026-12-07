@@ -71,10 +71,9 @@ def losses_cat(occ, logits, B, tok_mask, edges, slot_band=None):
 
     logits (n_cells, n_slot, K); edges (n_band, K+1) per-band bin boundaries in tgt (asinh) space;
     ``slot_band`` (n_slot,) the model's (:attr:`helix.model.tokenize.PatchConfig.slot_band`), None
-    for band tokens. A slot's value is binned with the edges of band ``band_id + slot_band``: the
-    token's band in a band token, the slot's own in a merged one (whose ``band_id`` is 0) --
-    binning a merged token by ``band_id`` alone bins every slot with A4's edges and trains
-    without failing."""
+    for zeros. A slot's value is binned with the edges of band ``band_id + slot_band``: the slot's
+    own (a token's ``band_id`` is 0) -- binning by ``band_id`` alone bins every slot with A4's
+    edges and trains without failing."""
     valid, occ_t, tgt = B["valid"], B["occ"], B["tgt"]         # dense (n_cells, n_slot)
     mrow = tok_mask[:, None]
     bce_e = F.binary_cross_entropy_with_logits(occ, occ_t, reduction="none")

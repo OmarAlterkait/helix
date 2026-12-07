@@ -7,9 +7,9 @@ helix.data.denoise.DenoiseBlocks on the ``cells`` truth):
 * the encoder is the FM run ``model.fm`` (default ``$HELIX_EXP/fm_cooldown``, the cooled FM): its
   architecture, its tokenizer (``CoeffTokenize(cfg="model")``, filled by FMTrainer from that run)
   and, with ``model.pretrained=True``, its last weights; ``pretrained=False`` is the from-scratch
-  baseline on the same architecture; ``model.freeze_encoder=True`` keeps the encoder fixed. With
-  merged tokens the head joins a cell to ONE covering token and its 3 x 3 neighbourhood
-  (:func:`helix.model.cells_join.n_columns`);
+  baseline on the same architecture; ``model.freeze_encoder=True`` keeps the encoder fixed. The
+  head joins a cell to ONE covering token (every band) and its 3 x 3 neighbourhood
+  (:mod:`helix.model.cells_join`);
 * ``model.lin_amp_scale`` 30 adds the linear amplitude sinh(inp) / S as input columns, zero at the
   start (it tightens bright charge at unchanged detection);
 * presence = q > 25 e- (``_SUPPORT_MIN_Q``), shared by the labels and the model (bin 0);

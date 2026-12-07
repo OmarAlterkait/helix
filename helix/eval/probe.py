@@ -148,17 +148,15 @@ def fit_rows(n, n_train, rng):
     return np.arange(n) if n <= k else np.sort(rng.choice(n, k, replace=False))
 
 
-def gather(feats, idx, one=False):
-    """Per row, the features of its covering token in each band, concatenated -> (n, nb * d), or
-    with ``one`` (merged-band tokens, where all band columns name the same token) that token's (n, d)
-    float16 on the features' device; zeros where a band has no token (``idx == -1``; the caller
-    carries the absence as presence bits)."""
+def gather(feats, idx):
+    """Per row, the features of its covering token -> (n, d) float16 on the features' device:
+    band 0's column of ``idx`` (a token holds every band, so the columns name the same token but
+    near its edge); zeros where there is no token (``idx == -1``; the caller carries the absence as
+    presence bits)."""
     import torch
-    idx = torch.as_tensor(np.asarray(idx, np.int64), device=feats.device)
-    if one:
-        idx = idx[:, :1]       # merged-band tokens: every band column names the same token -- read it once
+    idx = torch.as_tensor(np.asarray(idx, np.int64), device=feats.device)[:, :1]
     X = feats.half()[idx.clamp(min=0)] * (idx >= 0)[..., None]
-    return X.reshape(idx.shape[0], idx.shape[1] * feats.shape[1])
+    return X.reshape(idx.shape[0], feats.shape[1])
 
 
 def plane_group(e, g):
@@ -337,7 +335,7 @@ def arm_rows(ev, ctx, arm, idx):
     if arm == "geo":
         return torch.zeros((len(idx), 0))
     feats = ev.raw_inputs() if arm == "raw" else ev.features(ctx.model if arm == "trained" else ctx.untrained)
-    return gather(feats, idx, one=getattr(ctx.run.tokenizer, "tt", None) is not None)
+    return gather(feats, idx)
 
 
 SCORE_CHUNK = 65536             # rows gathered at once when scoring: peak memory independent of event size

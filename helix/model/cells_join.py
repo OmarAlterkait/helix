@@ -15,15 +15,15 @@ between the two, ``aux`` to float32 rounding (tests/test_cells_join_xp.py).
 Every function takes the cell ``grid`` (:class:`helix.data.cells.Grid`) the keys are on: it is
 the truth's (``grid_of(cells_record)``), never a constant of this module.
 
-Columns: a cell is joined to its covering token in each band (``n_bands`` columns). A merged-band
-token (``PatchConfig.tt``) holds every band, so its columns name the same token -- except near a
-token's edge, where the bands' spans differ (a band's span is the ticks its taus round from, and
-the shift aligns the bands to whole coefficients only) and D3's and D2's columns name the next
-token: at tt=32 for 8 of a token's 32 ticks on U and V, 12 on Y (the TOFF differs), i.e. 25% /
-37.5% of 1 x 4 cells. ``one=True`` (:func:`n_columns`) joins band 0's column
-alone: the token whose span -- band 0's, which its key, ``t_phys`` and
-:func:`helix.eval.denoise.footprint_cells` use -- holds the cell. The neighbourhood
-(:func:`cell_neighbors`) still reaches the token on either side.
+Columns: a cell is joined to its covering token in each band (``n_bands`` columns). A token
+holds every band, so its columns name the same token -- except near a token's edge, where the
+bands' spans differ (a band's span is the ticks its taus round from, and the shift aligns the
+bands to whole coefficients only) and D3's and D2's columns name the next token: at tt=32 for 8
+of a token's 32 ticks on U and V, 12 on Y (the TOFF differs), i.e. 25% / 37.5% of 1 x 4 cells.
+``one=True`` joins band 0's column alone: the token whose span -- band 0's, which its key,
+``t_phys`` and :func:`helix.eval.denoise.footprint_cells` use -- holds the cell; the denoiser
+reads that one column. The neighbourhood (:func:`cell_neighbors`) still reaches the token on
+either side.
 """
 from __future__ import annotations
 
@@ -68,18 +68,6 @@ def coeff_amplitude(c, cfg, grid):
 def _fourier(x, xp):
     ang = 2 * np.pi * x[..., None] * xp.asarray([1, 2, 3], xp.float32)
     return xp.concat([xp.sin(ang), xp.cos(ang)], -1).reshape(x.shape[0], -1)
-
-
-def merged(cfg):
-    """Whether ``cfg`` tokenizes merged-band tokens (``PatchConfig.tt``): one token per ``pw``
-    wires x ``tt`` ticks holding every band, its key naming band 0."""
-    return getattr(cfg, "tt", None) is not None
-
-
-def n_columns(cfg):
-    """The join's columns per cell: one per band for band tokens, one for merged tokens (module
-    docstring) -- the columns :class:`helix.model.denoise.CellDecoder` reads (its ``n_bands``)."""
-    return 1 if merged(cfg) else cfg.n_bands
 
 
 def _place(keys, band_lengths, cfg, grid, one=False):
@@ -178,8 +166,8 @@ def cell_neighbors(keys, cell_key, band_lengths, cfg, grid, radius=1, one=False)
     in a band still sees the tokens beside it. Slot ``(2r+1)**2 // 2`` is the covering token, the
     same index :func:`cell_inputs` returns. Order: wire offset major, tick offset minor, each from
     -r to r. A patch's first coefficient in its band is ``tb * n_tau[b] - shift[b]``, the
-    tokenizer's tiling (:func:`helix.model.tokenize.cell_key`): ``tb * pt`` for band tokens; a
-    merged token's key names band 0, so band 0's.
+    tokenizer's tiling (:func:`helix.model.tokenize.cell_key`); a token's key names band 0, so
+    band 0's.
     """
     xp, _, _, _, _, pc = _place(keys, band_lengths, cfg, grid, one)
     pg, pb, wb, tb = unpack_cell_key(pc.reshape(-1))

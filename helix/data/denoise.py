@@ -78,9 +78,8 @@ class DenoiseBlocks:
         from helix.model.tokenize import tick_of_tau, unpack_cell_key
         nw, nt = grid.cells(*self.block)
         g, b, wb, tb = unpack_cell_key(cell_key)
-        # a token's span in its band: n_tau[b] coefficients from tb * n_tau[b] - shift[b] (the
-        # tokenizer's tiling; pt from tb * pt for band tokens, a merged token's band 0's -- its key's
-        # -- tt ticks from its own first coefficient)
+        # a token's span: n_tau[b] coefficients from tb * n_tau[b] - shift[b] (the tokenizer's
+        # tiling), b band 0 -- its key's -- so tt ticks from its own first coefficient
         n_tau, shift = np.asarray(cfg.n_tau, np.int64)[b], np.asarray(cfg.shift, np.int64)[b]
         lo = tick_of_tau(tb * n_tau - shift - 0.5, g, b, cfg)
         # footprint_cells' own span (it starts one cell early and ends up to two cells late), so a
