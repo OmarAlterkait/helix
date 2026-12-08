@@ -98,3 +98,16 @@ def test_the_training_forward_backpropagates_through_a_batch():
     out = m(batch([event(n, s) for s, n in enumerate(SIZES)]))
     out["loss"].backward()
     assert torch.isfinite(out["loss"]) and m.enc[0].qkv.weight.grad is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_on_the_gpu_each_event_decodes_as_it_does_alone():
+    """The flash varlen path (bf16 autocast) and the Triton normrope: the same groups, so the
+    batch matches the events alone to bf16 rounding."""
+    m = model(gp=4096, gd=8192).cuda()
+    evs = [{k: v.cuda() for k, v in event(n, s).items()} for s, n in enumerate((5000, 3000, 9000))]
+    ms = [x.cuda() for x in masks(evs, 0.75, 40)]
+    with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+        alone = torch.cat([m.forward_feat(e, mk) for e, mk in zip(evs, ms)]).float()
+        together = m.forward_feat(batch(evs), torch.cat(ms)).float()
+    assert (together - alone).abs().max() < 0.05 * alone.abs().max()
