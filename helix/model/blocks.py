@@ -154,16 +154,33 @@ def _permute(x, idx):
 #: The flash varlen kernel on CUDA: "fa2" (torch.nn.attention.varlen, FlashAttention-2 in aten)
 #: or "fa3" (``flash_attn_interface`` of the ``flash_attn_3`` wheel; Hopper only). The same
 #: arithmetic to bf16 rounding, so an implementation choice: ``HELIX_ATTN`` in the environment.
-ATTN_IMPL = os.environ.get("HELIX_ATTN", "fa2").lower()
-if ATTN_IMPL not in ("fa2", "fa3"):
-    raise ValueError(f"HELIX_ATTN={ATTN_IMPL!r}: fa2 or fa3")
+#: The default, "auto", is fa3 on a Hopper GPU when the wheel is installed (the image has it),
+#: else fa2.
+ATTN_IMPL = os.environ.get("HELIX_ATTN", "auto").lower()
+if ATTN_IMPL not in ("auto", "fa2", "fa3"):
+    raise ValueError(f"HELIX_ATTN={ATTN_IMPL!r}: auto, fa2 or fa3")
+_FA3_OK = {}
+
+
+def _use_fa3(dev):
+    if ATTN_IMPL != "auto":
+        return ATTN_IMPL == "fa3"
+    if dev not in _FA3_OK:
+        ok = torch.cuda.get_device_capability(dev)[0] == 9
+        if ok:
+            try:
+                import flash_attn_interface  # noqa: F401
+            except ImportError:
+                ok = False
+        _FA3_OK[dev] = ok
+    return _FA3_OK[dev]
 
 
 def _vl_attn(q, k, v, cuq, cuk, mq, mk):
     """Flash varlen attention over (T, H, hd) groups; on CPU / fp32 (tests, eval
     without autocast) the same groups one SDPA at a time."""
     if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
-        if ATTN_IMPL == "fa3":
+        if _use_fa3(q.device):
             from flash_attn_interface import flash_attn_varlen_func
             out = flash_attn_varlen_func(q, k, v, cuq, cuk, mq, mk)
             return out[0] if isinstance(out, tuple) else out

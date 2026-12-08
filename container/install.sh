@@ -113,7 +113,8 @@ cat /tmp/nvidia_before.txt
 "$UV" pip install --python "$VENV/bin/python" \
     PyWavelets pytest
 
-# FlashAttention-3 (Hopper varlen kernels; helix uses it with HELIX_ATTN=fa3, FA2 otherwise):
+# FlashAttention-3 (Hopper varlen kernels; helix uses it by default on Hopper,
+# FA2 elsewhere or with HELIX_ATTN=fa2):
 # the PyTorch-hosted abi3 wheel, pinned by hash, --no-deps (it would otherwise ask for torch).
 # On an H200 its varlen fwd+bwd runs ~1.9x FA2's (h200_scaling audit, 2026-12-08). Only for the
 # CUDA it was built for; elsewhere the image goes without and FA2 runs.
@@ -125,7 +126,7 @@ REQ
     "$UV" pip install --python "$VENV/bin/python" --no-deps --require-hashes -r /tmp/fa3.txt
     "$VENV/bin/python" -c "import flash_attn_interface, flash_attn_3; print('flash_attn_3', flash_attn_3.__file__)"
 else
-    echo "note: no FlashAttention-3 wheel pinned for $(uname -m) / CUDA $FA3_CUDA; HELIX_ATTN=fa2 only"
+    echo "note: no FlashAttention-3 wheel pinned for $(uname -m) / CUDA $FA3_CUDA; FA2 only"
 fi
 
 "$VENV/bin/python" - <<'PYSNAP' > /tmp/nvidia_after.txt
