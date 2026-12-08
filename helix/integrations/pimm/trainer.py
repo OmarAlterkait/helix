@@ -1,7 +1,7 @@
 """``FMTrainer`` and the schedules.
 
-The trainer exists because the FM has no event separation — attention spans the
-whole batch — so ``batch_size_per_gpu`` must be 1; and because muP needs
+The trainer exists because a rank's batch must be exactly ``events_per_gpu`` events (the FM
+keeps them apart by ``ev_offset``; a model without that, the denoiser, takes 1); and because muP needs
 per-group LR ratios pimm's default optimizer build does not produce. It trains
 both of helix's models: the FM (``configs/pimm/fm.py``) and the denoiser built on
 an FM run (``configs/pimm/denoise.py``).

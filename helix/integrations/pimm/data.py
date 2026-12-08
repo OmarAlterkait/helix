@@ -109,9 +109,10 @@ class CoeffTPCDataset(Dataset):
     ``n_wires``, ``band_lengths``, ``norm_sigma``), so a DataLoader worker is
     self-sufficient.
 
-    **One event per rank.** The FM has no event separation — attention runs over whatever
-    tokens it receives — so a larger per-rank batch silently trains a model whose tokens attend
-    across unrelated events (``FMTrainer`` refuses it).
+    **Events per rank.** ``events_per_gpu`` (FMTrainer) events per step, kept apart by
+    ``ev_offset`` (``CoeffCollect``); without it attention would run over whatever
+    tokens it receives, across unrelated events. ``FMTrainer`` refuses a per-rank batch other
+    than ``events_per_gpu``.
     """
 
     def __init__(self, transform=None, **kw):
