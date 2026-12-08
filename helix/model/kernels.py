@@ -21,8 +21,10 @@ HD = 64
 
 
 @triton.jit
-def _fwd(X, COS, SIN, W, O, R, H, LDX, COL0, eps, BR: tl.constexpr):
-    rows = tl.program_id(0) * BR + tl.arange(0, BR); rm = rows < R
+def _fwd(X, COS, SIN, W, O, R, H, LDX, COL0, eps, BR: tl.constexpr, I64: tl.constexpr):
+    # I64: int64 offsets once X has 2**31 elements (t * LDX overflows int32 from T = 699,051 tokens
+    # at d1024, qkv); int32 below that, where it is faster
+    rows = (tl.program_id(0).to(tl.int64) if I64 else tl.program_id(0)) * BR + tl.arange(0, BR); rm = rows < R
     t = rows // H; h = rows % H; j64 = tl.arange(0, 64); j32 = tl.arange(0, 32)
     x = tl.load(X + (t * LDX + COL0 + h * 64)[:, None] + j64[None, :], mask=rm[:, None], other=0.).to(tl.float32)
     r = tl.rsqrt(tl.sum(x * x, 1) / 64 + eps)[:, None]
@@ -35,9 +37,9 @@ def _fwd(X, COS, SIN, W, O, R, H, LDX, COL0, eps, BR: tl.constexpr):
 
 
 @triton.jit
-def _bwd(X, COS, SIN, W, GO, DX, DWP, R, H, LDX, COL0, eps, BR: tl.constexpr):
+def _bwd(X, COS, SIN, W, GO, DX, DWP, R, H, LDX, COL0, eps, BR: tl.constexpr, I64: tl.constexpr):
     pid = tl.program_id(0)
-    rows = pid * BR + tl.arange(0, BR); rm = rows < R
+    rows = (pid.to(tl.int64) if I64 else pid) * BR + tl.arange(0, BR); rm = rows < R    # I64 as _fwd
     t = rows // H; h = rows % H; j64 = tl.arange(0, 64); j32 = tl.arange(0, 32)
     off = (t * LDX + COL0 + h * 64)[:, None] + j64[None, :]
     x = tl.load(X + off, mask=rm[:, None], other=0.).to(tl.float32)
@@ -65,7 +67,8 @@ class NormRope(torch.autograd.Function):
         outs = []
         for i, p in enumerate(normed):
             o = torch.empty(T, H, HD, device=X.device, dtype=X.dtype)
-            _fwd[(triton.cdiv(R, BR),)](X, cos, sin, (wa, wb)[i], o, R, H, C, p * d, eps, BR=BR)
+            _fwd[(triton.cdiv(R, BR),)](X, cos, sin, (wa, wb)[i], o, R, H, C, p * d, eps, BR=BR,
+                                        I64=X.numel() >= 2**31)
             outs.append(o)
         for p in passed:
             outs.append(X[:, p * d:(p + 1) * d].view(T, H, HD))
@@ -81,7 +84,8 @@ class NormRope(torch.autograd.Function):
             g = grads[i]
             g = torch.zeros(T, H, HD, device=X.device, dtype=X.dtype) if g is None else g.contiguous()
             dwp = torch.empty(n, HD, device=X.device, dtype=torch.float32)
-            _bwd[(n,)](X, cos, sin, (wa, wb)[i], g, dX, dwp, R, H, C, p * d, eps, BR=BR)
+            _bwd[(n,)](X, cos, sin, (wa, wb)[i], g, dX, dwp, R, H, C, p * d, eps, BR=BR,
+                       I64=X.numel() >= 2**31)
             dw.append(dwp.sum(0).to((wa, wb)[i].dtype))
         for k, p in enumerate(passed):
             g = grads[len(normed) + k]

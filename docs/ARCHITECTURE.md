@@ -205,7 +205,10 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
   persistent buffers in every checkpoint. The production grid is named in
   `helix/data/data/reference_bins.json`.
 - `lin_amp_scale` S > 0 adds the linear amplitude `sinh(inp) / S` as input columns (zero at the
-  start). **One event per rank:** the FM has no event separation (`FMTrainer.check_world`).
+  start). **Events per rank:** `events_per_gpu` (default 1). Several events in one step stay apart by
+  `ev_offset` (`CoeffCollect`): every order and chunk is per event, each event draws its own mask and
+  the loss is the mean of the events' losses (`fm.events`, `tests/test_event_batch.py`);
+  `FMTrainer.check_world` holds `batch_size` to ranks x `events_per_gpu`, and the sde rule counts events.
 - **Reading a run** (`checkpoint.load_run`): pimm's run directory (`resolved_config.json`,
   `model/last`, `provenance.json`) or one weight file in it -> the model with its bins, the train
   split's tokenizer, the provenance. A run that recorded a removed option at another value is

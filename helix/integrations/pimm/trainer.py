@@ -1,7 +1,7 @@
 """``FMTrainer`` and the schedules.
 
-The trainer exists because the FM has no event separation — attention spans the
-whole batch — so ``batch_size_per_gpu`` must be 1; and because muP needs
+The trainer exists because a rank's batch must be exactly ``events_per_gpu`` events (the FM
+keeps them apart by ``ev_offset``; a model without that, the denoiser, takes 1); and because muP needs
 per-group LR ratios pimm's default optimizer build does not produce. It trains
 both of helix's models: the FM (``configs/pimm/fm.py``) and the denoiser built on
 an FM run (``configs/pimm/denoise.py``).
@@ -25,16 +25,24 @@ from helix.model import schedule as cadence
 from helix.model.schedule import param_group_ratios
 
 
+def events_per_gpu(cfg):
+    """``cfg.events_per_gpu`` (default 1): the events one rank's step holds. Above 1 the FM keeps
+    them apart by ``ev_offset`` (``CoeffCollect``, ``helix.model.fm.events``); a model without
+    that path (the denoiser's labels index one event's tokens) keeps 1."""
+    return int(getattr(cfg, "events_per_gpu", None) or 1)
+
+
 def check_world(cfg, world):
-    """Refuse a run whose global batch does not fit its rank count: exactly one event per rank
-    (``FMTrainer.build_train_loader``)."""
-    per_gpu = cfg.batch_size // world
-    if per_gpu != 1:
+    """Refuse a run whose global batch does not fit its rank count: exactly ``events_per_gpu``
+    events per rank (``FMTrainer.build_train_loader``)."""
+    k = events_per_gpu(cfg)
+    if cfg.batch_size != world * k:
         raise ValueError(
-            f"batch_size={cfg.batch_size} over world_size={world} gives {per_gpu} events per GPU. "
-            f"The FM requires exactly 1: it has no event separation, so a larger per-GPU batch "
-            f"trains attention ACROSS unrelated events without failing. Set batch_size to the "
-            f"number of ranks (scripts/submit.sh appends batch_size=<nodes x GPUs>).")
+            f"batch_size={cfg.batch_size} over world_size={world} is not events_per_gpu={k} per "
+            f"GPU. A per-GPU batch other than the one configured would silently change the step "
+            f"(and with events_per_gpu=1 a model without event separation would attend ACROSS "
+            f"events). Set batch_size to ranks x events_per_gpu (scripts/submit.sh appends "
+            f"batch_size=<nodes x GPUs>; multiply it by events_per_gpu).")
 
 
 @TRAINERS.register_module()
@@ -73,6 +81,9 @@ class FMTrainer(Trainer):
         See docs/ARCHITECTURE.md §7.
         """
         check_world(self.cfg, comm.get_world_size())
+        if events_per_gpu(self.cfg) > 1 and not hasattr(unwrap_model(self.model), "make_mask_batch"):
+            raise ValueError(f"events_per_gpu={events_per_gpu(self.cfg)}: "
+                             f"{type(unwrap_model(self.model)).__name__} has no event separation")
         # Before the loader is built (the only one: evaluate=False builds no val/test loader).
         core = unwrap_model(self.model)
         if resolve_tokenizer(self.cfg.data, getattr(core, "tokenizer", None)):
@@ -189,7 +200,7 @@ class FMTrainer(Trainer):
                 raise ValueError("optimizer: betas and beta2 both set; write beta2 (beta1 is 0.9)")
             cfg["betas"] = (0.9, float(cfg.pop("beta2")))
         base_lr = cfg["lr"] = scaled_lr(cfg.get("lr"), getattr(self.cfg, "lr_ref_world", None),
-                                        comm.get_world_size())
+                                        comm.get_world_size() * events_per_gpu(self.cfg))
         if base_lr != self.cfg.optimizer.get("lr"):
             self.logger.info(f"peak LR {self.cfg.optimizer.get('lr'):g} at {self.cfg.lr_ref_world} "
                              f"ranks -> {base_lr:g} at {comm.get_world_size()}")
@@ -307,11 +318,12 @@ class FMTrainer(Trainer):
 
 
 def batch_kappa(cfg):
-    """``world / lr_ref_world``: the batch relative to the one the config's optimizer is written
-    for (the sde rule, :mod:`helix.model.schedule`); None for an absolute LR (``lr_ref_world=None``,
-    the denoiser's), which nothing moves."""
+    """``events per step / lr_ref_world`` (events per step = world x ``events_per_gpu``): the batch
+    relative to the one the config's optimizer is written for (the sde rule,
+    :mod:`helix.model.schedule`; ``lr_ref_world`` is in events per step, one per rank); None for
+    an absolute LR (``lr_ref_world=None``, the denoiser's), which nothing moves."""
     ref = getattr(cfg, "lr_ref_world", None)
-    return cadence.sde_kappa(comm.get_world_size(), ref) if ref else None
+    return cadence.sde_kappa(comm.get_world_size() * events_per_gpu(cfg), ref) if ref else None
 
 
 def scaled_lr(lr, ref_world, world):
