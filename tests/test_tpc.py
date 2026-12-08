@@ -159,6 +159,53 @@ def test_layout_readout():
     lab = ro.labels("block", rows[0]); assert (np.diff(lab) >= 0).all() and len(np.unique(lab)) == 3
 
 
+def test_cross_plane_option():
+    """coherent.cross_plane is absent by default (digests unchanged), runs on SBND with and without
+    loadings, and differs from the per-plane gate."""
+    base = tpc_chain.make_config()
+    assert "cross_plane" not in base["coherent"] and "loadings" not in base["coherent"]
+    with pytest.raises(ValueError):
+        tpc_chain.make_config({"coherent": {"loadings": {"U": 0.7, "V": 1.0, "Y": 1.0}}})
+    with pytest.raises(ValueError):
+        tpc_chain.make_config({"coherent": {"cross_plane": True, "khi": {"U": 4.0, "V": 5.0, "Y": 5.0}}})
+    adc, ped, present = _event()
+    rng = np.random.default_rng(1)
+    ro = load_readout("sbnd")
+    cm = rng.normal(0, 3, (ro.groups["femb"].max() + 1, adc.shape[1]))
+    adc = np.round(adc + cm[ro.groups["femb"]]).astype(np.int16)
+    per = tpc_chain.TPCChain().process_event(adc, ped, present)
+    xp = tpc_chain.TPCChain({"coherent": {"cross_plane": True}})
+    ld = tpc_chain.TPCChain({"coherent": {"cross_plane": True, "loadings": {"U": [0.7] * 5, "V": 1.0, "Y": 1.0}}})
+    assert len({tpc_chain.TPCChain().digest, xp.digest, ld.digest}) == 3
+    rx, rl = xp.process_event(adc, ped, present), ld.process_event(adc, ped, present)
+    for a, b, c in zip(per, rx, rl):
+        assert a["plane"] == b["plane"] == c["plane"] and b["n_kept"] > 0 and c["n_kept"] > 0
+    assert any(not torch.equal(torch.as_tensor(a["bands"][0]), torch.as_tensor(b["bands"][0])) for a, b in zip(per, rx))
+    u0 = [r for r in rx if r["tpc"] == 0 and r["plane"] == "U"][0]
+    assert all(not b[300].any() for b in u0["bands"])
+
+
+def test_coherent_bands_option():
+    """coherent.bands: n gates only the n coarsest bands; the finer ones equal the ungated chain's."""
+    with pytest.raises(ValueError):
+        tpc_chain.make_config({"coherent": {"bands": 0}})
+    adc, ped, present = _event()
+    keep_all = {"threshold": {"drop_finest": 0}}
+    full = tpc_chain.TPCChain(keep_all).process_event(adc, ped, present)
+    none = tpc_chain.TPCChain({"coherent": {"groups": None}, **keep_all}).process_event(adc, ped, present)
+    two = tpc_chain.TPCChain({"coherent": {"bands": 2}, **keep_all})
+    assert "bands" not in tpc_chain.make_config()["coherent"] and two.digest != tpc_chain.TPCChain(keep_all).digest
+    r2 = two.process_event(adc, ped, present)
+    for a, b in zip(r2, none):                 # bands 2.. are thresholded as without the gate
+        for i in range(2, len(a["bands"])):
+            assert torch.equal(torch.as_tensor(a["bands"][i]), torch.as_tensor(b["bands"][i]))
+    for a, b in zip(r2, full):                 # the gated coarse bands as with the full gate
+        for i in range(2):
+            assert torch.equal(torch.as_tensor(a["bands"][i]), torch.as_tensor(b["bands"][i]))
+    xp2 = tpc_chain.TPCChain({"coherent": {"bands": 2, "cross_plane": True}}).process_event(adc, ped, present)
+    assert all(r["n_kept"] > 0 for r in xp2)
+
+
 #: The chain's output on ``_planes()`` with D1 kept (numpy), pinned on 2026-12-01 when the gate
 #: became the per-group gate (helix.tpc.coherent_gate.DEFAULTS); helix-train image, CPU.
 _PINNED_KEPT = [[389, 454, 442, 422, 332], [407, 471, 426, 399, 320], [408, 495, 435, 437, 335]]

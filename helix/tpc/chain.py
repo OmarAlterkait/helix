@@ -10,7 +10,12 @@ One event, per TPC:
   4. coherent removal (:mod:`helix.tpc.coherent_gate`) per plane on the readout's electronics groups
      (``coherent.groups``; null: none): SBND's front-end boards (one board's segment on a plane), the
      simulation's 64-wire blocks. Same gate settings for every detector; its switch uses
-     ``threshold.floor``;
+     ``threshold.floor``. SBND option (absent by default, so default configs and their digests are
+     unchanged): ``coherent.cross_plane: true`` gates a TPC's planes together on groups shared
+     across planes (a top board's U, V and Y wires are one group), with optional per-plane,
+     per-band ``coherent.loadings`` ({"U": [a per band], ...}; :func:`coherent_gate.coherent_gate_planes`);
+     ``coherent.bands: n`` gates only the n coarsest bands (cA, cD_L, ...; SBND's coherent noise lives in
+     A4 and D4, finer bands are left as they are);
   5. threshold (:mod:`helix.tpc.threshold_rows`): sigma on live rows per plane and band;
      hysteresis: seeds at the universal threshold (``kappa``), grown through ``floor``
      sigma. The ``drop_finest`` finest detail bands are zeroed (HELIX's FM tokenizes A4,
@@ -93,6 +98,10 @@ def sim_config(num_wires, overrides=None):
     return make_config(o, base=SIM_BASE)
 
 
+# keys a section may carry although its base does not (absent = off): the config digest of every
+# config without them is unchanged
+_OPTIONAL = {"coherent": {"cross_plane", "loadings", "bands"}}
+
 _CHOICES = {
     ("pedestal", "method"): ("file", "clipped_mean"),
     ("status", "method"): ("cuts", "none"),
@@ -130,9 +139,21 @@ def make_config(overrides=None, base=None):
                 raise ValueError(f"{sec}.{key} = {v!r}; allowed: {allowed}")
     for sec in cfg:
         if sec != "readout" and isinstance(cfg[sec], dict):
-            unknown = set(cfg[sec]) - set(base.get(sec, {}))
+            unknown = set(cfg[sec]) - set(base.get(sec, {})) - _OPTIONAL.get(sec, set())
             if unknown:
                 raise ValueError(f"unknown {sec} keys: {sorted(unknown)}")
+    coh = cfg.get("coherent", {})
+    if coh.get("cross_plane"):
+        if coh.get("groups") is None:
+            raise ValueError("coherent.cross_plane needs coherent.groups")
+        bad = [k for k, v in coh.items() if k not in ("groups", "loadings", "bands") and _is_per_plane(v)]
+        if bad:
+            raise ValueError(f"coherent.cross_plane: one gate setting for all planes, per-plane {bad}")
+    elif coh.get("loadings") is not None:
+        raise ValueError("coherent.loadings needs coherent.cross_plane")
+    nbg = coh.get("bands")
+    if nbg is not None and (isinstance(nbg, bool) or not isinstance(nbg, int) or nbg < 1):
+        raise ValueError(f"coherent.bands = {nbg!r}: a positive number of bands (absent: every band)")
     for k, v in cfg["dwt"].items():
         if _is_per_plane(v):
             raise ValueError(f"dwt.{k}: one basis for all planes (per-plane values are not supported)")
@@ -262,7 +283,7 @@ class TPCChain:
     def _gate_kw(self, pl):
         """The gate's settings for plane ``pl``: ``coherent`` minus groups, and the keep's grow floor
         (``threshold.floor``; the gate's default when the keep has none)."""
-        kw = {k: per_plane(x, pl) for k, x in self.cfg["coherent"].items() if k != "groups"}
+        kw = {k: per_plane(x, pl) for k, x in self.cfg["coherent"].items() if k not in ("groups", "cross_plane", "loadings", "bands")}
         floor = per_plane(self.cfg["threshold"]["floor"], pl)
         if floor is not None:
             kw["floor"] = floor
@@ -283,8 +304,16 @@ class TPCChain:
         coh = cfg["coherent"]
         valid_np = [np.asarray(v.cpu() if hasattr(v, "cpu") else v) for v in valid]
         bands = [self._dwt(im, wav, lev) for im in imgs]
-        if coh["groups"] is not None:
-            bands = [cg.coherent_gate(b, ro.labels(coh["groups"], r, v), **self._gate_kw(pl))
+        ng = coh.get("bands") or len(bands[0])                  # the coarsest ng bands are gated
+        if coh["groups"] is not None and coh.get("cross_plane"):
+            lo = coh.get("loadings")
+            gated = cg.coherent_gate_planes([b[:ng] for b in bands],
+                                            [ro.labels(coh["groups"], r, v) for r, v in zip(rows_bp, valid_np)],
+                                            loadings=None if lo is None else [per_plane(lo, pl) for pl in planes],
+                                            **self._gate_kw(planes[0]))
+            bands = [g + list(b[ng:]) for g, b in zip(gated, bands)]
+        elif coh["groups"] is not None:
+            bands = [cg.coherent_gate(b[:ng], ro.labels(coh["groups"], r, v), **self._gate_kw(pl)) + list(b[ng:])
                      for b, r, v, pl in zip(bands, rows_bp, valid_np, planes)]
         self._mark("dwt_gate")
         tc = cfg["threshold"]

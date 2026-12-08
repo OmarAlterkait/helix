@@ -111,3 +111,49 @@ def test_nonfinite_fails_open():
     np.testing.assert_array_equal(out[1].numpy(), bands[1])
     assert not np.array_equal(out[0].numpy(), bands[0])
 
+
+
+# ---- cross-plane groups (coherent_gate_planes; SBND option coherent.cross_plane) ---------------
+
+def _planes_shared(gains=(0.6, 1.0, 1.0), L=512, seed=11):
+    """Three planes of 64 rows, group g = rows [32 g, 32 g + 32) on every plane; one common mode per
+    group, seen with gain gains[p] on plane p."""
+    rng = np.random.default_rng(seed)
+    cm = rng.normal(0, 1.0, (2, L))
+    lab = np.arange(64) // 32
+    bands, shared = [], []
+    for g in gains:
+        sh = g * cm[lab]
+        shared.append(sh); bands.append((rng.normal(0, 1, (64, L)) + sh).astype(np.float32))
+    return bands, shared, [lab] * 3
+
+
+def test_planes_equal_loadings_is_the_stacked_gate():
+    bands, _, labs = _planes_shared()
+    got = cg.coherent_gate_planes([[b] for b in bands], labs)
+    ref = cg.gate_band(torch.as_tensor(np.concatenate(bands)), ChannelGroups(np.concatenate(labs)))
+    np.testing.assert_array_equal(torch.cat([g[0] for g in got]).numpy(), ref.numpy())
+    same = cg.coherent_gate_planes([[b] for b in bands], labs, loadings=[1.0, [1.0], None])
+    np.testing.assert_array_equal(torch.cat([g[0] for g in same]).numpy(), ref.numpy())
+
+
+def test_planes_loadings_remove_unequal_coupling():
+    """With the true per-plane gains as loadings the weakly coupled plane is not over-subtracted."""
+    bands, shared, labs = _planes_shared(gains=(0.4, 1.0, 1.0), seed=12)
+    eq = cg.coherent_gate_planes([[b] for b in bands], labs)
+    ld = cg.coherent_gate_planes([[b] for b in bands], labs, loadings=[0.4, 1.0, 1.0])
+    left = lambda out, p: float(((out[p][0].numpy() - (bands[p] - shared[p])) ** 2).mean())  # noqa: E731
+    assert left(ld, 0) < 0.5 * left(eq, 0)
+    assert left(ld, 1) <= 1.1 * left(eq, 1)
+
+
+def test_planes_excluded_rows_and_bad_input():
+    bands, _, labs = _planes_shared()
+    labs = [l.copy() for l in labs]
+    labs[2][[3, 40]] = -1
+    out = cg.coherent_gate_planes([[b] for b in bands], labs, loadings=[0.5, 1.0, 2.0])
+    np.testing.assert_allclose(out[2][0].numpy()[[3, 40]], bands[2][[3, 40]], rtol=1e-6)
+    with pytest.raises(ValueError):
+        cg.coherent_gate_planes([[b] for b in bands], labs, loadings=[0.0, 1.0, 1.0])
+    with pytest.raises(ValueError):
+        cg.coherent_gate_planes([[bands[0]], [bands[1][:, :256]], [bands[2]]], labs)
