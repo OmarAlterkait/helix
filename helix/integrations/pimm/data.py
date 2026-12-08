@@ -48,8 +48,13 @@ class CoeffCollect:
 
     Deliberately does NOT emit ``offset``. pimm's ``run_step`` does
     ``if "offset" in input_dict: input_dict["coord"].shape[0]`` — an offset
-    without a ``coord`` raises KeyError *after* the forward. The FM has no
-    ``coord`` and takes one event per rank anyway.
+    without a ``coord`` raises KeyError *after* the forward. It emits
+    ``ev_offset`` instead, ``tensor([n_tokens])``: pimm's collate turns every key
+    containing ``offset`` into cumulative offsets, so a batch of several events
+    reaches the model with each event's token end, which is how ``FMModel``
+    keeps events apart (``helix.model.fm.events``). The per-coefficient rows
+    (``band``, ``val``, ``cell``, ``slot``) are concatenated as they are: ``cell``
+    indexes its own event's tokens, so it is not a batch index.
 
     Of the top level it carries ``name`` and ``ident`` (run, source_file, event): the event's
     identity, which pimm's collate keeps (str lists stay lists, the int becomes a tensor).
@@ -79,6 +84,8 @@ class CoeffCollect:
                 continue
             if isinstance(v, np.ndarray):
                 out[k] = torch.from_numpy(np.ascontiguousarray(v))
+        if "plane_id" in out:
+            out["ev_offset"] = torch.tensor([out["plane_id"].shape[0]])
         for k in self.KEEP:
             if k in data:
                 out[k] = data[k]

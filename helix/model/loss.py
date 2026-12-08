@@ -51,7 +51,7 @@ def bucketize_bins(tgt, band, edges, K):
     return binid.clamp(0, K - 1)
 
 
-def cat_head_sparse(model, feat, B, rows):
+def cat_head_sparse(model, feat, B, rows, ev=None):
     """The negative log-likelihood of the masked rows ``rows`` of the batch, whose decoded features
     are ``feat``: ``(occ_nats, val_nats, n)``.
 
@@ -61,19 +61,25 @@ def cat_head_sparse(model, feat, B, rows):
     ``n`` is the number of occupied masked slots, the unit the objective divides the sum by.
     (Dividing each term by its own count -- all slots, occupied slots -- before adding is the
     likelihood of nothing: it weights occupancy by the occupancy rate, ~0.1.) A slot's value is
-    binned with its own band's edges (``model.slot_band``)."""
+    binned with its own band's edges (``model.slot_band``).
+
+    ``ev`` = ``(row_event, E)``, each row's event index and the event count: the three sums are
+    then per event, each ``(E,)``."""
     NS, K = model.n_slot, model.n_bins
     valid, occ_t, tgt = B["valid"][rows], B["occ"][rows], B["tgt"][rows]
 
     occ = model.occ_head(feat) * model.readout_mult
     bce_e = F.binary_cross_entropy_with_logits(occ, occ_t, reduction="none")
-    bce = (bce_e * valid).sum()
-
     act = occ_t.bool() & valid
-    n = act.sum()
+    if ev is None:
+        bce, n = (bce_e * valid).sum(), act.sum()
+    else:
+        rev, E = ev
+        bce = feat.new_zeros(E, dtype=bce_e.dtype).index_add_(0, rev, (bce_e * valid).sum(1))
+        n = torch.zeros(E, dtype=torch.long, device=feat.device).index_add_(0, rev, act.sum(1))
     ci, si = act.nonzero(as_tuple=True)
     if ci.numel() == 0:
-        return bce, feat.sum() * 0, n
+        return bce, feat.sum() * 0 + bce * 0, n
 
     band = model.slot_band[si]                                 # each pair's band
     binid = bucketize_bins(tgt[ci, si][:, None], band, model.bin_edges, K).squeeze(1)
@@ -98,4 +104,8 @@ def cat_head_sparse(model, feat, B, rows):
                        W.transpose(1, 2).to(f.dtype)) * model.readout_mult
     ce = F.cross_entropy(lg.reshape(-1, K).float(), bin_s[flat].reshape(-1),
                          reduction="none")
-    return bce, (ce.view(NS, mx) * keep).sum(), n
+    ce = ce.view(NS, mx) * keep
+    if ev is None:
+        return bce, ce.sum(), n
+    pe = rev[ci_s[flat]]                                       # (NS, mx): each pair's event
+    return bce, ce.new_zeros(E).index_add_(0, pe.reshape(-1), ce.reshape(-1)), n

@@ -22,7 +22,8 @@ HD = 64
 
 @triton.jit
 def _fwd(X, COS, SIN, W, O, R, H, LDX, COL0, eps, BR: tl.constexpr):
-    rows = tl.program_id(0) * BR + tl.arange(0, BR); rm = rows < R
+    # int64: t * LDX passes 2**31 at T * P * d elements (T = 699,051 tokens at d1024, qkv)
+    rows = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR); rm = rows < R
     t = rows // H; h = rows % H; j64 = tl.arange(0, 64); j32 = tl.arange(0, 32)
     x = tl.load(X + (t * LDX + COL0 + h * 64)[:, None] + j64[None, :], mask=rm[:, None], other=0.).to(tl.float32)
     r = tl.rsqrt(tl.sum(x * x, 1) / 64 + eps)[:, None]
@@ -37,7 +38,7 @@ def _fwd(X, COS, SIN, W, O, R, H, LDX, COL0, eps, BR: tl.constexpr):
 @triton.jit
 def _bwd(X, COS, SIN, W, GO, DX, DWP, R, H, LDX, COL0, eps, BR: tl.constexpr):
     pid = tl.program_id(0)
-    rows = pid * BR + tl.arange(0, BR); rm = rows < R
+    rows = pid.to(tl.int64) * BR + tl.arange(0, BR); rm = rows < R              # int64, as _fwd
     t = rows // H; h = rows % H; j64 = tl.arange(0, 64); j32 = tl.arange(0, 32)
     off = (t * LDX + COL0 + h * 64)[:, None] + j64[None, :]
     x = tl.load(X + off, mask=rm[:, None], other=0.).to(tl.float32)

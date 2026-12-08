@@ -178,6 +178,52 @@ def make_mask(B, mode, ratio, n_planes, gen=None, block_scales=0):
     return torch.isin(gid, pick)
 
 
+#: Added to a token's drift time per event index in the decoder's (event, time) key: larger than
+#: any drift-time span (ticks; SBND 3400, format 3 4336), so each event's keys are their own range.
+_EV_SPAN = 1.0e6
+
+
+def events(B):
+    """The batch's event structure, or None for one event: ``(ev, start, count, E)`` -- each
+    token's event index (N,), each event's first token and token count (E,), and E.
+
+    ``B["ev_offset"]`` holds each event's cumulative token END (pimm's collate turns a sample's
+    ``tensor([n_tokens])`` under a key containing ``offset`` into cumulative offsets); the events'
+    tokens are contiguous, in that order."""
+    off = B.get("ev_offset")
+    if off is None:
+        return None
+    end = off.to(device=B["plane_id"].device, dtype=torch.long).reshape(-1)
+    count = torch.diff(end, prepend=end.new_zeros(1))
+    E = int(end.numel())
+    ev = torch.repeat_interleave(torch.arange(E, device=end.device), count,
+                                 output_size=B["plane_id"].shape[0])
+    return ev, end - count, count, E
+
+
+def _ev_sort(key, ev):
+    """argsort by (event, ``key``): ``key``'s order, then a stable sort by event."""
+    o = torch.argsort(key)
+    return o[torch.argsort(ev[o], stable=True)]
+
+
+def _ev_chunks(r, e, start, count, g, N):
+    """Chunk index of place ``r`` (in an (event, ...) order of N tokens) of a token of event ``e``:
+    each event's places cut into chunks of ``g`` from its own first place, chunks numbered across
+    events. -> (chunk, a bound on the chunk count, N // g + E, that needs no host sync)."""
+    per = (count + g - 1) // g
+    return (torch.cumsum(per, 0) - per)[e] + (r - start[e]) // g, N // g + int(start.numel())
+
+
+def _with_events(B):
+    """``B`` with its event structure (:func:`events`) under ``_events``, computed once."""
+    if "_events" in B:
+        return B
+    B = dict(B)
+    B["_events"] = events(B)
+    return B
+
+
 class FMModel(nn.Module):
     """Axial RoPE on (time, wire) in every layer, encoder and decoder.
 
@@ -341,12 +387,23 @@ class FMModel(nn.Module):
 
     # ---- encoder / decoder -------------------------------------------------
 
-    def _layouts(self, plane, t, wire):
-        """The encoder's distinct (order, group size) layouts; block i uses ``layouts[i % 4]``."""
+    def _layouts(self, plane, t, wire, evs=None):
+        """The encoder's distinct (order, group size) layouts; block i uses ``layouts[i % 4]``.
+
+        With several events (``evs``, :func:`events`) every order is by (event, the order's key),
+        and the shifted drift order is rolled within each event."""
         bp = plane.double()
-        o_pt = torch.argsort(bp * 1e9 + t.double())
-        o_pw = torch.argsort(bp * 1e13 + wire.double() * 1e6 + t.double())
-        o_t = torch.argsort(t.double()); o_ts = torch.roll(o_t, self.gd // 2)
+        k_pt, k_pw, k_t = bp * 1e9 + t.double(), bp * 1e13 + wire.double() * 1e6 + t.double(), t.double()
+        if evs is None:
+            o_pt, o_pw, o_t = torch.argsort(k_pt), torch.argsort(k_pw), torch.argsort(k_t)
+            o_ts = torch.roll(o_t, self.gd // 2)
+        else:
+            ev, start, count, _ = evs
+            o_pt, o_pw, o_t = _ev_sort(k_pt, ev), _ev_sort(k_pw, ev), _ev_sort(k_t, ev)
+            e = ev[o_t]                                         # the event at each place (sorted)
+            p = torch.arange(o_t.numel(), device=o_t.device) - start[e]
+            o_ts = torch.empty_like(o_t)
+            o_ts[start[e] + (p + self.gd // 2) % count[e]] = o_t    # torch.roll, per event
         cell = [(o_pt, self.gp), (o_t, self.gd), (o_pw, self.gp), (o_ts, self.gd)]
         return cell[:len(self.enc)]
 
@@ -356,12 +413,18 @@ class FMModel(nn.Module):
 
         Each order is taken over EVERY token of B and cut into chunks of the layout's size; the
         rows keep their places in it, and a chunk none of them is in is a zero-length group (no
-        host sync to drop it)."""
+        host sync to drop it). With several events, each event's order is cut on its own."""
         N = B["plane_id"].shape[0]
+        evs = B.get("_events")
         T, out = (N if idx is None else idx.numel()), []
-        for o, g in self._layouts(B["plane_id"], B["t_phys"], B["wire_pos"]):
+        for o, g in self._layouts(B["plane_id"], B["t_phys"], B["wire_pos"], evs):
             r = _inverse(o) if idx is None else _inverse(o)[idx]   # each row's place in the event's order
-            cnt = torch.bincount(r // g, minlength=(N + g - 1) // g)
+            if evs is None:
+                c, nb = r // g, (N + g - 1) // g
+            else:
+                ev, start, count, _ = evs
+                c, nb = _ev_chunks(r, ev if idx is None else ev[idx], start, count, g, N)
+            cnt = torch.bincount(c, minlength=nb)
             cu = torch.cat([cnt.new_zeros(1), torch.cumsum(cnt, 0)]).to(torch.int32)
             out.append((o if idx is None else torch.argsort(r), cu, min(g, T)))
         return out
@@ -411,7 +474,7 @@ class FMModel(nn.Module):
                 taps[i + 1] = _permute(xp, inv)
         return _permute(xp, inv)
 
-    def _decode(self, qm, xv, qpos, kpos, t_all):
+    def _decode(self, qm, xv, qpos, kpos, t_all, evs=None):
         """The grouped-cross decoder. ``qpos`` / ``kpos`` are (t_phys, ang_t, ang_w)
         of the queries / keys; ``t_all`` is every token's time.
 
@@ -420,15 +483,48 @@ class FMModel(nn.Module):
         time falls in, so a hidden view's queries meet the keys of their own time whatever is
         hidden. A chunk with queries and no keys (only at extreme masking) is merged into the
         nearest earlier chunk that has keys (the first one, if none is earlier). Query and key
-        groups are uneven and may be empty; the varlen ``cu`` boundaries carry both."""
-        (qt, qat, qaw), (kt, kat, kaw) = qpos, kpos
-        qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
-        ta = torch.sort(t_all.double()).values
-        nb = (ta.numel() + self.gdec - 1) // self.gdec
-        start = ta[self.gdec::self.gdec].contiguous()    # chunk j >= 1 starts at its first token's time
-        gk = torch.searchsorted(start, kts, right=True)
-        gq = torch.searchsorted(start, qts, right=True)
-        keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
+        groups are uneven and may be empty; the varlen ``cu`` boundaries carry both.
+
+        With several events (``evs``, :func:`events`), ``qpos`` / ``kpos`` carry a fourth entry,
+        the rows' event index, and every chunk is one event's."""
+        (qt, qat, qaw), (kt, kat, kaw) = qpos[:3], kpos[:3]
+        if evs is None:
+            qts, oq = torch.sort(qt.double()); kts, okv = torch.sort(kt.double())
+            ta = torch.sort(t_all.double()).values
+            nb = (ta.numel() + self.gdec - 1) // self.gdec
+            start = ta[self.gdec::self.gdec].contiguous()    # chunk j >= 1 starts at its first token's time
+            gk = torch.searchsorted(start, kts, right=True)
+            gq = torch.searchsorted(start, qts, right=True)
+            keyed = (torch.cumsum(torch.bincount(gk, minlength=nb) > 0, 0) - 1).clamp_(min=0)
+        else:
+            # The same, per event: keys are (event, time), each event's drift order is cut into
+            # chunks from its own first token, and a keyless chunk merges within its event.
+            ev, est, ecount, _ = evs
+            qev, kev = qpos[3], kpos[3]
+            qts, oq = torch.sort(qev.double() * _EV_SPAN + qt.double())
+            kts, okv = torch.sort(kev.double() * _EV_SPAN + kt.double())
+            ta, oa = torch.sort(ev.double() * _EV_SPAN + t_all.double())
+            ea = ev[oa]
+            ca, nb = _ev_chunks(torch.arange(ta.numel(), device=ta.device), ea, est, ecount,
+                                self.gdec, ta.numel())
+            first = torch.full((nb,), float("inf"), dtype=ta.dtype, device=ta.device)
+            first.scatter_reduce_(0, ca, ta, "amin")            # each chunk's first key; inf: none
+            start = first[1:].contiguous()                      # increasing; the unused tail inf
+            gk = torch.searchsorted(start, kts, right=True)
+            gq = torch.searchsorted(start, qts, right=True)
+            has = torch.bincount(gk, minlength=nb) > 0
+            ids = torch.arange(nb, device=ta.device)
+            cev = torch.full((nb,), -1, dtype=torch.long, device=ta.device)
+            cev.scatter_reduce_(0, ca, ea, "amax")              # each chunk's event; -1: unused
+            cev0 = cev.clamp(min=0)
+            last = torch.cummax(torch.where(has, ids, -1), 0).values      # last keyed chunk <= j
+            per = (ecount + self.gdec - 1) // self.gdec
+            ebase = torch.cumsum(per, 0) - per                  # each event's first chunk
+            fk = ebase.clone()                                  # each event's first keyed chunk
+            fk.scatter_reduce_(0, cev0, torch.where(has, ids, nb), "amin", include_self=False)
+            fk = torch.where(fk >= nb, ebase, fk)
+            keyed = torch.where(last >= ebase[cev0], last, fk[cev0])
+            keyed = torch.where(cev >= 0, keyed, ids)
         ck, cq = torch.bincount(keyed[gk], minlength=nb), torch.bincount(keyed[gq], minlength=nb)
         cuk = torch.cat([ck.new_zeros(1), torch.cumsum(ck, 0)]).to(torch.int32)
         cuq = torch.cat([cq.new_zeros(1), torch.cumsum(cq, 0)]).to(torch.int32)
@@ -444,6 +540,7 @@ class FMModel(nn.Module):
     def encode(self, B):
         """Per-token encoder representation with ALL tokens visible (no masking): the frozen
         features the probe card reads and the denoiser fine-tunes."""
+        B = _with_events(B)
         at, aw = self._angles(B)
         return self._encode(B, None, at, aw)
 
@@ -454,6 +551,7 @@ class FMModel(nn.Module):
         if bad:
             raise ValueError(f"layers {bad}: the encoder has blocks 1..{len(self.enc)}")
         taps = dict.fromkeys(layers)
+        B = _with_events(B)
         at, aw = self._angles(B)
         self._encode(B, None, at, aw, taps)
         return taps
@@ -462,6 +560,7 @@ class FMModel(nn.Module):
         """(N, d) decoded features: visible rows are the encoder's output, masked
         rows the decoder's. ``masked_only`` -> (decoded rows, their indices), for
         an objective that reads nothing else."""
+        B = _with_events(B)
         at, aw = self._angles(B)
         # ONE host sync (the visible count) instead of one per boolean-mask index
         # below: a stable argsort of the mask lists visible rows then masked rows,
@@ -478,8 +577,12 @@ class FMModel(nn.Module):
         g, b = self.film(band, plane, B["wirefeat"][mask_idx])
         qm = g * self.mask_tok.expand(mask_idx.numel(), self.d) + b
         qm = (qm + self.band_emb(band) + self.plane_emb(plane)).to(xv.dtype)
-        qm = self._decode(qm, xv, (B["t_phys"][mask_idx], at[mask_idx], aw[mask_idx]),
-                          (B["t_phys"][vis_idx], atv, awv), B["t_phys"])
+        qpos = (B["t_phys"][mask_idx], at[mask_idx], aw[mask_idx])
+        kpos = (B["t_phys"][vis_idx], atv, awv)
+        evs = B.get("_events")
+        if evs is not None:
+            qpos, kpos = qpos + (evs[0][mask_idx],), kpos + (evs[0][vis_idx],)
+        qm = self._decode(qm, xv, qpos, kpos, B["t_phys"], evs)
         if masked_only:
             return self.dec_norm(qm), mask_idx
         x = torch.zeros(B["inp"].shape[0], self.d, dtype=xv.dtype, device=xv.device)
@@ -566,9 +669,25 @@ class FMModel(nn.Module):
 
         Draws the mask (unless one is supplied), decodes the masked rows and applies the
         objective to them."""
-        B = dict(batch)
+        B = _with_events(batch)
         B.setdefault("n_cells", B["plane_id"].shape[0])
-        return self._forward_one(B, self.make_mask(B) if tok_mask is None else tok_mask)
+        if tok_mask is None:
+            tok_mask = self.make_mask(B) if B["_events"] is None else self.make_mask_batch(B)
+        return self._forward_one(B, tok_mask)
+
+    def make_mask_batch(self, B, gen=None):
+        """:meth:`make_mask` drawn for each event of a batch (``B["ev_offset"]``) on its own: its
+        own mode, share and blocks, as one event per rank draws them."""
+        evs = B.get("_events") or events(B)
+        if evs is None:
+            return self.make_mask(B, gen=gen)
+        bounds = [0] + B["ev_offset"].reshape(-1).tolist()      # one host sync
+        out = []
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            sub = {k: B[k][a:b] for k in ("plane_id", "wire_pos", "t_phys")}
+            sub["n_cells"] = b - a
+            out.append(self.make_mask(sub, gen=gen))
+        return torch.cat(out)
 
     def _forward_one(self, B, m):
         if not getattr(self, "_bins_checked", False):
@@ -581,10 +700,18 @@ class FMModel(nn.Module):
         # Only masked rows enter the objective, so only they are decoded, and the
         # value head is evaluated only on the slots it weights.
         feat, rows = self.forward_feat(B, m, masked_only=True)
-        occ, val, n = cat_head_sparse(self, feat, B, rows)
+        evs = B.get("_events")
+        if evs is None:
+            occ, val, n = cat_head_sparse(self, feat, B, rows)
+            n = n.clamp(min=1)
+            return {"loss": (occ + val) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
+                    "masked_frac": m.float().mean().detach()}
+        # Several events: each event's loss as one event per rank has it (per its own occupied
+        # hidden slot), averaged over the events -- what DDP's gradient average over E ranks does.
+        occ, val, n = cat_head_sparse(self, feat, B, rows, ev=(evs[0][rows], evs[3]))
         n = n.clamp(min=1)
-        return {"loss": (occ + val) / n, "occ": (occ / n).detach(), "val": (val / n).detach(),
-                "masked_frac": m.float().mean().detach()}
+        return {"loss": ((occ + val) / n).mean(), "occ": (occ / n).mean().detach(),
+                "val": (val / n).mean().detach(), "masked_frac": m.float().mean().detach()}
 
 
 for _k, _v in _TRAIN_OPTS.items():       # class defaults; build_fm overrides per instance
