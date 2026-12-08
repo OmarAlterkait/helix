@@ -185,7 +185,8 @@ per-sample cut (10 e- in `doraemon_2026_f3_10k`); the cut is recorded (`label_js
   gains, muP (`schedule.py`, d_base 128). Each block attends within fixed-size chunks of the
   whole event along one of **four token orders**: plane x time, time, plane x wire x time, and
   time shifted by half a chunk (`gp` 4,096 / `gd` 8,192 tokens); masking only removes tokens
-  from them. Chunks run unpadded through flash varlen attention (sm80+); a per-chunk SDPA
+  from them. Chunks run unpadded through flash varlen attention (sm80+; FA2, or FA3 on Hopper with
+  `HELIX_ATTN=fa3` and the image's `flash_attn_3`); a per-chunk SDPA
   reference runs on CPU. `fused_qk` is the Triton QK-norm + RoPE kernel.
 - **FiLM** (`ResponseFiLM`) conditions every token on (plane, wire feature); its band input is
   0 for every token (a token holds every band; `band_emb` goes at the next canonical retrain). **RoPE** is

@@ -23,6 +23,7 @@ the stack and back once after (tests/test_attention.py keeps the per-block
 formulation as the reference).
 """
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -150,10 +151,22 @@ def _permute(x, idx):
     return _Permute.apply(x, idx) if torch.is_grad_enabled() and x.requires_grad else x[idx]
 
 
+#: The flash varlen kernel on CUDA: "fa2" (torch.nn.attention.varlen, FlashAttention-2 in aten)
+#: or "fa3" (``flash_attn_interface`` of the ``flash_attn_3`` wheel; Hopper only). The same
+#: arithmetic to bf16 rounding, so an implementation choice: ``HELIX_ATTN`` in the environment.
+ATTN_IMPL = os.environ.get("HELIX_ATTN", "fa2").lower()
+if ATTN_IMPL not in ("fa2", "fa3"):
+    raise ValueError(f"HELIX_ATTN={ATTN_IMPL!r}: fa2 or fa3")
+
+
 def _vl_attn(q, k, v, cuq, cuk, mq, mk):
     """Flash varlen attention over (T, H, hd) groups; on CPU / fp32 (tests, eval
     without autocast) the same groups one SDPA at a time."""
     if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+        if ATTN_IMPL == "fa3":
+            from flash_attn_interface import flash_attn_varlen_func
+            out = flash_attn_varlen_func(q, k, v, cuq, cuk, mq, mk)
+            return out[0] if isinstance(out, tuple) else out
         from torch.nn.attention.varlen import varlen_attn
         return varlen_attn(q, k, v, cuq, cuk, mq, mk)
     out = torch.empty_like(q)

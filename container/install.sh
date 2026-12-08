@@ -113,6 +113,21 @@ cat /tmp/nvidia_before.txt
 "$UV" pip install --python "$VENV/bin/python" \
     PyWavelets pytest
 
+# FlashAttention-3 (Hopper varlen kernels; helix uses it with HELIX_ATTN=fa3, FA2 otherwise):
+# the PyTorch-hosted abi3 wheel, pinned by hash, --no-deps (it would otherwise ask for torch).
+# On an H200 its varlen fwd+bwd runs ~1.9x FA2's (h200_scaling audit, 2026-12-08). Only for the
+# CUDA it was built for; elsewhere the image goes without and FA2 runs.
+FA3_CUDA=$("$VENV/bin/python" -c "import torch; print(torch.version.cuda or '')")
+if [ "$(uname -m)" = "x86_64" ] && [ "$FA3_CUDA" = "12.6" ]; then
+    cat > /tmp/fa3.txt <<'REQ'
+flash_attn_3 @ https://download.pytorch.org/whl/cu126/flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl --hash=sha256:ad5a4df356a786e817dd2ba2e63bb6406dc13d1695fae0b6ba090b8968832ad9
+REQ
+    "$UV" pip install --python "$VENV/bin/python" --no-deps --require-hashes -r /tmp/fa3.txt
+    "$VENV/bin/python" -c "import flash_attn_interface, flash_attn_3; print('flash_attn_3', flash_attn_3.__file__)"
+else
+    echo "note: no FlashAttention-3 wheel pinned for $(uname -m) / CUDA $FA3_CUDA; HELIX_ATTN=fa2 only"
+fi
+
 "$VENV/bin/python" - <<'PYSNAP' > /tmp/nvidia_after.txt
 import importlib.metadata as m
 for d in sorted(m.distributions(), key=lambda d: d.metadata["Name"] or ""):
