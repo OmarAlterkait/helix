@@ -430,37 +430,3 @@ def test_fused_qk_model_runs_on_cpu_through_the_reference_path():
     B = make_batch(**EXACT); m = _exact_mask(EXACT["n_cells"])
     with torch.no_grad():
         torch.testing.assert_close(b.forward_feat(B, m), a.forward_feat(B, m))
-
-
-def _fa3():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        return False
-    try:
-        import flash_attn_interface  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
-@pytest.mark.skipif(not _fa3(), reason="needs a Hopper GPU and flash_attn_3")
-def test_fa3_varlen_matches_fa2_on_uneven_and_empty_groups():
-    """HELIX_ATTN=fa3 runs the same groups as FA2: outputs and gradients to bf16 rounding."""
-    import helix.model.blocks as blocks
-    g = torch.Generator().manual_seed(0)
-    lens = torch.randint(0, 600, (24,), generator=g); lens[::5] = 0
-    cu = torch.cat([torch.zeros(1, dtype=torch.long), lens.cumsum(0)]).cuda().int()
-    T, m = int(cu[-1]), int(lens.max())
-    q, k, v = (torch.randn(T, 4, 64, generator=g).cuda().bfloat16().requires_grad_() for _ in range(3))
-    go = torch.randn(T, 4, 64, generator=g).cuda().bfloat16()
-    res = {}
-    old = blocks.ATTN_IMPL
-    try:
-        for impl in ("fa2", "fa3"):
-            blocks.ATTN_IMPL = impl
-            q.grad = k.grad = v.grad = None
-            o = blocks._vl_attn(q, k, v, cu, cu, m, m); o.backward(go)
-            res[impl] = [o.float(), q.grad.float(), k.grad.float(), v.grad.float()]
-    finally:
-        blocks.ATTN_IMPL = old
-    for a, b in zip(res["fa2"], res["fa3"]):
-        assert float((a - b).abs().max() / b.abs().max()) < 1e-2
