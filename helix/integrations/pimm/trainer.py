@@ -29,7 +29,7 @@ def events_per_gpu(cfg):
     """``cfg.events_per_gpu`` (default 1): the events one rank's step holds. Above 1 the FM keeps
     them apart by ``ev_offset`` (``CoeffCollect``, ``helix.model.fm.events``); a model without
     that path (the denoiser's labels index one event's tokens) keeps 1."""
-    return int(cfg.get("events_per_gpu", 1) or 1)
+    return int(getattr(cfg, "events_per_gpu", None) or 1)
 
 
 def check_world(cfg, world):

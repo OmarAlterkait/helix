@@ -753,15 +753,18 @@ def test_resolve_exp_relocates_another_sites_run(tmp_path, monkeypatch):
         resolve_exp(rec, override=str(tmp_path / "nope"))
 
 
-def test_one_event_per_rank_is_enforced():
-    """The global batch is the rank count: any other per-GPU batch is refused."""
+def test_events_per_rank_is_enforced():
+    """The global batch is ranks x events_per_gpu (default 1): any other per-GPU batch is refused."""
     import importlib.util
     if importlib.util.find_spec("pimm") is None:
         pytest.skip("pimm not importable in this env")
     from helix.integrations.pimm.trainer import check_world
     check_world(dict_cfg(batch_size=4), 4)
-    with pytest.raises(ValueError, match="events per GPU"):
+    with pytest.raises(ValueError, match="events_per_gpu=1 per GPU"):
         check_world(dict_cfg(batch_size=8), 4)
+    check_world(dict_cfg(batch_size=8, events_per_gpu=2), 4)
+    with pytest.raises(ValueError, match="events_per_gpu=2 per GPU"):
+        check_world(dict_cfg(batch_size=4, events_per_gpu=2), 4)
 
 
 def dict_cfg(**kw):
