@@ -32,6 +32,14 @@ generation builds a corpus.
 Bookkeeping, done once per channel map (:class:`ChannelGroups`): rows sorted by label into a padded
 (n_groups, g_max) index table and its validity mask; per band one gather to (n_groups, g_max, L) and
 one scatter back. Excluded rows are returned unchanged. Torch, on the bands' device.
+
+CROSS-PLANE GROUPS (:func:`coherent_gate_planes`, SBND option ``coherent.cross_plane``): a group may
+take rows from several planes (an SBND top front-end board reads 32 U, 32 V and 64 Y wires and
+carries one common mode on all of them). The planes' bands are stacked per band and gated as one
+band on labels shared across planes. Optional per-plane, per-band ``loadings`` a_p: the planes see
+the board's common mode with different gains, so plane p's rows are divided by a_p before the gate
+(M is then the common mode in units of a plane with loading 1) and the cleaned rows multiplied back
+(the subtracted waveform on plane p is a_p M). Equal loadings are the plain stacked gate.
 """
 from __future__ import annotations
 
@@ -198,4 +206,47 @@ def coherent_gate(bands: Sequence, labels_or_groups, **kw) -> list:
             out.append(b)
             continue
         out.append(gate_band(b, groups, **kw))
+    return out
+
+
+def _loading(a, band):
+    if a is None:
+        return 1.0
+    a = np.atleast_1d(np.asarray(a, np.float64))
+    return float(a[band] if len(a) > 1 else a[0])
+
+
+def coherent_gate_planes(bands_by_plane: Sequence[Sequence], labels_by_plane: Sequence, loadings=None, **kw) -> list:
+    """Gate several planes' DWT bands on groups shared across planes (module docstring, CROSS-PLANE).
+    ``bands_by_plane``: one band list per plane (same band lengths); ``labels_by_plane``: one label
+    array per plane, a group label meaning the same group on every plane (-1 = excluded);
+    ``loadings``: None or one entry per plane (None, a scalar or one value per band). Returns one band
+    list per plane. Fails open per band as :func:`coherent_gate`."""
+    n_pl = len(bands_by_plane)
+    loadings = [None] * n_pl if loadings is None else list(loadings)
+    if len(loadings) != n_pl or len(labels_by_plane) != n_pl:
+        raise ValueError("one labels array and one loading per plane")
+    nb = len(bands_by_plane[0])
+    if any(len(bl) != nb for bl in bands_by_plane):
+        raise ValueError("every plane needs the same number of bands")
+    groups = _groups(np.concatenate([np.asarray(l) for l in labels_by_plane]))
+    n_rows = [int(_as_tensor(bl[0]).shape[0]) for bl in bands_by_plane]
+    cuts = np.concatenate([[0], np.cumsum(n_rows)])
+    out = [[None] * nb for _ in range(n_pl)]
+    for i in range(nb):
+        planes = [_as_tensor(bl[i]) for bl in bands_by_plane]
+        if len({int(b.shape[1]) for b in planes}) != 1:
+            raise ValueError(f"band {i}: lengths differ between planes")
+        a = [_loading(loadings[p], i) for p in range(n_pl)]
+        if any(not np.isfinite(x) or x <= 0 for x in a):
+            raise ValueError(f"band {i}: loadings must be positive, got {a}")
+        stacked = torch.cat([b / x if x != 1.0 else b for b, x in zip(planes, a)])
+        if not bool(torch.isfinite(stacked).all()):
+            warnings.warn(f"coherent_gate_planes: non-finite band {i}; failing open (no removal)")
+            g = stacked
+        else:
+            g = gate_band(stacked, groups, **kw)
+        for p in range(n_pl):
+            gp = g[cuts[p]:cuts[p + 1]]
+            out[p][i] = gp * a[p] if a[p] != 1.0 else gp
     return out
